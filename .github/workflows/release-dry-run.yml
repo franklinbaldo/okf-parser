@@ -484,6 +484,7 @@ jobs:
           test -f "$native"
           native_listing="$(tar -tzf "$native")"
           grep -qx 'package/bin/okf-core' <<<"$native_listing"
+          grep -qx 'package/bin/libduckdb.so' <<<"$native_listing"
           grep -qx 'package/package.json' <<<"$native_listing"
           wheel=$(find release/python -maxdepth 1 -type f -name "okf_parser-${expected_version}-py3-none-manylinux*_x86_64.whl" -print -quit)
           uv run --script scripts/native_from_wheel.py verify "$wheel" "$native"

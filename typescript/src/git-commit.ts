@@ -45,16 +45,22 @@ export interface GitCommitMessage {
   readonly conceptType: string;
 }
 
-function parseMetadata(block: string): Readonly<Record<string, FrontmatterValue>> {
+function parseMetadata(
+  block: string,
+  envelopeStartLine: number,
+): Readonly<Record<string, FrontmatterValue>> {
   try {
     return parseDocumentContent(`---\n${block}\n---\n`, "<git-commit-metadata>").frontmatter;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    throw new GitCommitMessageError("GIT_MESSAGE_YAML", message, 3);
+    throw new GitCommitMessageError("GIT_MESSAGE_YAML", message, envelopeStartLine);
   }
 }
 
-function validateMetadata(metadata: Readonly<Record<string, FrontmatterValue>>): string {
+function validateMetadata(
+  metadata: Readonly<Record<string, FrontmatterValue>>,
+  envelopeStartLine: number,
+): string {
   const reserved = Object.keys(metadata)
     .filter((key) => RESERVED_KEYS.has(key))
     .sort();
@@ -62,7 +68,7 @@ function validateMetadata(metadata: Readonly<Record<string, FrontmatterValue>>):
     throw new GitCommitMessageError(
       "GIT_MESSAGE_RESERVED_KEY",
       `commit metadata uses adapter-owned key(s): ${reserved.join(", ")}`,
-      3,
+      envelopeStartLine,
     );
   }
 
@@ -72,20 +78,23 @@ function validateMetadata(metadata: Readonly<Record<string, FrontmatterValue>>):
     throw new GitCommitMessageError(
       "GIT_MESSAGE_TYPE",
       "commit metadata type must be a non-empty string",
-      3,
+      envelopeStartLine,
     );
   }
   return rawType.trim();
 }
 
-function findClosingDelimiter(envelopeSource: string): readonly [string, string, number] {
+function findClosingDelimiter(
+  envelopeSource: string,
+  envelopeStartLine: number,
+): readonly [string, string, number] {
   const lines = envelopeSource.match(/.*(?:\n|$)/gu)?.filter((line) => line !== "") ?? [];
   const first = lines[0]?.endsWith("\n") ? lines[0].slice(0, -1) : lines[0];
   if (first !== "--- okf") {
     throw new GitCommitMessageError(
       "GIT_MESSAGE_ENVELOPE",
       "structured commit metadata must start with exact '--- okf'",
-      3,
+      envelopeStartLine,
     );
   }
 
@@ -96,7 +105,7 @@ function findClosingDelimiter(envelopeSource: string): readonly [string, string,
     if (logical === "---") {
       const metadata = envelopeSource.slice(lines[0]?.length ?? 0, offset).replace(/\n$/u, "");
       const after = envelopeSource.slice(offset + line.length);
-      return [metadata, after, index + 3] as const;
+      return [metadata, after, envelopeStartLine + index] as const;
     }
     offset += line.length;
   }
@@ -104,7 +113,7 @@ function findClosingDelimiter(envelopeSource: string): readonly [string, string,
   throw new GitCommitMessageError(
     "GIT_MESSAGE_UNTERMINATED_ENVELOPE",
     "structured commit metadata has no closing '---' delimiter",
-    3,
+    envelopeStartLine,
   );
 }
 
@@ -121,11 +130,12 @@ export function parseGitCommitMessage(source: string): GitCommitMessage {
   const hasBlankSeparator = newline >= 0 && remainder.startsWith("\n");
   const candidate = hasBlankSeparator ? remainder.slice(1) : remainder;
   const hasEnvelope = candidate === "--- okf" || candidate.startsWith("--- okf\n");
+  const envelopeStartLine = hasBlankSeparator ? 3 : 2;
 
   let metadata: Readonly<Record<string, FrontmatterValue>>;
   let body: string;
   if (hasEnvelope) {
-    const [block, after, closingLine] = findClosingDelimiter(candidate);
+    const [block, after, closingLine] = findClosingDelimiter(candidate, envelopeStartLine);
     if (after !== "" && !after.startsWith("\n")) {
       throw new GitCommitMessageError(
         "GIT_MESSAGE_BODY_SEPARATOR",
@@ -140,13 +150,13 @@ export function parseGitCommitMessage(source: string): GitCommitMessage {
         "commit message contains more than one OKF envelope",
       );
     }
-    metadata = parseMetadata(block);
+    metadata = parseMetadata(block, envelopeStartLine);
   } else {
     metadata = Object.freeze({});
     body = hasBlankSeparator ? candidate : remainder;
   }
 
-  const effectiveType = validateMetadata(metadata);
+  const effectiveType = validateMetadata(metadata, envelopeStartLine);
   const effectiveFrontmatter = Object.freeze({ ...metadata, type: effectiveType, title: subject });
   return Object.freeze({
     subject,
@@ -184,6 +194,12 @@ function formatMetadata(metadata: Readonly<Record<string, FrontmatterValue>>): s
 
 export function formatGitCommitMessage(message: GitCommitMessage): string {
   if (!message.hasEnvelope) {
+    if (Object.keys(message.authoredMetadata).length > 0) {
+      throw new GitCommitMessageError(
+        "GIT_MESSAGE_ENVELOPE",
+        "cannot format authoredMetadata when hasEnvelope is false",
+      );
+    }
     return message.body === "" ? message.subject : `${message.subject}\n\n${message.body}`;
   }
 

@@ -15,8 +15,9 @@ use okf_engine::specs::split_lines;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::catalog::{LogicalType, Schema, TypeFamily, identifier_key, quote_ident, quote_literal};
+use crate::catalog::{LogicalType, Schema, identifier_key, quote_ident, quote_literal};
 use crate::declared::DeclaredSchema;
+use crate::export::ExportTx;
 
 const OKF_PREFIX: &str = "__okf_";
 const INTERNAL_COLUMNS: [(&str, &str); 5] = [
@@ -111,27 +112,47 @@ impl From<duckdb::Error> for TypedTableError {
     }
 }
 
-/// One declared field: its type and the raw column carrying authored text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Declared {
-    pub logical_type: LogicalType,
-    pub raw_name: String,
-}
-
 /// One public column of a typed table.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TypedField {
-    pub name: String,
-    pub declared: Option<Declared>,
-    pub comment: Option<String>,
+pub enum TypedField {
+    Declared {
+        name: String,
+        raw_name: String,
+        logical_type: LogicalType,
+        comment: Option<String>,
+    },
+    Undeclared {
+        name: String,
+    },
 }
 
 impl TypedField {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Declared { name, .. } | Self::Undeclared { name } => name,
+        }
+    }
+
     /// The column authored values are inserted into.
-    fn insert_name(&self) -> &str {
-        self.declared
-            .as_ref()
-            .map_or(self.name.as_str(), |declared| declared.raw_name.as_str())
+    pub fn insert_name(&self) -> &str {
+        match self {
+            Self::Declared { raw_name, .. } => raw_name,
+            Self::Undeclared { name } => name,
+        }
+    }
+
+    pub fn raw_sql_type(&self) -> &'static str {
+        match self {
+            Self::Declared { logical_type, .. } => logical_type.raw_sql_type(),
+            Self::Undeclared { .. } => "VARCHAR",
+        }
+    }
+
+    pub fn comment(&self) -> Option<&str> {
+        match self {
+            Self::Declared { comment, .. } => comment.as_deref(),
+            Self::Undeclared { .. } => None,
+        }
     }
 }
 
@@ -247,12 +268,10 @@ pub fn compile_plan(
         .columns
         .iter()
         .filter(|column| !is_reserved(&column.name))
-        .map(|column| TypedField {
+        .map(|column| TypedField::Declared {
             name: column.name.clone(),
-            declared: Some(Declared {
-                logical_type: column.logical_type.clone(),
-                raw_name: format!("__okf_raw_{}", column.name),
-            }),
+            raw_name: format!("__okf_raw_{}", column.name),
+            logical_type: column.logical_type.clone(),
             comment: column.comment.clone(),
         })
         .collect();
@@ -267,10 +286,8 @@ pub fn compile_plan(
                 keys: names.iter().map(|name| (*name).to_owned()).collect(),
             });
         };
-        fields.push(TypedField {
+        fields.push(TypedField::Undeclared {
             name: (*name).to_owned(),
-            declared: None,
-            comment: None,
         });
     }
     Ok(TypedTablePlan {
@@ -286,19 +303,22 @@ fn ddl(plan: &TypedTablePlan, schema: &Schema) -> String {
         .map(|(name, kind)| format!("{} {kind}", quote_ident(name)))
         .collect();
     for field in &plan.fields {
-        match &field.declared {
-            None => columns.push(format!("{} VARCHAR", quote_ident(&field.name))),
-            Some(declared) => {
+        match field {
+            TypedField::Undeclared { name } => {
+                columns.push(format!("{} VARCHAR", quote_ident(name)));
+            }
+            TypedField::Declared {
+                name,
+                raw_name,
+                logical_type,
+                ..
+            } => {
                 columns.push(format!(
                     "{} {}",
-                    quote_ident(&declared.raw_name),
-                    declared.logical_type.raw_sql_type()
+                    quote_ident(raw_name),
+                    logical_type.raw_sql_type()
                 ));
-                columns.push(format!(
-                    "{} {}",
-                    quote_ident(&field.name),
-                    declared.logical_type.sql
-                ));
+                columns.push(format!("{} {}", quote_ident(name), logical_type.sql));
             }
         }
     }
@@ -327,7 +347,7 @@ fn text(value: Option<&Value>) -> DbValue {
 
 /// The authored value's lossless raw form for a declared type.
 fn raw_value(value: Option<&Value>, logical_type: &LogicalType) -> DbValue {
-    if logical_type.family != TypeFamily::List {
+    if !logical_type.is_list() {
         return text(value);
     }
     let Some(Value::Array(items)) = value else {
@@ -351,8 +371,10 @@ fn row_values(
     let declared: HashMap<String, &str> = plan
         .fields
         .iter()
-        .filter(|field| field.declared.is_some())
-        .map(|field| (identifier_key(&field.name), field.name.as_str()))
+        .filter_map(|field| match field {
+            TypedField::Declared { name, .. } => Some((identifier_key(name), name.as_str())),
+            TypedField::Undeclared { .. } => None,
+        })
         .collect();
     let aliases = declared_aliases(row.path, &row.frontmatter, &declared)?;
     let mut values = vec![
@@ -363,14 +385,16 @@ fn row_values(
         list_value(split_lines(row.body).map(|line| Some(line.to_owned()))),
     ];
     for field in &plan.fields {
-        values.push(match &field.declared {
-            Some(declared) => raw_value(
+        values.push(match field {
+            TypedField::Declared {
+                name, logical_type, ..
+            } => raw_value(
                 aliases
-                    .get(&field.name)
+                    .get(name)
                     .and_then(|authored| row.frontmatter.get(*authored)),
-                &declared.logical_type,
+                logical_type,
             ),
-            None => text(row.frontmatter.get(&field.name)),
+            TypedField::Undeclared { name } => text(row.frontmatter.get(name)),
         });
     }
     Ok(values)
@@ -422,6 +446,39 @@ fn existing_comments(
     Ok((table_comment, columns))
 }
 
+/// RAII guard switching `TimeZone` to `'UTC'` for the duration of a typed cast
+/// and restoring the session's previous `TimeZone` on drop without masking any
+/// primary error.
+struct UtcTimezoneGuard<'a> {
+    connection: &'a Connection,
+    previous: Option<String>,
+}
+
+impl<'a> UtcTimezoneGuard<'a> {
+    fn enter(connection: &'a Connection) -> Result<Self, duckdb::Error> {
+        let previous: Option<String> = connection
+            .query_row("SELECT current_setting('TimeZone')", [], |row| row.get(0))
+            .ok();
+        if previous.is_some() {
+            connection.execute_batch("SET TimeZone = 'UTC'")?;
+        }
+        Ok(Self {
+            connection,
+            previous,
+        })
+    }
+}
+
+impl Drop for UtcTimezoneGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(previous) = &self.previous {
+            let _ = self
+                .connection
+                .execute_batch(&format!("SET TimeZone = {}", quote_literal(previous)));
+        }
+    }
+}
+
 /// Cast every raw column into its typed column, in UTC when the build has a
 /// time-zone setting at all, so a `TIMESTAMPTZ` never depends on the session.
 fn populate_typed_columns(
@@ -432,14 +489,19 @@ fn populate_typed_columns(
     let assignments: Vec<String> = plan
         .fields
         .iter()
-        .filter_map(|field| {
-            let declared = field.declared.as_ref()?;
-            Some(format!(
+        .filter_map(|field| match field {
+            TypedField::Declared {
+                name,
+                raw_name,
+                logical_type,
+                ..
+            } => Some(format!(
                 "{} = TRY_CAST({} AS {})",
-                quote_ident(&field.name),
-                quote_ident(&declared.raw_name),
-                declared.logical_type.sql
-            ))
+                quote_ident(name),
+                quote_ident(raw_name),
+                logical_type.sql
+            )),
+            TypedField::Undeclared { .. } => None,
         })
         .collect();
     if assignments.is_empty() {
@@ -450,16 +512,8 @@ fn populate_typed_columns(
         schema.table(&plan.concept_type),
         assignments.join(", ")
     );
-    let timezone: Option<String> = connection
-        .query_row("SELECT current_setting('TimeZone')", [], |row| row.get(0))
-        .ok();
-    let Some(previous) = timezone else {
-        return connection.execute_batch(&update);
-    };
-    connection.execute_batch("SET TimeZone = 'UTC'")?;
-    let result = connection.execute_batch(&update);
-    connection.execute_batch(&format!("SET TimeZone = {}", quote_literal(&previous)))?;
-    result
+    let _tz = UtcTimezoneGuard::enter(connection)?;
+    connection.execute_batch(&update)
 }
 
 fn apply_comments(
@@ -477,14 +531,14 @@ fn apply_comments(
         ))?;
     }
     for field in &plan.fields {
+        let name = field.name();
         let comment = field
-            .comment
-            .as_ref()
-            .or_else(|| prior_columns.get(&field.name));
+            .comment()
+            .or_else(|| prior_columns.get(name).map(String::as_str));
         if let Some(comment) = comment {
             connection.execute_batch(&format!(
                 "COMMENT ON COLUMN {table}.{} IS {}",
-                quote_ident(&field.name),
+                quote_ident(name),
                 quote_literal(comment)
             ))?;
         }
@@ -492,12 +546,10 @@ fn apply_comments(
     Ok(())
 }
 
-/// Plan every declared type of `data`.
-pub fn build_plans(
-    data: &BundleData,
+fn build_plans_from_rows(
+    rows: &BTreeMap<&str, Vec<ConceptRow<'_>>>,
     declarations: &BTreeMap<String, DeclaredSchema>,
 ) -> Result<Vec<TypedTablePlan>, TypedTableError> {
-    let rows = rows_by_type(data);
     declarations
         .iter()
         .map(|(concept_type, declaration)| {
@@ -507,6 +559,26 @@ pub fn build_plans(
             compile_plan(concept_type, type_rows, declaration)
         })
         .collect()
+}
+
+/// Plan every declared type of `data`.
+pub fn build_plans(
+    data: &BundleData,
+    declarations: &BTreeMap<String, DeclaredSchema>,
+) -> Result<Vec<TypedTablePlan>, TypedTableError> {
+    let rows = rows_by_type(data);
+    build_plans_from_rows(&rows, declarations)
+}
+
+/// Write every declared type table into `schema` inside an active [`ExportTx`].
+pub fn materialize_typed_tables_in_tx(
+    tx: &ExportTx<'_>,
+    data: &BundleData,
+    schema: &Schema,
+    declarations: &BTreeMap<String, DeclaredSchema>,
+    overwrite: bool,
+) -> Result<TypedMaterialization, TypedTableError> {
+    materialize_typed_tables_inner(tx.connection(), data, schema, declarations, overwrite)
 }
 
 /// Write every declared type table into `schema`, inside the caller's
@@ -519,7 +591,18 @@ pub fn materialize_typed_tables(
     declarations: &BTreeMap<String, DeclaredSchema>,
     overwrite: bool,
 ) -> Result<TypedMaterialization, TypedTableError> {
-    let plans = build_plans(data, declarations)?;
+    materialize_typed_tables_inner(connection, data, schema, declarations, overwrite)
+}
+
+fn materialize_typed_tables_inner(
+    connection: &Connection,
+    data: &BundleData,
+    schema: &Schema,
+    declarations: &BTreeMap<String, DeclaredSchema>,
+    overwrite: bool,
+) -> Result<TypedMaterialization, TypedTableError> {
+    let rows = rows_by_type(data);
+    let plans = build_plans_from_rows(&rows, declarations)?;
     let existing = schema.tables(connection)?;
     let mut planned: HashMap<String, &str> = HashMap::new();
     for plan in &plans {
@@ -532,11 +615,14 @@ pub fn materialize_typed_tables(
             });
         }
     }
+    let mut existing_matches = Vec::with_capacity(plans.len());
     let mut collisions = Vec::new();
     for plan in &plans {
-        if let Some(table) = matching_table(&existing, &plan.concept_type)? {
+        let matched = matching_table(&existing, &plan.concept_type)?;
+        if let Some(table) = matched {
             collisions.push(table.to_owned());
         }
+        existing_matches.push(matched);
     }
     if !collisions.is_empty() && !overwrite {
         collisions.sort();
@@ -550,10 +636,9 @@ pub fn materialize_typed_tables(
         .filter(|table| !planned.contains_key(&identifier_key(table)))
         .cloned()
         .collect();
-    let rows = rows_by_type(data);
     connection.execute_batch(&format!("CREATE SCHEMA IF NOT EXISTS {}", schema.sql()))?;
-    for plan in &plans {
-        let (prior_table, prior_columns) = match matching_table(&existing, &plan.concept_type)? {
+    for (plan, matched) in plans.iter().zip(existing_matches) {
+        let (prior_table, prior_columns) = match matched {
             Some(table) => {
                 let comments = existing_comments(connection, schema, table)?;
                 connection.execute_batch(&format!("DROP TABLE {}", schema.table(table)))?;
@@ -569,13 +654,11 @@ pub fn materialize_typed_tables(
             let columns: Vec<(&str, &str)> = INTERNAL_COLUMNS
                 .iter()
                 .copied()
-                .chain(plan.fields.iter().map(|field| {
-                    let kind = field
-                        .declared
-                        .as_ref()
-                        .map_or("VARCHAR", |declared| declared.logical_type.raw_sql_type());
-                    (field.insert_name(), kind)
-                }))
+                .chain(
+                    plan.fields
+                        .iter()
+                        .map(|field| (field.insert_name(), field.raw_sql_type())),
+                )
                 .collect();
             let names: Vec<String> = columns.iter().map(|(name, _)| quote_ident(name)).collect();
             let placeholders: Vec<String> = columns
@@ -606,4 +689,57 @@ pub fn materialize_typed_tables(
         tables: plans.into_iter().map(|plan| plan.concept_type).collect(),
         unrecognized_tables: unrecognized,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utc_timezone_guard_preserves_primary_update_error_without_masking() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch("SET TimeZone = 'UTC'").unwrap();
+        let schema = Schema::current(&connection, "main").unwrap();
+        let plan = TypedTablePlan {
+            concept_type: "MissingTable".to_owned(),
+            fields: vec![TypedField::Declared {
+                name: "at".to_owned(),
+                raw_name: "__okf_raw_at".to_owned(),
+                logical_type: LogicalType::from_catalog("TIMESTAMP WITH TIME ZONE", None, None),
+                comment: None,
+            }],
+            table_comment: None,
+        };
+
+        // Inside an aborted transaction, restoring TimeZone fails with
+        // "Current transaction is aborted". UtcTimezoneGuard::drop must ignore
+        // that failure and preserve the primary UPDATE error.
+        let tx = ExportTx::begin(&connection).unwrap();
+        let error = populate_typed_columns(tx.connection(), &schema, &plan).unwrap_err();
+        drop(tx);
+        let message = error.to_string();
+        assert!(
+            message.contains("MissingTable") && !message.contains("aborted"),
+            "primary UPDATE error was masked: {message}"
+        );
+    }
+
+    #[test]
+    fn utc_timezone_guard_restores_previous_timezone() {
+        let connection = Connection::open_in_memory().unwrap();
+        let initial: String = connection
+            .query_row("SELECT current_setting('TimeZone')", [], |row| row.get(0))
+            .unwrap();
+        {
+            let _guard = UtcTimezoneGuard::enter(&connection).unwrap();
+            let during: String = connection
+                .query_row("SELECT current_setting('TimeZone')", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(during, "UTC");
+        }
+        let after: String = connection
+            .query_row("SELECT current_setting('TimeZone')", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(after, initial);
+    }
 }

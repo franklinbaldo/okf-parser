@@ -170,3 +170,42 @@ def test_native_npm_integrity_conflict_blocks_publication() -> None:
     assert report["safe_to_publish"] is False
     assert native["package"] == "okf-parser-native-linux-x64"
     assert native["state"] == "present_conflict"
+
+
+def test_plan_publishes_native_npm_before_parser_and_duckdb() -> None:
+    pypi_version = f"{PYPI_BASE}/okf-parser/{VERSION}/json"
+    pypi_pkg = f"{PYPI_BASE}/okf-parser/json"
+    parser_version = f"{NPM_BASE}/okf-parser/{VERSION}"
+    parser_pkg = f"{NPM_BASE}/okf-parser"
+    duckdb_version = f"{NPM_BASE}/okf-parser-duckdb/{VERSION}"
+    duckdb_pkg = f"{NPM_BASE}/okf-parser-duckdb"
+    native_version = f"{NPM_BASE}/okf-parser-native-linux-x64/{VERSION}"
+    native_pkg = f"{NPM_BASE}/okf-parser-native-linux-x64"
+    routes = {
+        pypi_version: _result(pypi_version, 404),
+        pypi_pkg: _result(pypi_pkg, 200),
+        parser_version: _result(parser_version, 404),
+        parser_pkg: _result(parser_pkg, 200),
+        duckdb_version: _result(duckdb_version, 404),
+        duckdb_pkg: _result(duckdb_pkg, 200),
+        native_version: _result(native_version, 404),
+        native_pkg: _result(native_pkg, 200),
+    }
+
+    report = inspect_registry_state(_manifest(), fetch=_fetcher(routes))
+    entries = cast("list[dict[str, object]]", report["entries"])
+    plan = cast("list[dict[str, object]]", report["plan"])
+
+    assert [entry["package"] for entry in entries] == [
+        "okf-parser",
+        "okf-parser",
+        "okf-parser-duckdb",
+        "okf-parser-native-linux-x64",
+    ]
+    assert [item["package"] for item in plan] == [
+        "okf-parser",
+        "okf-parser-native-linux-x64",
+        "okf-parser",
+        "okf-parser-duckdb",
+    ]
+    assert all(item["action"] == "publish" for item in plan)

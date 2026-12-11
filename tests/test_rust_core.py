@@ -5,15 +5,28 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import cast
 
 import pytest
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from okf_parser.bundle import load_bundle
+from okf_parser.rust_core import (
+    NativeFailure,
+    NativeResponse,
+    NativeSuccess,
+    RustCoreError,
+    native_result,
+)
 
 _EXECUTABLE = os.environ.get("OKF_CORE")
-pytestmark = pytest.mark.skipif(_EXECUTABLE is None, reason="OKF_CORE is not set")
 
 
+class _DummyRequest(BaseModel):
+    value: str
+
+
+@pytest.mark.skipif(_EXECUTABLE is None, reason="OKF_CORE is not set")
 def test_pinned_binary_matches_the_installed_one_and_digest_vectors(tmp_path: Path) -> None:
     vectors = json.loads(Path("conformance/content-digests.json").read_text())["cases"]
     for index, case in enumerate(vectors):
@@ -35,3 +48,70 @@ def test_pinned_binary_matches_the_installed_one_and_digest_vectors(tmp_path: Pa
     for index, case in enumerate(vectors):
         assert by_path[f"case-{index}.md"].source_digest == case["source_digest"]
         assert by_path[f"case-{index}.md"].parsed_digest == case["parsed_digest"]
+
+
+def test_native_response_union_enforces_strict_success_or_failure() -> None:
+    adapter: TypeAdapter[NativeResponse] = TypeAdapter(NativeResponse)
+
+    success = adapter.validate_json('{"protocol": 1, "result": {"ok": true}}')
+    failure = adapter.validate_json(
+        '{"protocol": 1, "error": {"kind": "request", "message": "bad"}}'
+    )
+
+    assert isinstance(success, NativeSuccess)
+    assert success.result == {"ok": True}
+    assert isinstance(failure, NativeFailure)
+    assert failure.error.kind == "request"
+
+    for invalid_json in (
+        '{"protocol": 1}',
+        '{"protocol": 1, "result": null}',
+        '{"protocol": 1, "result": {}, "error": null}',
+        '{"protocol": 1, "result": {}, "error": {"kind": "request", "message": "both"}}',
+        '{"protocol": 1, "result": {}, "extra": 1}',
+    ):
+        with pytest.raises(ValidationError):
+            adapter.validate_json(invalid_json)
+
+
+def test_native_result_maps_failure_kinds(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _CustomError(RuntimeError):
+        pass
+
+    state = {"payload": '{"protocol": 1, "error": {"kind": "request", "message": "bad"}}'}
+
+    def _fake_subprocess_run(*_args: object, **_kwargs: object) -> object:
+        class _Completed:
+            returncode = 0
+            stderr = ""
+
+            def __init__(self, stdout: str) -> None:
+                self.stdout = stdout
+
+        return _Completed(state["payload"])
+
+    monkeypatch.setattr("okf_parser.rust_core.subprocess.run", _fake_subprocess_run)
+
+    with pytest.raises(ValueError, match="bad"):
+        native_result("__cmd", _DummyRequest(value="x"))
+
+    state["payload"] = '{"protocol": 1, "error": {"kind": "io", "message": "disk"}}'
+    with pytest.raises(RustCoreError, match="disk"):
+        native_result("__cmd", _DummyRequest(value="x"))
+
+    state["payload"] = '{"protocol": 1, "error": {"kind": "spec_template", "message": "tmpl"}}'
+    with pytest.raises(_CustomError, match="tmpl"):
+        native_result(
+            "__cmd",
+            _DummyRequest(value="x"),
+            {"spec_template": _CustomError},
+        )
+
+    state["payload"] = '{"protocol": 1}'
+    with pytest.raises(RustCoreError, match="invalid okf-parser __cmd response"):
+        native_result("__cmd", _DummyRequest(value="x"))
+
+    state["payload"] = '{"protocol": 1, "result": {"done": true}}'
+    assert cast("dict[str, object]", native_result("__cmd", _DummyRequest(value="x"))) == {
+        "done": True
+    }

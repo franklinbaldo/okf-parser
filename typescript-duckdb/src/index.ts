@@ -36,6 +36,7 @@ export type {
 
 export {
   OkfDuckDbSession,
+  SessionClosedError,
   openOkfSession,
 } from "./session.js";
 export type { OpenOkfSessionOptions } from "./session.js";

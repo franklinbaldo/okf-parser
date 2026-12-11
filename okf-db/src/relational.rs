@@ -228,6 +228,13 @@ struct Checker<'a> {
     diagnostics: Vec<Diagnostic>,
 }
 
+/// Composite key evaluation state for a concept row.
+enum KeyValue {
+    Complete(Vec<String>),
+    Absent,
+    Invalid,
+}
+
 impl<'a> Checker<'a> {
     fn new(data: &'a BundleData) -> Self {
         let mut concepts: BTreeMap<&str, Vec<Concept<'_>>> = BTreeMap::new();
@@ -254,63 +261,59 @@ impl<'a> Checker<'a> {
         self.concepts.get(table).map_or(&[], Vec::as_slice)
     }
 
-    /// The values of `columns` in `concept`: `Some(None)` when one is
-    /// absent, `None` when one is unusable (and diagnosed as `OKF020`).
+    /// Evaluate all columns of `columns` in `concept`, collecting `OKF020`
+    /// diagnostics for any non-string or ambiguous cell.
     fn key(
         concept: &Concept<'_>,
         table: &str,
         columns: &[String],
         constraint: &str,
         diagnostics: &mut Vec<Diagnostic>,
-    ) -> Option<Option<Vec<String>>> {
-        let mut values = Vec::with_capacity(columns.len());
-        let mut invalid = false;
+    ) -> KeyValue {
+        let mut state = KeyValue::Complete(Vec::with_capacity(columns.len()));
         for column in columns {
-            let cell = cell(concept, table, column, constraint, diagnostics);
-            invalid |= matches!(cell, Cell::Invalid);
-            values.push(cell);
+            match (
+                cell(concept, table, column, constraint, diagnostics),
+                &mut state,
+            ) {
+                (Cell::Invalid, _) => state = KeyValue::Invalid,
+                (Cell::Absent, KeyValue::Complete(_)) => state = KeyValue::Absent,
+                (Cell::Absent, KeyValue::Absent | KeyValue::Invalid) => {}
+                (Cell::Text(text), KeyValue::Complete(values)) => values.push(text),
+                (Cell::Text(_), KeyValue::Absent | KeyValue::Invalid) => {}
+            }
         }
-        if invalid {
-            return None;
-        }
-        Some(
-            values
-                .into_iter()
-                .map(|cell| match cell {
-                    Cell::Text(text) => Some(text),
-                    Cell::Absent | Cell::Invalid => None,
-                })
-                .collect(),
-        )
+        state
     }
 
     fn check_key(&mut self, constraint: &KeyConstraint) {
         let mut diagnostics = Vec::new();
         let mut seen: HashMap<Vec<String>, &str> = HashMap::new();
         for concept in self.of_type(&constraint.table) {
-            let Some(key) = Self::key(
+            let key = match Self::key(
                 concept,
                 &constraint.table,
                 &constraint.columns,
                 &constraint.name,
                 &mut diagnostics,
-            ) else {
-                continue;
-            };
-            let Some(key) = key else {
-                if constraint.primary {
-                    diagnostics.push(error(
-                        Code::Okf021,
-                        concept.path,
-                        format!(
-                            "`{}` has no {} but primary key `{}` requires it",
-                            constraint.table,
-                            constraint.columns.join(", "),
-                            constraint.name
-                        ),
-                    ));
+            ) {
+                KeyValue::Invalid => continue,
+                KeyValue::Absent => {
+                    if constraint.primary {
+                        diagnostics.push(error(
+                            Code::Okf021,
+                            concept.path,
+                            format!(
+                                "`{}` has no {} but primary key `{}` requires it",
+                                constraint.table,
+                                constraint.columns.join(", "),
+                                constraint.name
+                            ),
+                        ));
+                    }
+                    continue;
                 }
-                continue;
+                KeyValue::Complete(key) => key,
             };
             if let Some(first) = seen.get(&key) {
                 diagnostics.push(error(
@@ -336,18 +339,20 @@ impl<'a> Checker<'a> {
             .of_type(&constraint.referenced_table)
             .iter()
             .filter_map(|concept| {
-                Self::key(
+                match Self::key(
                     concept,
                     &constraint.referenced_table,
                     &constraint.referenced_columns,
                     &constraint.name,
                     &mut diagnostics,
-                )
-                .flatten()
+                ) {
+                    KeyValue::Complete(key) => Some(key),
+                    KeyValue::Absent | KeyValue::Invalid => None,
+                }
             })
             .collect();
         for concept in self.of_type(&constraint.table) {
-            let Some(Some(key)) = Self::key(
+            let KeyValue::Complete(key) = Self::key(
                 concept,
                 &constraint.table,
                 &constraint.columns,

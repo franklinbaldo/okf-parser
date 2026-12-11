@@ -71,6 +71,9 @@ def native_schema(
     errors: Mapping[ErrorKind, Callable[[str], Exception]] = SCHEMA_ERRORS,
 ) -> dict[str, JsonValue]:
     """Answer one ``__schema`` request, raising the schema error it names."""
+    if request.refs == "embed" and request.relational_schema is None:
+        msg = "refs='embed' requires a relational schema"
+        raise SchemaExportError(msg)
     return native_result("__schema", request, errors)
 
 

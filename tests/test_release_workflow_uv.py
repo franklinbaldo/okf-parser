@@ -375,3 +375,63 @@ def test_coverage_scope_survives_subprocess_working_directory_changes() -> None:
     assert sources == ["src/okf_parser"]
     assert f'--cov="$PWD/{sources[0]}" --cov-config=pyproject.toml' in ci
     assert "--cov-report=term-missing --cov-fail-under=85" in ci
+
+
+def test_publish_workflow_enforces_tag_guard_changelog_and_registry_fsm() -> None:
+    publish = _workflow_text(WORKFLOWS[0])
+    validate_ref = _job(publish, "validate-ref")
+    build = _job(publish, "build")
+    pub = _job(publish, "publish")
+    pub_npm = _job(publish, "publish-npm")
+    finalize = _job(publish, "finalize")
+
+    assert 'GITHUB_REF_TYPE:-}" != "tag"' in validate_ref
+    for wheel_job in ("conformance", "wheels-linux", "wheels-windows", "wheels-macos", "sdist"):
+        assert "needs: [validate-ref]" in _job(publish, wheel_job)
+    assert 'uv run --script scripts/changelog_notes.py "$version" > /dev/null' in build
+    assert "uv run --script scripts/registry_state.py" in pub
+    assert "uv run --script scripts/registry_state.py" in pub_npm
+    assert "--require-complete" in finalize
+    assert finalize.index("--require-complete") < finalize.index("gh release create")
+
+
+def test_version_gate_ignores_prerelease_and_non_release_tags(tmp_path: Path) -> None:
+    _git(tmp_path, "init", "-q", "--initial-branch=main")
+    _git(tmp_path, "remote", "add", "origin", str(tmp_path))
+    _workspace(tmp_path, "1.2.2")
+    _commit(tmp_path)
+    _git(tmp_path, "tag", "v1.2.2")
+    _git(tmp_path, "tag", "v1.2.3-rc.1")
+    _git(tmp_path, "tag", "v9.9.9-experimental")
+    _git(tmp_path, "checkout", "-qb", "feature")
+    _workspace(tmp_path, "1.2.3")
+    note = tmp_path / "changelog" / "1.2.3" / "change.md"
+    note.parent.mkdir(parents=True)
+    note.write_text("Release note.\n", encoding="utf-8")
+    _commit(tmp_path)
+
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    shutil.copyfile(ROOT / "scripts/project_version.py", scripts / "project_version.py")
+    executables = tmp_path / "bin"
+    executables.mkdir()
+    uv = executables / "uv"
+    uv.write_text(f'#!/bin/sh\nshift 2\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+    uv.chmod(0o755)
+    ci = _workflow_text(ROOT / ".github/workflows/ci.yml")
+    step = ci.split("      - name: Require an unpublished version and a note fragment", 1)[1]
+    script = step.split("        run: |\n", 1)[1].split("\n  quality:", 1)[0]
+    result = subprocess.run(  # noqa: S603 - test the checked-in CI script in an isolated repo
+        ["bash", "-c", textwrap.dedent(script)],  # noqa: S607
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "BASE": "main",
+            "PATH": f"{executables}{os.pathsep}{os.environ['PATH']}",
+        },
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    assert "OK: release 1.2.3" in result.stdout, result.stdout + result.stderr
+    assert result.returncode == 0

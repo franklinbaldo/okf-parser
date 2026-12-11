@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from okf_parser import validate_path
+
+if TYPE_CHECKING:
+    from types import ModuleType
+
+    import pytest
 
 SKILL_ROOT = Path(__file__).parents[1] / "skills" / "codebase-to-okf"
 SKILL_PATH = SKILL_ROOT / "SKILL.md"
@@ -95,3 +102,56 @@ def test_one_shot_recipe_returns_only_after_normative_fixed_point(tmp_path: Path
     assert repeated.returncode == 0, repeated.stderr
     assert json.loads(repeated.stdout)["normative_specs"] is True
     assert _snapshot(output) == before
+
+
+def _load_script(path: Path) -> ModuleType:
+    script_dir = str(path.parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[path.stem] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_one_shot_is_transactional_on_step_two_and_step_three_failures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "source"
+    output = tmp_path / "bundle"
+    _write_fixture(source)
+
+    initial = _run(source, output)
+    assert initial.returncode == 0, initial.stderr
+    before = _snapshot(output)
+
+    # Step 2 failure (invalid PEP 508 requirement) with --force must not corrupt output.
+    (source / "pyproject.toml").write_text(
+        '[project]\nname = "broken"\ndependencies = ["not a valid == =="]\n',
+        encoding="utf-8",
+    )
+    step2_fail = _run(source, output, "--force")
+    assert step2_fail.returncode == 2
+    assert _snapshot(output) == before
+    assert not any(path.name.startswith(f".{output.name}.") for path in tmp_path.iterdir())
+
+    # Step 3 failure (finalizer fails) with --force must also preserve output cleanly.
+    (source / "pyproject.toml").unlink()
+    failing_finalizer = tmp_path / "failing_finalizer.py"
+    failing_finalizer.write_text(
+        "import sys\n"
+        "print('simulated finalization failure', file=sys.stderr)\n"
+        "raise SystemExit(1)\n",
+        encoding="utf-8",
+    )
+    codebase_to_okf = _load_script(SCRIPT)
+    monkeypatch.setattr(codebase_to_okf, "FINALIZER", failing_finalizer)
+    exit_code = codebase_to_okf.__dict__["main"]([str(source), str(output), "--force"])
+
+    assert exit_code == 1
+    assert _snapshot(output) == before
+    assert not any(path.name.startswith(f".{output.name}.") for path in tmp_path.iterdir())

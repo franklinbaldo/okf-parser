@@ -40,3 +40,26 @@ test("check classification explains strict bundle membership without changing co
     invalid_or_untyped: ["broken.md", "untyped.md"],
   });
 });
+
+test("per-file classification stays consistent with broken links, unreadable reserved files, and spec checks", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "okf-parser-classification-edge-"));
+  await write(root, "valid-with-broken-link.md", "---\ntype: Note\n---\n[Missing](missing.md)\n");
+  await mkdir(path.join(root, "docs"), { recursive: true });
+  await writeFile(path.join(root, "docs", "index.md"), Buffer.from([0xff]));
+  await writeFile(path.join(root, "bad-utf8.md"), Buffer.from([0xff]));
+  await write(root, "untyped.md", "---\ntitle: Untyped\n---\nBody\n");
+  await write(root, ".okfignore", "ignored/\n");
+  await write(root, "ignored/skip.md", "---\ntype: Note\n---\n");
+
+  const report = await checkBundle(root, {
+    classify: true,
+    requireSpec: ".okf/specs/{slug}.md",
+  });
+
+  expect(report.classification).toEqual({
+    concepts: ["valid-with-broken-link.md"],
+    reserved: ["docs/index.md"],
+    ignored: ["ignored/skip.md"],
+    invalid_or_untyped: ["bad-utf8.md", "untyped.md"],
+  });
+});

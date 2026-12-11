@@ -11,6 +11,7 @@ parsed document matches, any other conflicts and blocks the import) or, with
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, JsonValue
@@ -23,6 +24,73 @@ class BundleImportError(ValueError):
 
 
 type ImportConflictPolicy = Literal["skip", "verify-identical"]
+
+
+@dataclass(frozen=True, slots=True)
+class _SkipConflict:
+    overwrite: Literal[False] = False
+    on_conflict: Literal["skip"] = "skip"
+
+
+@dataclass(frozen=True, slots=True)
+class _VerifyIdenticalConflict:
+    overwrite: Literal[False] = False
+    on_conflict: Literal["verify-identical"] = "verify-identical"
+
+
+@dataclass(frozen=True, slots=True)
+class _OverwriteConflict:
+    overwrite: Literal[True] = True
+    on_conflict: Literal["skip"] = "skip"
+
+
+type _ConflictMode = _SkipConflict | _VerifyIdenticalConflict | _OverwriteConflict
+
+
+@dataclass(frozen=True, slots=True)
+class _DryRun:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class _Commit:
+    expected_preview_token: str | None = None
+
+
+type _WriteMode = _DryRun | _Commit
+
+
+def _resolve_conflict_mode(
+    *,
+    overwrite: bool,
+    on_conflict: ImportConflictPolicy,
+) -> _ConflictMode:
+    if overwrite and on_conflict == "verify-identical":
+        msg = "overwrite and on_conflict='verify-identical' are mutually exclusive"
+        raise BundleImportError(msg)
+    if overwrite:
+        return _OverwriteConflict()
+    match on_conflict:
+        case "skip":
+            return _SkipConflict()
+        case "verify-identical":
+            return _VerifyIdenticalConflict()
+        case _:
+            msg = f"unsupported conflict policy: {on_conflict!r}"
+            raise BundleImportError(msg)
+
+
+def _resolve_write_mode(
+    *,
+    write: bool,
+    expected_preview_token: str | None,
+) -> _WriteMode:
+    if write:
+        return _Commit(expected_preview_token=expected_preview_token)
+    if expected_preview_token is not None:
+        msg = "expected_preview_token requires write=true"
+        raise BundleImportError(msg)
+    return _DryRun()
 
 
 class _ImportRequest(BaseModel):
@@ -55,6 +123,17 @@ def import_bundle(
 
     Dry-run by default: ``write=False`` only reports what would be created.
     """
+    conflict_mode = _resolve_conflict_mode(overwrite=overwrite, on_conflict=on_conflict)
+    write_mode = _resolve_write_mode(
+        write=write,
+        expected_preview_token=expected_preview_token,
+    )
+    match write_mode:
+        case _DryRun():
+            req_write = False
+            token = None
+        case _Commit(expected_preview_token=token):
+            req_write = True
     return native_result(
         "__import",
         _ImportRequest(
@@ -62,10 +141,10 @@ def import_bundle(
             path=path,
             concept_type=concept_type,
             id_column=id_column,
-            write=write,
-            overwrite=overwrite,
-            on_conflict=on_conflict,
-            expected_preview_token=expected_preview_token,
+            write=req_write,
+            overwrite=conflict_mode.overwrite,
+            on_conflict=conflict_mode.on_conflict,
+            expected_preview_token=token,
         ),
         {"request": BundleImportError},
     )

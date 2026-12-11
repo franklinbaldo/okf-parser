@@ -11,7 +11,8 @@ import { toMarkdown } from "mdast-util-to-markdown";
 import { frontmatter } from "micromark-extension-frontmatter";
 import { gfm } from "micromark-extension-gfm";
 
-import { discoverMarkdown } from "./core.js";
+import { discoverMarkdown, splitFrontmatterSource } from "./core.js";
+import { normalizeNewlines } from "./digests.js";
 
 const BLOCK_CONTAINERS = new Set([
   "root",
@@ -23,27 +24,75 @@ const BLOCK_CONTAINERS = new Set([
   "tableCell",
   "footnoteDefinition",
 ]);
-const LEAF_BLOCKS = new Set([
-  "yaml",
-  "code",
-  "heading",
-  "html",
-  "paragraph",
-  "thematicBreak",
-  "definition",
-]);
 const PREFERRED_FRONTMATTER_KEYS = ["type", "title", "description"] as const;
 const SIMPLE_KEY = /^[A-Za-z_][A-Za-z0-9_.-]*$/u;
 const UNSAFE_VALUE_PREFIXES = new Set(["-", "?", ":", ",", "[", "]", "{", "}", "#", "&", "*", "!", "|", ">", "'", '"', "%", "@", "`"]);
 
 export type ProtectedAttribute = string | number | boolean | null | readonly string[];
 
-export interface ProtectedBlockRecord {
-  readonly type: string;
-  readonly depth: number;
-  readonly attributes: Readonly<Record<string, ProtectedAttribute>>;
-  readonly content?: string;
-}
+export type ProtectedBlockRecord =
+  | {
+      readonly type: "heading";
+      readonly depth: number;
+      readonly attributes: Readonly<{ readonly depth: number | null }>;
+    }
+  | {
+      readonly type: "list";
+      readonly depth: number;
+      readonly attributes: Readonly<{
+        readonly ordered: boolean | null;
+        readonly start: number | null;
+        readonly spread: boolean | null;
+      }>;
+    }
+  | {
+      readonly type: "listItem";
+      readonly depth: number;
+      readonly attributes: Readonly<{
+        readonly spread: boolean | null;
+        readonly checked: boolean | null;
+      }>;
+    }
+  | {
+      readonly type: "code";
+      readonly depth: number;
+      readonly attributes: Readonly<{
+        readonly lang: string | null;
+        readonly meta: string | null;
+      }>;
+      readonly content: string;
+    }
+  | {
+      readonly type: "table";
+      readonly depth: number;
+      readonly attributes: Readonly<{ readonly align: readonly string[] }>;
+    }
+  | {
+      readonly type: "definition";
+      readonly depth: number;
+      readonly attributes: Readonly<{
+        readonly identifier: string | null;
+        readonly label: string | null;
+        readonly url: string | null;
+        readonly title: string | null;
+      }>;
+    }
+  | {
+      readonly type: "footnoteDefinition";
+      readonly depth: number;
+      readonly attributes: Readonly<{ readonly identifier: string | null }>;
+    }
+  | {
+      readonly type: "yaml" | "html";
+      readonly depth: number;
+      readonly attributes: Readonly<Record<string, never>>;
+      readonly content: string;
+    }
+  | {
+      readonly type: "blockquote" | "tableRow" | "tableCell" | "paragraph" | "thematicBreak";
+      readonly depth: number;
+      readonly attributes: Readonly<Record<string, never>>;
+    };
 
 export interface FormatOptions {
   readonly exclude?: readonly string[];
@@ -59,6 +108,16 @@ export interface FormatReport {
   readonly clean: boolean;
   readonly succeeded: boolean;
 }
+
+type FileFormatOutcome =
+  | { readonly kind: "unchanged"; readonly relative: string }
+  | {
+      readonly kind: "changed";
+      readonly relative: string;
+      readonly absolutePath: string;
+      readonly formatted: string;
+    }
+  | { readonly kind: "skipped"; readonly relative: string };
 
 function parseMarkdown(text: string) {
   return fromMarkdown(text, {
@@ -127,13 +186,14 @@ export function canonicalizeSimpleFrontmatterBlock(block: string): string {
 }
 
 function orderedSimpleFrontmatter(text: string): string {
-  if (!text.startsWith("---\n")) return text;
-  const closing = text.indexOf("\n---\n", 4);
-  if (closing < 0) return text;
-  const frontmatterText = text.slice(4, closing);
-  const ordered = canonicalizeSimpleFrontmatterBlock(frontmatterText);
-  if (ordered === frontmatterText) return text;
-  return `---\n${ordered}\n---\n${text.slice(closing + 5)}`;
+  const split = splitFrontmatterSource(text);
+  if (split.kind !== "present") return text;
+  const normalizedYaml = normalizeNewlines(split.yaml);
+  const ordered = canonicalizeSimpleFrontmatterBlock(normalizedYaml);
+  if (ordered === normalizedYaml) return text;
+  return ordered === ""
+    ? `---\n---\n${split.body}`
+    : `---\n${ordered}\n---\n${split.body}`;
 }
 
 function isParent(node: Node): node is Parent {
@@ -161,47 +221,92 @@ function stringArray(value: unknown): readonly string[] {
   return Object.freeze(value.map((item) => (typeof item === "string" ? item : "")));
 }
 
-function protectedAttributes(node: Node): Readonly<Record<string, ProtectedAttribute>> {
+function emptyAttributes(): Readonly<Record<string, never>> {
+  return Object.freeze({});
+}
+
+function toProtectedBlockRecord(node: Node, depth: number): ProtectedBlockRecord | null {
   const record = recordOf(node);
   switch (node.type) {
     case "heading":
-      return Object.freeze({ depth: nullableNumber(record.depth) });
+      return Object.freeze({
+        type: "heading",
+        depth,
+        attributes: Object.freeze({ depth: nullableNumber(record.depth) }),
+      });
     case "list":
       return Object.freeze({
-        ordered: nullableBoolean(record.ordered),
-        start: nullableNumber(record.start),
-        spread: nullableBoolean(record.spread),
+        type: "list",
+        depth,
+        attributes: Object.freeze({
+          ordered: nullableBoolean(record.ordered),
+          start: nullableNumber(record.start),
+          spread: nullableBoolean(record.spread),
+        }),
       });
     case "listItem":
       return Object.freeze({
-        spread: nullableBoolean(record.spread),
-        checked: nullableBoolean(record.checked),
+        type: "listItem",
+        depth,
+        attributes: Object.freeze({
+          spread: nullableBoolean(record.spread),
+          checked: nullableBoolean(record.checked),
+        }),
       });
     case "code":
       return Object.freeze({
-        lang: nullableString(record.lang),
-        meta: nullableString(record.meta),
+        type: "code",
+        depth,
+        attributes: Object.freeze({
+          lang: nullableString(record.lang),
+          meta: nullableString(record.meta),
+        }),
+        content: typeof record.value === "string" ? record.value : "",
       });
     case "table":
-      return Object.freeze({ align: stringArray(record.align) });
+      return Object.freeze({
+        type: "table",
+        depth,
+        attributes: Object.freeze({ align: stringArray(record.align) }),
+      });
     case "definition":
       return Object.freeze({
-        identifier: nullableString(record.identifier),
-        label: nullableString(record.label),
-        url: nullableString(record.url),
-        title: nullableString(record.title),
+        type: "definition",
+        depth,
+        attributes: Object.freeze({
+          identifier: nullableString(record.identifier),
+          label: nullableString(record.label),
+          url: nullableString(record.url),
+          title: nullableString(record.title),
+        }),
       });
     case "footnoteDefinition":
-      return Object.freeze({ identifier: nullableString(record.identifier) });
+      return Object.freeze({
+        type: "footnoteDefinition",
+        depth,
+        attributes: Object.freeze({ identifier: nullableString(record.identifier) }),
+      });
+    case "yaml":
+    case "html":
+      return Object.freeze({
+        type: node.type,
+        depth,
+        attributes: emptyAttributes(),
+        content: typeof record.value === "string" ? record.value : "",
+      });
+    case "blockquote":
+    case "tableRow":
+    case "tableCell":
+    case "paragraph":
+    case "thematicBreak":
+      return Object.freeze({
+        type: node.type,
+        depth,
+        attributes: emptyAttributes(),
+      });
     default:
-      return Object.freeze({});
+      return null;
   }
-}
-
-function protectedContent(node: Node): string | undefined {
-  if (node.type !== "yaml" && node.type !== "code" && node.type !== "html") return undefined;
-  const value = recordOf(node).value;
-  return typeof value === "string" ? value : "";
 }
 
 function collectProtectedBlocks(
@@ -209,16 +314,9 @@ function collectProtectedBlocks(
   depth: number,
   output: ProtectedBlockRecord[],
 ): void {
-  if (node.type !== "root" && (BLOCK_CONTAINERS.has(node.type) || LEAF_BLOCKS.has(node.type))) {
-    const content = protectedContent(node);
-    output.push(
-      Object.freeze({
-        type: node.type,
-        depth,
-        attributes: protectedAttributes(node),
-        ...(content === undefined ? {} : { content }),
-      }),
-    );
+  if (node.type !== "root") {
+    const protectedRecord = toProtectedBlockRecord(node, depth);
+    if (protectedRecord !== null) output.push(protectedRecord);
   }
   if (!BLOCK_CONTAINERS.has(node.type) || !isParent(node)) return;
   for (const child of node.children) collectProtectedBlocks(child, depth + 1, output);
@@ -274,9 +372,7 @@ export async function formatPath(
     ...(options.exclude === undefined ? {} : { exclude: options.exclude }),
     ...(options.signal === undefined ? {} : { signal: options.signal }),
   });
-  const changedPaths: string[] = [];
-  const skippedPaths: string[] = [];
-  const pending: Array<readonly [string, string]> = [];
+  const outcomes: FileFormatOutcome[] = [];
 
   for (const markdownPath of paths) {
     options.signal?.throwIfAborted();
@@ -285,27 +381,40 @@ export async function formatPath(
     try {
       original = await readUtf8(markdownPath);
     } catch {
-      skippedPaths.push(relative);
+      outcomes.push({ kind: "skipped", relative });
       continue;
     }
     const formatted = safeFormatPathText(original);
     if (formatted === null) {
-      skippedPaths.push(relative);
+      outcomes.push({ kind: "skipped", relative });
       continue;
     }
-    if (formatted === original) continue;
-    changedPaths.push(relative);
-    pending.push([markdownPath, formatted]);
+    if (formatted === original) {
+      outcomes.push({ kind: "unchanged", relative });
+      continue;
+    }
+    outcomes.push({ kind: "changed", relative, absolutePath: markdownPath, formatted });
   }
+
+  const changed = outcomes.filter(
+    (outcome): outcome is Extract<FileFormatOutcome, { readonly kind: "changed" }> =>
+      outcome.kind === "changed",
+  );
+  const skipped = outcomes.filter(
+    (outcome): outcome is Extract<FileFormatOutcome, { readonly kind: "skipped" }> =>
+      outcome.kind === "skipped",
+  );
 
   const written = options.write === true;
   if (written) {
-    for (const [markdownPath, formatted] of pending) {
+    for (const outcome of changed) {
       options.signal?.throwIfAborted();
-      await writeFile(markdownPath, formatted, "utf8");
+      await writeFile(outcome.absolutePath, outcome.formatted, "utf8");
     }
   }
 
+  const changedPaths = changed.map((outcome) => outcome.relative);
+  const skippedPaths = skipped.map((outcome) => outcome.relative);
   const clean = changedPaths.length === 0 && skippedPaths.length === 0;
   const succeeded = skippedPaths.length === 0 && (written || changedPaths.length === 0);
   return Object.freeze({

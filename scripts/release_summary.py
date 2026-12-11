@@ -27,6 +27,7 @@ from typing import Any
 
 
 def _rows(manifest: dict[str, Any], native_npm: list[str]) -> list[str]:
+    manifest_paths = {artifact["path"] for artifact in manifest["artifacts"]}
     rows = [
         f"| `{artifact['path']}` | {artifact['size']} | `{artifact['sha256']}` |"
         for artifact in manifest["artifacts"]
@@ -34,6 +35,7 @@ def _rows(manifest: dict[str, Any], native_npm: list[str]) -> list[str]:
     rows.extend(
         f"| `native-npm/{filename}` | native companion | verified separately |"
         for filename in native_npm
+        if f"native-npm/{filename}" not in manifest_paths
     )
     return rows
 

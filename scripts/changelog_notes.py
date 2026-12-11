@@ -24,11 +24,20 @@ from __future__ import annotations
 
 import argparse
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 
 class FragmentError(ValueError):
     """Report a missing or malformed set of release-note fragments."""
+
+
+@dataclass(frozen=True)
+class Fragment:
+    """One parsed release-note fragment."""
+
+    metadata: dict[str, str]
+    body: str
 
 
 def fragment_paths(root: Path, version: str) -> list[Path]:
@@ -44,8 +53,8 @@ def fragment_paths(root: Path, version: str) -> list[Path]:
     return paths
 
 
-def fragment_body(path: Path) -> str:
-    """Return a fragment's Markdown, without its frontmatter."""
+def parse_fragment(path: Path) -> Fragment:
+    """Parse a fragment's YAML-like frontmatter and non-empty Markdown body."""
     try:
         text = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeError) as exc:
@@ -55,16 +64,44 @@ def fragment_body(path: Path) -> str:
     if not lines or lines[0].strip() != "---":
         message = f"{path} has no frontmatter"
         raise FragmentError(message)
-    try:
-        end = lines.index("---", 1)
-    except ValueError as exc:
+    end: int | None = None
+    for index in range(1, len(lines)):
+        if lines[index].strip() == "---":
+            end = index
+            break
+    if end is None:
         message = f"{path} has unterminated frontmatter"
-        raise FragmentError(message) from exc
+        raise FragmentError(message)
+    metadata: dict[str, str] = {}
+    for line in lines[1:end]:
+        key, separator, value = line.partition(":")
+        if not separator or not key.strip() or not value.strip():
+            message = f"unsupported frontmatter line in {path}: {line!r}"
+            raise FragmentError(message)
+        metadata[key.strip()] = value.strip()
     body = "\n".join(lines[end + 1 :]).strip()
     if not body:
         message = f"{path} has frontmatter but no notes"
         raise FragmentError(message)
-    return body
+    return Fragment(metadata=metadata, body=body)
+
+
+def validate_fragment(path: Path, *, root: Path | None = None) -> Fragment:
+    """Validate that a fragment declares Release Note metadata and non-empty notes."""
+    fragment = parse_fragment(path)
+    label = path.relative_to(root).as_posix() if root is not None else str(path)
+    if fragment.metadata.get("type") != "Release Note":
+        message = f"{label} must declare type: Release Note"
+        raise FragmentError(message)
+    if not fragment.metadata.get("title"):
+        message = f"{label} must declare a title"
+        raise FragmentError(message)
+    return fragment
+
+
+def fragment_body(path: Path) -> str:
+    """Return a fragment's Markdown, without its frontmatter."""
+    return parse_fragment(path).body
 
 
 def render(root: Path, version: str) -> str:

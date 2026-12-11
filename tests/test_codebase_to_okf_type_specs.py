@@ -92,3 +92,54 @@ def test_finalizer_uses_init_lifecycle_and_reaches_normative_fixed_point(tmp_pat
     assert repeated.returncode == 0, repeated.stderr
     assert json.loads(repeated.stdout)["created_specs"] == []
     assert _snapshot(output) == before
+
+
+def test_finalizer_recovers_from_unauthored_stubs_and_handles_codeimportresolution(
+    tmp_path: Path,
+) -> None:
+    from okf_parser.service import init_bundle  # noqa: PLC0415
+
+    source = tmp_path / "source"
+    output = tmp_path / "bundle"
+    (source / "pkg").mkdir(parents=True)
+    (source / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (source / "pkg" / "mod.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (source / "app.py").write_text(
+        "import pkg.mod\n\ndef main() -> int:\n    return pkg.mod.VALUE\n",
+        encoding="utf-8",
+    )
+
+    generated = _run(GENERATOR, source, output)
+    assert generated.returncode == 0, generated.stderr
+
+    # Simulate an interrupted run that left canonical TODO stubs and a partial stub on disk.
+    init_bundle(str(output), SPEC_TEMPLATE, write=True)
+    partial_stub = output / "docs" / "types" / "codecall.md"
+    partial_stub.write_text(
+        "---\ntype: Spec\ntitle: CodeCall\n---\n\n# CodeCall\n",
+        encoding="utf-8",
+    )
+
+    recovered = _run(FINALIZER, output)
+    assert recovered.returncode == 0, recovered.stderr
+    payload = json.loads(recovered.stdout)
+    assert "docs/types/codecall.md" in payload["created_specs"]
+    assert "docs/types/codemodule.md" in payload["created_specs"]
+    assert validate_path(output, require_spec=SPEC_TEMPLATE, normative_spec=True).is_conformant
+    for path in (output / "docs" / "types").glob("*.md"):
+        assert "TODO:" not in path.read_text(encoding="utf-8")
+
+    resolver = SKILL_ROOT / "scripts" / "resolve_codebase_okf.py"
+    resolved = _run(resolver, output)
+    assert resolved.returncode == 0, resolved.stderr
+
+    # Re-running finalizer after resolve_codebase_okf must succeed even if its stub is reset.
+    res_spec = output / "docs" / "types" / "codeimportresolution.md"
+    res_spec.write_text(
+        "---\ntype: Spec\n---\n\n# CodeImportResolution\n\nTODO: stub\n",
+        encoding="utf-8",
+    )
+    after_resolve = _run(FINALIZER, output)
+    assert after_resolve.returncode == 0, after_resolve.stderr
+    assert "docs/types/codeimportresolution.md" in json.loads(after_resolve.stdout)["created_specs"]
+    assert validate_path(output, require_spec=SPEC_TEMPLATE, normative_spec=True).is_conformant

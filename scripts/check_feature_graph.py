@@ -11,9 +11,18 @@ from __future__ import annotations
 
 import json
 import subprocess
+from typing import Any, TypedDict
 
 
-SCENARIOS = {
+class Scenario(TypedDict):
+    """Feature activation expectations for one build mode."""
+
+    features: list[str]
+    present: set[str]
+    absent: set[str]
+
+
+SCENARIOS: dict[str, Scenario] = {
     "engine": {
         "features": [],
         "present": {"okf-engine"},
@@ -37,7 +46,7 @@ SCENARIOS = {
 }
 
 
-def reachable_package_names(metadata: dict[str, object]) -> set[str]:
+def reachable_package_names(metadata: dict[str, Any]) -> set[str]:
     packages = {package["id"]: package["name"] for package in metadata["packages"]}
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
     root = next(package["id"] for package in metadata["packages"] if package["name"] == "okf-core")
@@ -52,7 +61,7 @@ def reachable_package_names(metadata: dict[str, object]) -> set[str]:
     return {packages[package_id] for package_id in seen}
 
 
-def metadata(features: list[str]) -> dict[str, object]:
+def metadata(features: list[str]) -> dict[str, Any]:
     command = [
         "cargo",
         "metadata",

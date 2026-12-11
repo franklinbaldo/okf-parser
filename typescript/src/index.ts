@@ -4,6 +4,7 @@ export {
   ExclusionRules,
   OkfParserError,
   checkBundle,
+  compareDiagnostics,
   conceptId,
   discoverMarkdown,
   graphBundle,
@@ -106,11 +107,19 @@ export { PROTOCOL_VERSION } from "./version.js";
 export {
   RustCoreError,
   packagedRustCore,
+  resolveEngine,
   resolveRustCore,
+  runRustProcess,
   rustLoadBundle,
   rustMarkdownFactsBatch,
 } from "./rust-core.js";
-export type { EngineMode } from "./rust-core.js";
+export type {
+  EngineMode,
+  EngineSelection,
+  ProcessOutcome,
+  ResolvedEngine,
+  RustProcessSpec,
+} from "./rust-core.js";
 import { PROTOCOL_VERSION } from "./version.js";
 
 export const capabilityManifest = Object.freeze({

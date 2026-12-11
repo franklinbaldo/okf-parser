@@ -1,9 +1,15 @@
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { describe, expect, test } from "vitest";
 
-import { parseDocumentContent } from "../src/index.js";
+import {
+  DocumentParseError,
+  checkBundle,
+  parseDocumentContent,
+  splitOptionalFrontmatter,
+} from "../src/index.js";
 
 interface ConformanceCase {
   readonly name: string;
@@ -43,4 +49,15 @@ test("frontmatter delimiter must be an isolated line", () => {
   expect(() =>
     parseDocumentContent("---\ntype: Reference\n--- nope\n# Body\n", "invalid.md"),
   ).toThrow(/frontmatter delimited/u);
+});
+
+test("splitOptionalFrontmatter treats thematic breaks ---- as absent frontmatter", async () => {
+  expect(splitOptionalFrontmatter("----\n# Heading\n")).toEqual([null, "----\n# Heading\n"]);
+  expect(splitOptionalFrontmatter("--- nope\n# Heading\n")).toEqual([null, "--- nope\n# Heading\n"]);
+  expect(() => splitOptionalFrontmatter("---\ntype: Reference\n")).toThrow(DocumentParseError);
+
+  const root = await mkdtemp(path.join(tmpdir(), "okf-thematic-break-"));
+  await writeFile(path.join(root, "index.md"), "----\n# Knowledge\n");
+  const report = await checkBundle(root);
+  expect(report.conformant).toBe(true);
 });

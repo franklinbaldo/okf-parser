@@ -44,13 +44,26 @@ async function count(connection: DuckDBConnection, table: string): Promise<numbe
 }
 
 function logicalPayload(value: DeclaredLogicalType): Record<string, unknown> {
-  return {
-    sql: value.sql,
-    family: value.family,
-    ...(value.precision === undefined ? {} : { precision: value.precision }),
-    ...(value.scale === undefined ? {} : { scale: value.scale }),
-    ...(value.element === undefined ? {} : { element: logicalPayload(value.element) }),
-  };
+  switch (value.family) {
+    case "decimal":
+      return {
+        sql: value.sql,
+        family: value.family,
+        precision: value.precision,
+        scale: value.scale,
+      };
+    case "list":
+      return {
+        sql: value.sql,
+        family: value.family,
+        element: logicalPayload(value.element),
+      };
+    default:
+      return {
+        sql: value.sql,
+        family: value.family,
+      };
+  }
 }
 
 test("materializes ordinary queryable tables", async () => {
@@ -242,4 +255,28 @@ test("requires the RFC 0006 catalog post-condition", async () => {
   await expect(
     compileDeclaredTypeContracts(root, { specTemplate: "docs/types/{slug}.md" }),
   ).rejects.toBeInstanceOf(DeclaredSchemaError);
+});
+
+test("exportDuckDb closes DuckDBInstance cleanly across consecutive exports and aligns diagnostics order", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "okf-duckdb-instance-close-"));
+  await writeFile(path.join(root, "b.md"), "not frontmatter");
+  await writeFile(path.join(root, "A.md"), "not frontmatter");
+  const dbDir = await mkdtemp(path.join(tmpdir(), "okf-duckdb-db-"));
+  const database = path.join(dbDir, "bundle.duckdb");
+
+  const loaded = await loadBundle(root);
+  await exportDuckDb(root, { database });
+  await exportDuckDb(root, { database, overwrite: true });
+
+  const instance = await DuckDBInstance.create(database);
+  try {
+    const connection = await instance.connect();
+    connections.push(connection);
+    const reader = await connection.runAndReadAll("SELECT path FROM okf.diagnostics");
+    expect(reader.getRowsJS().map((row) => row[0])).toEqual(
+      loaded.diagnostics.map((item) => item.path),
+    );
+  } finally {
+    instance.closeSync();
+  }
 });

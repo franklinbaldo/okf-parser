@@ -84,7 +84,7 @@ test("bounded read-ahead admits no work after cancellation", async () => {
   const read = async (filePath: string): Promise<ReadUtf8Result> => {
     admitted.push(filePath);
     if (filePath === "a.md") await firstBlocked;
-    return { filePath, text: "" };
+    return { ok: true, filePath, text: "" };
   };
   const iterator = readUtf8Ordered(
     ["a.md", "b.md", "c.md"],
@@ -111,9 +111,74 @@ test("bounded read-ahead admits no work after cancellation", async () => {
     alreadyAborted.signal,
     async (filePath) => {
       neverAdmitted.push(filePath);
-      return { filePath, text: "" };
+      return { ok: true, filePath, text: "" };
     },
   );
   await expect(abortedIterator.next()).rejects.toMatchObject({ name: "AbortError" });
   expect(neverAdmitted).toEqual([]);
+});
+
+test("readUtf8Ordered validates concurrency and prevents unhandled rejection of orphaned promises on early return", async () => {
+  await expect(readUtf8Ordered(["a.md"], 0).next()).rejects.toMatchObject({
+    code: "OKF_READ_CONCURRENCY",
+  });
+  await expect(readUtf8Ordered(["a.md"], -2).next()).rejects.toMatchObject({
+    code: "OKF_READ_CONCURRENCY",
+  });
+
+  let rejectSecond: ((reason?: unknown) => void) | undefined;
+  const secondPromise = new Promise<ReadUtf8Result>((_resolve, reject) => {
+    rejectSecond = reject;
+  });
+  const iterator = readUtf8Ordered(
+    ["a.md", "b.md"],
+    2,
+    undefined,
+    async (filePath) => {
+      if (filePath === "a.md") return { ok: true, filePath, text: "" };
+      return secondPromise;
+    },
+  );
+  const first = await iterator.next();
+  expect(first.value).toEqual({ ok: true, filePath: "a.md", text: "" });
+  await iterator.return(undefined);
+  rejectSecond?.(new Error("orphaned read failed"));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+});
+
+test("iterative Tarjan SCC handles cycles, self-loops, and deep graphs without stack overflow", async () => {
+  const cyclic = await mkdtemp(path.join(tmpdir(), "okf-tarjan-cycle-"));
+  await writeFile(path.join(cyclic, "a.md"), "---\ntype: Node\n---\n[B](b.md)\n");
+  await writeFile(path.join(cyclic, "b.md"), "---\ntype: Node\n---\n[A](a.md)\n");
+  await writeFile(path.join(cyclic, "self.md"), "---\ntype: Node\n---\n[Self](self.md)\n");
+  expect(await graphBundle(cyclic)).toMatchObject({
+    nodes: 3,
+    edges: 3,
+    weakly_connected_components: 2,
+    strongly_connected_components: 2,
+    directed_acyclic: false,
+  });
+
+  const deep = await mkdtemp(path.join(tmpdir(), "okf-tarjan-deep-"));
+  const count = 3500;
+  for (let start = 0; start < count; start += 100) {
+    const end = Math.min(count, start + 100);
+    await Promise.all(
+      Array.from({ length: end - start }, (_, offset) => {
+        const idx = start + offset;
+        const link = idx + 1 < count ? `[Next](n${String(idx + 1).padStart(4, "0")}.md)\n` : "";
+        return writeFile(
+          path.join(deep, `n${String(idx).padStart(4, "0")}.md`),
+          `---\ntype: Chain\n---\n${link}`,
+        );
+      }),
+    );
+  }
+  expect(await graphBundle(deep, { readConcurrency: 64 })).toMatchObject({
+    nodes: count,
+    edges: count - 1,
+    weakly_connected_components: 1,
+    strongly_connected_components: count,
+    directed_acyclic: true,
+  });
 });

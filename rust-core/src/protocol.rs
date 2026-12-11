@@ -8,12 +8,12 @@ use okf_engine::frontmatter::render_document;
 use okf_engine::write::{
     EditOutcome, EditReport, EditRequest, ValidationItem, WriteError, edit_concept,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use std::path::PathBuf;
 
 use okf_db::declared::{DeclaredSchema, parse_declared_schema};
 use okf_db::export::{ExportError, ExportOptions};
-use okf_db::import::{ConflictPolicy, ImportReport};
+use okf_db::import::{ConflictPolicy, ImportReport, TypedImportRequest};
 use okf_db::query::{QueryError, QueryOptions, QueryResult, query_bundle};
 use okf_db::relational::{RelationalSchema, RelationalSchemaError, parse_relational_schema};
 use okf_db::source::SourceRows;
@@ -21,11 +21,12 @@ use okf_engine::check::{CheckError, CheckReport};
 use okf_engine::format::FormatTreeError;
 use okf_engine::search::{Detail, Mode, SearchError, SearchOutput, SearchRequest, SearchResults};
 use okf_engine::{BundleData, ConceptGraph, GraphSummary, LoadError};
+use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize};
 
 use crate::commands::{
-    ApplyFailure, ApplyInput, ApplyResult, CheckFailure, CheckOptions, ExportAnswer, InitError,
-    InitReport,
+    ApplyAnswer, ApplyFailure, ApplyInput, CheckFailure, CheckOptions, ExportAnswer, InitError,
+    InitOutcome, SchemaAnswer, SchemaFailure, SchemaRequestTarget, TypedApplyRequest,
 };
 
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -49,10 +50,28 @@ impl<'a> LoadResponse<'a> {
     }
 }
 
+/// Wire error category mapped by the Python shell to an exception type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ErrorKind {
+    Request,
+    Io,
+    SpecTemplate,
+    RelationalSchema,
+    DeclaredSchema,
+    Query,
+    SchemaCast,
+    SchemaNameCollision,
+    GraphqlNameCollision,
+    SchemaReference,
+    Projection,
+    SchemaExport,
+}
+
 /// Why a command could not produce a result; the shell maps `kind` to an exception.
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct ProtocolError {
-    kind: &'static str,
+    kind: ErrorKind,
     message: String,
 }
 
@@ -61,7 +80,11 @@ impl ProtocolError {
     /// `kind` says whether the request (`request`) or the environment (`io`)
     /// is at fault; only this layer turns errors into prose.
     fn from_write(error: &WriteError, command: &str) -> Self {
-        let kind = if error.is_request() { "request" } else { "io" };
+        let kind = if error.is_request() {
+            ErrorKind::Request
+        } else {
+            ErrorKind::Io
+        };
         let message = match error {
             WriteError::ChangedDuringRead { path } => {
                 format!("file changed while {command} was reading it: {path}")
@@ -98,87 +121,98 @@ impl<T> Response<T> {
 }
 
 /// The JSON shape `preview_concept_edit` / `write_concept_edit` have always
-/// returned; built only here, from the engine's `EditReport`.
-#[derive(Debug, Serialize, PartialEq, Eq)]
-pub struct EditResult {
-    concept_id: String,
-    path: String,
-    source_digest: String,
-    candidate_source_digest: String,
-    candidate_parsed_digest: String,
-    changed: bool,
-    succeeded: bool,
-    written: bool,
-    validation: Vec<ValidationItem>,
-    conflict_paths: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<&'static str>,
+/// returned; serialized directly from the engine's `EditReport`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct EditWireReport(pub EditReport);
+
+impl From<EditReport> for EditWireReport {
+    fn from(report: EditReport) -> Self {
+        Self(report)
+    }
 }
 
-impl From<EditReport> for EditResult {
-    fn from(report: EditReport) -> Self {
-        let mut validation = Vec::new();
-        let mut conflict_paths = Vec::new();
-        let (changed, written, error) = match report.outcome {
-            EditOutcome::Unchanged => (false, false, None),
-            EditOutcome::Stale => {
-                conflict_paths.push(report.path.clone());
-                (
-                    false,
-                    false,
-                    Some("concept source changed since it was read"),
-                )
-            }
-            EditOutcome::Previewed => (true, false, None),
-            EditOutcome::Written => (true, true, None),
-            EditOutcome::Invalid(items) => {
-                validation = items;
-                let error = "candidate bundle introduces new normative diagnostics";
-                (true, false, Some(error))
-            }
-            EditOutcome::Conflict(paths) => {
-                conflict_paths = paths;
-                (
-                    true,
-                    false,
-                    Some("the bundle changed since edit validated it"),
-                )
-            }
+impl Serialize for EditWireReport {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let report = &self.0;
+        let empty_paths: &[String] = &[];
+        let empty_validation: &[ValidationItem] = &[];
+        let single_path = std::slice::from_ref(&report.path);
+        let (changed, succeeded, written, validation, conflict_paths, error): (
+            bool,
+            bool,
+            bool,
+            &[ValidationItem],
+            &[String],
+            Option<&str>,
+        ) = match &report.outcome {
+            EditOutcome::Unchanged => (false, true, false, empty_validation, empty_paths, None),
+            EditOutcome::Stale => (
+                false,
+                false,
+                false,
+                empty_validation,
+                single_path,
+                Some("concept source changed since it was read"),
+            ),
+            EditOutcome::Previewed => (true, true, false, empty_validation, empty_paths, None),
+            EditOutcome::Written => (true, true, true, empty_validation, empty_paths, None),
+            EditOutcome::Invalid(items) => (
+                true,
+                false,
+                false,
+                items.as_slice(),
+                empty_paths,
+                Some("candidate bundle introduces new normative diagnostics"),
+            ),
+            EditOutcome::Conflict(paths) => (
+                true,
+                false,
+                false,
+                empty_validation,
+                paths.as_slice(),
+                Some("the bundle changed since edit validated it"),
+            ),
         };
-        Self {
-            concept_id: report.concept_id,
-            path: report.path,
-            source_digest: report.source_digest,
-            candidate_source_digest: report.candidate.source,
-            candidate_parsed_digest: report.candidate.parsed,
-            changed,
-            succeeded: error.is_none(),
-            written,
-            validation,
-            conflict_paths,
-            error,
+        let len = 10 + usize::from(error.is_some());
+        let mut state = serializer.serialize_struct("EditWireReport", len)?;
+        state.serialize_field("concept_id", &report.concept_id)?;
+        state.serialize_field("path", &report.path)?;
+        state.serialize_field("source_digest", &report.source_digest)?;
+        state.serialize_field("candidate_source_digest", &report.candidate.source)?;
+        state.serialize_field("candidate_parsed_digest", &report.candidate.parsed)?;
+        state.serialize_field("changed", &changed)?;
+        state.serialize_field("succeeded", &succeeded)?;
+        state.serialize_field("written", &written)?;
+        state.serialize_field("validation", validation)?;
+        state.serialize_field("conflict_paths", conflict_paths)?;
+        if let Some(error) = error {
+            state.serialize_field("error", error)?;
         }
+        state.end()
     }
 }
 
 impl ProtocolError {
     fn request(error: &dyn std::error::Error) -> Self {
         Self {
-            kind: "request",
+            kind: ErrorKind::Request,
             message: error.to_string(),
         }
     }
 
     fn io(error: &dyn std::error::Error) -> Self {
         Self {
-            kind: "io",
+            kind: ErrorKind::Io,
             message: error.to_string(),
         }
     }
 
     fn spec_template(error: &dyn std::error::Error) -> Self {
         Self {
-            kind: "spec_template",
+            kind: ErrorKind::SpecTemplate,
             message: error.to_string(),
         }
     }
@@ -220,11 +254,9 @@ struct CheckRequest {
 impl ProtocolError {
     fn from_check(error: &CheckFailure) -> Self {
         match error {
+            CheckFailure::NormativeRequiresSpec => Self::request(error),
             CheckFailure::Check(CheckError::SpecTemplate(_)) => Self::spec_template(error),
             CheckFailure::Check(CheckError::Load(load)) => Self::from_load(load),
-            CheckFailure::Relational(RelationalSchemaError::Script(_)) => {
-                Self::relational_schema(error)
-            }
             CheckFailure::Relational(RelationalSchemaError::Read { .. }) => Self::request(error),
             CheckFailure::Relational(_) => Self::relational_schema(error),
         }
@@ -232,14 +264,14 @@ impl ProtocolError {
 
     fn relational_schema(error: &dyn std::error::Error) -> Self {
         Self {
-            kind: "relational_schema",
+            kind: ErrorKind::RelationalSchema,
             message: error.to_string(),
         }
     }
 
     fn declared_schema(error: &dyn std::error::Error) -> Self {
         Self {
-            kind: "declared_schema",
+            kind: ErrorKind::DeclaredSchema,
             message: error.to_string(),
         }
     }
@@ -273,7 +305,7 @@ struct InitRequest {
 }
 
 /// `__init`: the specification scaffold and, on request, starter schemas.
-pub fn init(request: &str) -> Result<Response<InitReport>, serde_json::Error> {
+pub fn init(request: &str) -> Result<Response<InitOutcome>, serde_json::Error> {
     let request: InitRequest = serde_json::from_str(request)?;
     let outcome = crate::commands::init(
         &request.path,
@@ -349,7 +381,7 @@ pub fn sql(request: &str) -> Result<Response<QueryResult>, serde_json::Error> {
             QueryError::SpecTemplate(_) => ProtocolError::spec_template(&error),
             QueryError::Declared(_) => ProtocolError::declared_schema(&error),
             QueryError::Query(_) | QueryError::NotAQuery => ProtocolError {
-                kind: "query",
+                kind: ErrorKind::Query,
                 message: error.to_string(),
             },
             QueryError::Typed(_) => ProtocolError::request(&error),
@@ -444,6 +476,7 @@ enum SchemaTarget {
     Contracts,
     Json,
     Zod,
+    Pydantic,
     Graphql,
 }
 
@@ -468,57 +501,93 @@ struct SchemaRequestJson {
     refs: okf_db::schema::RefsMode,
 }
 
+/// Typed wire response for `__schema`.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum SchemaProtocolAnswer {
+    Contracts {
+        contracts: Vec<okf_db::schema::Contract>,
+    },
+    Json(Value),
+    Text {
+        text: String,
+    },
+    Graphql {
+        #[serde(flatten)]
+        sdl: okf_db::schema::GraphqlSdl,
+        contracts: Vec<okf_db::schema::Contract>,
+    },
+}
+
 fn schema_error(error: &okf_db::schema::SchemaError) -> ProtocolError {
+    use okf_db::schema::SchemaError;
     match error {
-        okf_db::schema::SchemaError::Load(load) => ProtocolError::from_load(load),
-        other => ProtocolError {
-            kind: other.kind(),
-            message: other.to_string(),
-        },
+        SchemaError::Load(load) => ProtocolError::from_load(load),
+        other => {
+            let kind = match other {
+                SchemaError::Load(_) => unreachable!(),
+                SchemaError::Cast(_) => ErrorKind::SchemaCast,
+                SchemaError::NameCollision(_) => ErrorKind::SchemaNameCollision,
+                SchemaError::GraphqlNameCollision(_) => ErrorKind::GraphqlNameCollision,
+                SchemaError::Reference(_) => ErrorKind::SchemaReference,
+                SchemaError::Projection(_) => ErrorKind::Projection,
+                SchemaError::Export(_) => ErrorKind::SchemaExport,
+                SchemaError::SpecTemplate(_) => ErrorKind::SpecTemplate,
+                SchemaError::Relational(_) => ErrorKind::RelationalSchema,
+            };
+            ProtocolError {
+                kind,
+                message: other.to_string(),
+            }
+        }
     }
 }
 
-fn run_schema(request: SchemaRequestJson) -> Result<Value, ProtocolError> {
-    use okf_db::schema::{
-        RefsMode, SchemaOptions, build_contracts, render_graphql, render_json_schema, render_zod,
-    };
-    let graphql = matches!(request.target, SchemaTarget::Graphql);
+fn run_schema(request: SchemaRequestJson) -> Result<SchemaProtocolAnswer, ProtocolError> {
+    use okf_db::schema::{SchemaError, SchemaOptions, ZodImport};
     let options = SchemaOptions {
         exclude: request.exclude,
         infer_types: request.infer_types,
         casts: request.casts,
         spec_template: request.spec_template,
-        relational_schema: if graphql {
-            None
-        } else {
-            request.relational_schema
-        },
-        refs: if graphql { RefsMode::Key } else { request.refs },
+        relational_schema: request.relational_schema,
+        refs: request.refs,
     };
-    let contracts = build_contracts(&request.path, &options).map_err(|e| schema_error(&e))?;
-    Ok(match request.target {
-        SchemaTarget::Contracts => json!({ "contracts": contracts }),
-        SchemaTarget::Json => {
-            let root = std::fs::canonicalize(&request.path).unwrap_or(request.path.clone());
-            render_json_schema(
-                &root.display().to_string(),
-                &contracts,
-                options.infer_types,
-                &options.casts,
-            )
+    if !matches!(request.target, SchemaTarget::Zod) && request.zod_import != ZodImport::Zod {
+        return Err(schema_error(&SchemaError::Export(
+            "--zod-import is only valid for Zod schema output".to_owned(),
+        )));
+    }
+    let target = match request.target {
+        SchemaTarget::Contracts => SchemaRequestTarget::Contracts,
+        SchemaTarget::Json => SchemaRequestTarget::Json,
+        SchemaTarget::Zod => SchemaRequestTarget::Zod {
+            zod_import: request.zod_import,
+        },
+        SchemaTarget::Pydantic => SchemaRequestTarget::Pydantic,
+        SchemaTarget::Graphql => SchemaRequestTarget::Graphql,
+    };
+    let answer =
+        crate::commands::schema_target(&request.path, target, &options).map_err(|failure| {
+            match failure {
+                SchemaFailure::Schema(error) => schema_error(&error),
+                SchemaFailure::Python(error) => ProtocolError::io(&error),
+            }
+        })?;
+    Ok(match answer {
+        SchemaAnswer::Contracts(contracts) => SchemaProtocolAnswer::Contracts { contracts },
+        SchemaAnswer::Json(value) => SchemaProtocolAnswer::Json(value),
+        SchemaAnswer::Zod(text) | SchemaAnswer::Pydantic(text) => {
+            SchemaProtocolAnswer::Text { text }
         }
-        SchemaTarget::Zod => json!({
-            "text": render_zod(&contracts, request.zod_import).map_err(|e| schema_error(&e))?,
-        }),
-        SchemaTarget::Graphql => {
-            let sdl = render_graphql(&contracts).map_err(|e| schema_error(&e))?;
-            json!({ "sdl": sdl.sdl, "types": sdl.types, "contracts": contracts })
+        SchemaAnswer::Graphql { sdl, contracts } => {
+            SchemaProtocolAnswer::Graphql { sdl, contracts }
         }
     })
 }
 
 /// `__schema`: a bundle's schema contracts, or one rendering of them.
-pub fn schema(request: &str) -> Result<Response<Value>, serde_json::Error> {
+pub fn schema(request: &str) -> Result<Response<SchemaProtocolAnswer>, serde_json::Error> {
     let request: SchemaRequestJson = serde_json::from_str(request)?;
     Ok(run_schema(request).into())
 }
@@ -544,7 +613,7 @@ struct ImportRequestJson {
 /// `__import`: plan, and with `write` perform, one tabular import.
 pub fn import(request: &str) -> Result<Response<ImportReport>, serde_json::Error> {
     let request: ImportRequestJson = serde_json::from_str(request)?;
-    let outcome = crate::commands::import(&okf_db::import::ImportRequest {
+    let legacy = okf_db::import::ImportRequest {
         source: &request.source,
         root: &request.path,
         concept_type: &request.concept_type,
@@ -553,16 +622,18 @@ pub fn import(request: &str) -> Result<Response<ImportReport>, serde_json::Error
         overwrite: request.overwrite,
         on_conflict: request.on_conflict,
         expected_preview_token: request.expected_preview_token.as_deref(),
-    });
-    Ok(outcome
+    };
+    let outcome = TypedImportRequest::try_from(&legacy)
+        .and_then(|typed| crate::commands::import(&typed))
+        .map(ImportReport::from)
         .map_err(|error| {
             if error.is_request() {
                 ProtocolError::request(&error)
             } else {
                 ProtocolError::io(&error)
             }
-        })
-        .into())
+        });
+    Ok(outcome.into())
 }
 
 #[derive(Debug, Deserialize)]
@@ -620,7 +691,7 @@ pub fn relational_schema(request: &str) -> Result<Response<RelationalSchema>, se
 }
 
 /// `__edit`: preview or commit one concept's body replacement.
-pub fn edit(request: &str) -> Result<Response<EditResult>, serde_json::Error> {
+pub fn edit(request: &str) -> Result<Response<EditWireReport>, serde_json::Error> {
     let request: EditRequest = serde_json::from_str(request)?;
     Ok(Response::new(match edit_concept(&request) {
         Ok(report) => Answer::Success(report.into()),
@@ -629,14 +700,15 @@ pub fn edit(request: &str) -> Result<Response<EditResult>, serde_json::Error> {
 }
 
 /// `__apply`: plan an apply in DuckDB and commit it on the write engine.
-pub fn apply(request: &str) -> Result<Response<ApplyResult>, serde_json::Error> {
+pub fn apply(request: &str) -> Result<Response<ApplyAnswer>, serde_json::Error> {
     let request: ApplyInput = serde_json::from_str(request)?;
-    Ok(crate::commands::apply(&request)
+    let outcome = TypedApplyRequest::try_from(request)
+        .and_then(crate::commands::apply)
         .map_err(|error| match &error {
             ApplyFailure::Request(_) => ProtocolError::request(&error),
             ApplyFailure::Write(write) => ProtocolError::from_write(write, "apply"),
-        })
-        .into())
+        });
+    Ok(outcome.into())
 }
 
 #[derive(Debug, Deserialize)]
@@ -734,7 +806,7 @@ mod tests {
         assert_eq!(
             ProtocolError::from_write(&error, "edit"),
             ProtocolError {
-                kind: "request",
+                kind: ErrorKind::Request,
                 message: "file changed while edit was reading it: a.md".into(),
             }
         );
@@ -752,29 +824,36 @@ mod tests {
             },
             outcome,
         };
-        let stale = serde_json::to_value(EditResult::from(report(EditOutcome::Stale))).unwrap();
+        let stale = serde_json::to_value(EditWireReport::from(report(EditOutcome::Stale))).unwrap();
         assert_eq!(stale["succeeded"], false);
         assert_eq!(stale["changed"], false);
         assert_eq!(stale["conflict_paths"], serde_json::json!(["a.md"]));
-        let written = serde_json::to_value(EditResult::from(report(EditOutcome::Written))).unwrap();
+        let written =
+            serde_json::to_value(EditWireReport::from(report(EditOutcome::Written))).unwrap();
         assert_eq!(written["written"], true);
         assert!(written.get("error").is_none());
-        let conflict = EditResult::from(report(EditOutcome::Conflict(vec!["b.md".into()])));
-        assert!(!conflict.succeeded && conflict.changed && !conflict.written);
-        assert_eq!(conflict.conflict_paths, ["b.md"]);
+        let conflict =
+            serde_json::to_value(EditWireReport::from(report(EditOutcome::Conflict(vec![
+                "b.md".into(),
+            ]))))
+            .unwrap();
+        assert_eq!(conflict["succeeded"], false);
+        assert_eq!(conflict["changed"], true);
+        assert_eq!(conflict["written"], false);
+        assert_eq!(conflict["conflict_paths"], serde_json::json!(["b.md"]));
     }
 
     #[test]
     fn engine_errors_map_to_request_or_io() {
         let unknown = ProtocolError::from_write(&WriteError::UnknownConcept("x".into()), "edit");
-        assert_eq!(unknown.kind, "request");
+        assert_eq!(unknown.kind, ErrorKind::Request);
         assert_eq!(unknown.message, "concept does not exist exactly once: x");
         let io =
             ProtocolError::from_write(&WriteError::Io(std::io::Error::other("disk full")), "edit");
         assert_eq!(
             io,
             ProtocolError {
-                kind: "io",
+                kind: ErrorKind::Io,
                 message: "disk full".into(),
             }
         );
@@ -908,7 +987,7 @@ mod tests {
     fn apply_outcomes_keep_the_legacy_shape() {
         use okf_engine::write::{ApplyOutcome, ApplyReport};
         let result = |outcome| {
-            serde_json::to_value(ApplyResult::from(ApplyReport {
+            serde_json::to_value(ApplyAnswer::from(ApplyReport {
                 outcome,
                 preview_token: Some("t".into()),
             }))
@@ -929,7 +1008,7 @@ mod tests {
             mismatch["error"],
             "apply candidate no longer matches the reviewed preview"
         );
-        let lossy = serde_json::to_value(ApplyResult::from(ApplyReport {
+        let lossy = serde_json::to_value(ApplyAnswer::from(ApplyReport {
             outcome: ApplyOutcome::Lossy(vec!["b.md".into()]),
             preview_token: None,
         }))
@@ -994,6 +1073,67 @@ mod tests {
     #[test]
     fn malformed_requests_are_rejected() {
         assert!(edit(r#"{"path": "/b", "unknown": 1}"#).is_err());
+    }
+
+    #[test]
+    fn apply_rejects_simultaneous_sql_and_shorthand_as_request_error() {
+        let req = serde_json::json!({
+            "path": ".",
+            "sql": "UPDATE Note SET status = 'final'",
+            "type": "Note",
+            "field": "status",
+            "from": "draft",
+            "to": "final"
+        });
+        let value = serde_json::to_value(apply(&req.to_string()).unwrap()).unwrap();
+        assert_eq!(value["error"]["kind"], "request");
+
+        let empty = serde_json::json!({"path": "."});
+        let value = serde_json::to_value(apply(&empty.to_string()).unwrap()).unwrap();
+        assert_eq!(value["error"]["kind"], "request");
+    }
+
+    #[test]
+    fn check_rejects_normative_spec_without_require_spec_as_request_error() {
+        let req = serde_json::json!({"path": ".", "normative_spec": true});
+        let value = serde_json::to_value(check(&req.to_string()).unwrap()).unwrap();
+        assert_eq!(value["error"]["kind"], "request");
+    }
+
+    #[test]
+    fn schema_rejects_invalid_target_combinations() {
+        for req in [
+            serde_json::json!({"path": ".", "target": "graphql", "relational_schema": "okf.schema.sql"}),
+            serde_json::json!({"path": ".", "target": "graphql", "refs": "embed"}),
+            serde_json::json!({"path": ".", "target": "json", "zod_import": "astro"}),
+            serde_json::json!({"path": ".", "target": "json", "refs": "embed"}),
+        ] {
+            let value = serde_json::to_value(schema(&req.to_string()).unwrap()).unwrap();
+            assert_eq!(value["error"]["kind"], "schema_export", "{req}");
+        }
+    }
+
+    #[test]
+    fn import_rejects_overwrite_with_verify_identical_and_token_without_write() {
+        let conflict = serde_json::json!({
+            "source": "a.csv",
+            "path": ".",
+            "concept_type": "Note",
+            "overwrite": true,
+            "on_conflict": "verify-identical"
+        });
+        let value = serde_json::to_value(import(&conflict.to_string()).unwrap()).unwrap();
+        assert_eq!(value["error"]["kind"], "request");
+
+        let token = serde_json::json!({
+            "source": "a.csv",
+            "path": ".",
+            "concept_type": "Note",
+            "write": false,
+            "expected_preview_token": "tok"
+        });
+        let value = serde_json::to_value(import(&token.to_string()).unwrap()).unwrap();
+        assert_eq!(value["error"]["kind"], "request");
     }
 }
 

@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from okf_parser import validate_path
+
+if TYPE_CHECKING:
+    from types import ModuleType
 
 SKILL_ROOT = Path(__file__).parents[1] / "skills" / "codebase-to-okf"
 PROJECT = SKILL_ROOT / "scripts" / "codebase_to_okf.py"
@@ -100,3 +105,102 @@ def test_resolver_adds_separate_evidence_claims_without_rewriting_imports(tmp_pa
     assert repeated.returncode == 0, repeated.stderr
     assert json.loads(repeated.stdout)["created_specs"] == []
     assert _snapshot(bundle) == before
+
+
+def test_resolver_stops_on_ambiguous_prefix_instead_of_resolving_to_parent(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    bundle = tmp_path / "bundle"
+    (source / "pkg" / "sub").mkdir(parents=True)
+    (source / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (source / "pkg" / "sub.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (source / "pkg" / "sub" / "__init__.py").write_text("VALUE = 2\n", encoding="utf-8")
+    (source / "pkg" / "other.py").write_text("VALUE = 3\n", encoding="utf-8")
+    (source / "app.py").write_text(
+        "import pkg.sub.foo\nimport pkg.sub.foo, pkg.other\n",
+        encoding="utf-8",
+    )
+
+    projected = _run(PROJECT, source, bundle)
+    assert projected.returncode == 0, projected.stderr
+
+    before_resolve = _run(QUERY, bundle, "--dependency", "pkg.other")
+    assert before_resolve.returncode == 0
+    assert json.loads(before_resolve.stdout) == []
+    assert "missing resolutions/ stage" in before_resolve.stderr
+
+    resolved = _run(RESOLVE, bundle)
+    assert resolved.returncode == 0, resolved.stderr
+    payload = json.loads(resolved.stdout)
+    assert payload["imports"] == 2
+    assert payload["resolved"] == 0
+    assert payload["partial"] == 1
+    assert payload["unresolved"] == 1
+    assert payload["resolution_concepts"] == 1
+
+    resolution_files = sorted((bundle / "resolutions").glob("import-resolution-*.md"))
+    assert len(resolution_files) == 1
+    text = resolution_files[0].read_text(encoding="utf-8")
+    assert '"resolved_modules": [\n    "pkg.other"\n  ]' in text
+    assert '"unresolved_targets": [\n    "pkg.sub.foo"\n  ]' in text
+    assert "`pkg.sub.foo` (ambiguous)" in text
+
+    no_match = _run(QUERY, bundle, "--dependency", "nonexistent.mod")
+    assert no_match.returncode == 0
+    assert json.loads(no_match.stdout) == []
+    assert "resolutions/ stage ran" in no_match.stderr
+
+
+def test_resolver_cleans_up_empty_resolutions_and_hardens_frontmatter_parsing(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    bundle = tmp_path / "bundle"
+    (source / "pkg").mkdir(parents=True)
+    (source / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (source / "pkg" / "utils.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (source / "app.py").write_text("import pkg.utils\n", encoding="utf-8")
+
+    projected = _run(PROJECT, source, bundle)
+    assert projected.returncode == 0, projected.stderr
+    resolved = _run(RESOLVE, bundle)
+    assert resolved.returncode == 0, resolved.stderr
+    assert (bundle / "resolutions").is_dir()
+
+    # Replace CodeImport targets with an external module to trigger a zero-match re-run.
+    for import_path in (bundle / "imports").glob("*.md"):
+        updated = import_path.read_text(encoding="utf-8").replace("pkg.utils", "external_only")
+        import_path.write_text(updated, encoding="utf-8")
+
+    rerun = _run(RESOLVE, bundle)
+    assert rerun.returncode == 0, rerun.stderr
+    rerun_payload = json.loads(rerun.stdout)
+    assert rerun_payload["resolution_concepts"] == 0
+    assert not (bundle / "resolutions").exists()
+
+    # Non-dict JSON or YAML frontmatter in resolutions/ must not raise AttributeError.
+    resolve_module = _load_script(RESOLVE)
+    is_own = resolve_module.__dict__["_is_own_resolution"]
+
+    for content in (
+        "---\n[]\n---\n\n# list\n",
+        "---\nnull\n---\n\n# null\n",
+        "---\ntype: CodeImportResolution\ngenerated_by: codebase-to-okf\n---\n\n# yaml\n",
+    ):
+        probe = tmp_path / "probe.md"
+        probe.write_text(content, encoding="utf-8")
+        assert is_own(probe) is False
+
+
+def _load_script(path: Path) -> ModuleType:
+    script_dir = str(path.parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[path.stem] = module
+    spec.loader.exec_module(module)
+    return module

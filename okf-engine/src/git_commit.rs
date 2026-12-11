@@ -85,18 +85,45 @@ pub struct CommitMessage {
     pub parsed_digest: String,
 }
 
+/// What follows the subject line of a commit message.
+enum AfterSubject<'a> {
+    End,
+    Envelope { start_line: usize, rest: &'a str },
+    PlainBody(&'a str),
+}
+
+impl<'a> AfterSubject<'a> {
+    fn from_remainder(remainder: Option<&'a str>) -> Self {
+        let Some(remainder) = remainder else {
+            return Self::End;
+        };
+        let (start_line, candidate) = match remainder.strip_prefix('\n') {
+            Some(after_blank) => (3, after_blank),
+            None => (2, remainder),
+        };
+        if candidate == ENVELOPE || candidate.starts_with("--- okf\n") {
+            Self::Envelope {
+                start_line,
+                rest: candidate,
+            }
+        } else if candidate.is_empty() {
+            Self::End
+        } else {
+            Self::PlainBody(candidate)
+        }
+    }
+}
+
 /// Split the envelope after `--- okf`: its metadata block, the text after
 /// the closing `---`, and the closing line's number.
-fn closing_delimiter(envelope: &str) -> Result<(&str, &str, usize), CommitMessageError> {
+fn closing_delimiter(
+    envelope: &str,
+    start_line: usize,
+) -> Result<(&str, &str, usize), CommitMessageError> {
     let mut lines = envelope.split_inclusive('\n');
-    let first = lines.next().unwrap_or_default();
-    if first.strip_suffix('\n').unwrap_or(first) != ENVELOPE {
-        return Err(CommitMessageError::new(
-            "GIT_MESSAGE_ENVELOPE",
-            "structured commit metadata must start with exact '--- okf'",
-            Some(3),
-        ));
-    }
+    let first = lines
+        .next()
+        .expect("AfterSubject::Envelope always begins with ENVELOPE");
     let mut offset = first.len();
     for (index, line) in lines.enumerate() {
         if line.strip_suffix('\n').unwrap_or(line) == "---" {
@@ -105,7 +132,7 @@ fn closing_delimiter(envelope: &str) -> Result<(&str, &str, usize), CommitMessag
             return Ok((
                 metadata.strip_suffix('\n').unwrap_or(metadata),
                 after,
-                index + 4,
+                start_line + 1 + index,
             ));
         }
         offset += line.len();
@@ -113,7 +140,7 @@ fn closing_delimiter(envelope: &str) -> Result<(&str, &str, usize), CommitMessag
     Err(CommitMessageError::new(
         "GIT_MESSAGE_UNTERMINATED_ENVELOPE",
         "structured commit metadata has no closing '---' delimiter",
-        Some(3),
+        Some(start_line),
     ))
 }
 
@@ -123,7 +150,10 @@ fn metadata(block: &str) -> Result<Map<String, Value>, CommitMessageError> {
         .map_err(|error| CommitMessageError::new("GIT_MESSAGE_YAML", error.to_string(), None))
 }
 
-fn effective_type(metadata: &Map<String, Value>) -> Result<String, CommitMessageError> {
+fn effective_type(
+    metadata: &Map<String, Value>,
+    envelope_line: usize,
+) -> Result<String, CommitMessageError> {
     let reserved: Vec<&str> = RESERVED_KEYS
         .iter()
         .copied()
@@ -138,7 +168,7 @@ fn effective_type(metadata: &Map<String, Value>) -> Result<String, CommitMessage
                 "commit metadata uses adapter-owned key(s): {}",
                 reserved.join(", ")
             ),
-            Some(3),
+            Some(envelope_line),
         ));
     }
     match metadata.get("type") {
@@ -147,7 +177,7 @@ fn effective_type(metadata: &Map<String, Value>) -> Result<String, CommitMessage
         Some(_) => Err(CommitMessageError::new(
             "GIT_MESSAGE_TYPE",
             "commit metadata type must be a non-empty string",
-            Some(3),
+            Some(envelope_line),
         )),
     }
 }
@@ -157,9 +187,9 @@ pub fn parse(source: &str) -> Result<CommitMessage, CommitMessageError> {
     let exact_digest = source_digest(source);
     let normalized = source.replace("\r\n", "\n").replace('\r', "\n");
     let normalized = normalized.strip_prefix('\u{feff}').unwrap_or(&normalized);
-    let (subject, remainder, separated) = match normalized.split_once('\n') {
-        Some((subject, remainder)) => (subject, remainder, true),
-        None => (normalized, "", false),
+    let (subject, remainder) = match normalized.split_once('\n') {
+        Some((subject, remainder)) => (subject, Some(remainder)),
+        None => (normalized, None),
     };
     if subject.trim().is_empty() {
         return Err(CommitMessageError::new(
@@ -168,42 +198,33 @@ pub fn parse(source: &str) -> Result<CommitMessage, CommitMessageError> {
             Some(1),
         ));
     }
-    let blank_separator = separated && remainder.starts_with('\n');
-    let candidate = if blank_separator {
-        &remainder[1..]
-    } else {
-        remainder
-    };
-    let has_envelope = candidate == ENVELOPE || candidate.starts_with("--- okf\n");
-
-    let (authored, body) = if has_envelope {
-        let (block, after, closing_line) = closing_delimiter(candidate)?;
-        if !after.is_empty() && !after.starts_with('\n') {
-            return Err(CommitMessageError::new(
-                "GIT_MESSAGE_BODY_SEPARATOR",
-                "structured commit metadata must be followed by a blank line before the body",
-                Some(closing_line + 1),
-            ));
+    let (has_envelope, envelope_line, authored, body) = match AfterSubject::from_remainder(
+        remainder,
+    ) {
+        AfterSubject::End => (false, 3, Map::new(), String::new()),
+        AfterSubject::PlainBody(body) => (false, 3, Map::new(), body.to_owned()),
+        AfterSubject::Envelope { start_line, rest } => {
+            let (block, after, closing_line) = closing_delimiter(rest, start_line)?;
+            if !after.is_empty() && !after.starts_with('\n') {
+                return Err(CommitMessageError::new(
+                    "GIT_MESSAGE_BODY_SEPARATOR",
+                    "structured commit metadata must be followed by a blank line before the body",
+                    Some(closing_line + 1),
+                ));
+            }
+            let body = after.strip_prefix('\n').unwrap_or_default();
+            if body.lines().any(|line| line == ENVELOPE) {
+                return Err(CommitMessageError::new(
+                    "GIT_MESSAGE_DUPLICATE_ENVELOPE",
+                    "commit message contains more than one OKF envelope",
+                    None,
+                ));
+            }
+            (true, start_line, metadata(block)?, body.to_owned())
         }
-        let body = after.strip_prefix('\n').unwrap_or_default();
-        if body.lines().any(|line| line == ENVELOPE) {
-            return Err(CommitMessageError::new(
-                "GIT_MESSAGE_DUPLICATE_ENVELOPE",
-                "commit message contains more than one OKF envelope",
-                None,
-            ));
-        }
-        (metadata(block)?, body.to_owned())
-    } else {
-        let body = if blank_separator {
-            candidate
-        } else {
-            remainder
-        };
-        (Map::new(), body.to_owned())
     };
 
-    let kind = effective_type(&authored)?;
+    let kind = effective_type(&authored, envelope_line)?;
     let mut effective = authored.clone();
     effective.insert("type".to_owned(), Value::String(kind));
     effective.insert("title".to_owned(), Value::String(subject.to_owned()));
@@ -241,30 +262,64 @@ pub struct Authored {
     pub has_envelope: bool,
 }
 
+enum CommitEnvelope<'a> {
+    Plain,
+    Present(&'a Map<String, Value>),
+}
+
+impl<'a> CommitEnvelope<'a> {
+    fn validate(message: &'a Authored) -> Result<Self, CommitMessageError> {
+        match (message.has_envelope, message.authored_metadata.is_empty()) {
+            (false, true) => Ok(Self::Plain),
+            (true, _) => Ok(Self::Present(&message.authored_metadata)),
+            (false, false) => Err(CommitMessageError::new(
+                "GIT_MESSAGE_ENVELOPE",
+                "authored metadata requires an OKF commit envelope",
+                None,
+            )),
+        }
+    }
+
+    fn render(self, subject: &str, body: &str) -> String {
+        let with_body = |head: String| {
+            if body.is_empty() {
+                head
+            } else {
+                format!("{head}\n\n{body}")
+            }
+        };
+        match self {
+            Self::Plain => with_body(subject.to_owned()),
+            Self::Present(authored_metadata) => {
+                let mut keys: Vec<&String> = authored_metadata.keys().collect();
+                keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+                let mut block = format!("{ENVELOPE}\n");
+                for key in keys {
+                    block.push_str(&canonical_json(&Value::String(key.clone())));
+                    block.push_str(": ");
+                    block.push_str(&canonical_json(&authored_metadata[key]));
+                    block.push('\n');
+                }
+                block.push_str("---");
+                with_body(format!("{subject}\n\n{block}"))
+            }
+        }
+    }
+}
+
+/// Validate and format a message idempotently, rejecting inconsistent
+/// `has_envelope: false` with non-empty `authored_metadata`.
+pub fn try_format(message: &Authored) -> Result<String, CommitMessageError> {
+    let envelope = CommitEnvelope::validate(message)?;
+    Ok(envelope.render(&message.subject, &message.body))
+}
+
 /// Format a message idempotently: metadata as one canonical JSON pair per
 /// line in UTF-16 key order, which is also valid YAML.
 pub fn format(message: &Authored) -> String {
-    let with_body = |head: String| {
-        if message.body.is_empty() {
-            head
-        } else {
-            format!("{head}\n\n{}", message.body)
-        }
-    };
-    if !message.has_envelope {
-        return with_body(message.subject.clone());
-    }
-    let mut keys: Vec<&String> = message.authored_metadata.keys().collect();
-    keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-    let mut block = format!("{ENVELOPE}\n");
-    for key in keys {
-        block.push_str(&canonical_json(&Value::String(key.clone())));
-        block.push_str(": ");
-        block.push_str(&canonical_json(&message.authored_metadata[key]));
-        block.push('\n');
-    }
-    block.push_str("---");
-    with_body(format!("{}\n\n{block}", message.subject))
+    let envelope = CommitEnvelope::validate(message)
+        .unwrap_or_else(|_| CommitEnvelope::Present(&message.authored_metadata));
+    envelope.render(&message.subject, &message.body)
 }
 
 #[cfg(test)]
@@ -331,5 +386,45 @@ mod tests {
             validate(source, true).unwrap_err().code,
             "GIT_MESSAGE_ENVELOPE_REQUIRED"
         );
+    }
+
+    #[test]
+    fn envelope_errors_report_accurate_line_numbers_without_blank_separator() {
+        let unterminated = parse("Subject\n--- okf\ntype: Change\n").unwrap_err();
+        assert_eq!(unterminated.code, "GIT_MESSAGE_UNTERMINATED_ENVELOPE");
+        assert_eq!(unterminated.line, Some(2));
+
+        let bad_type = parse("Subject\n--- okf\ntype: [a]\n---\n").unwrap_err();
+        assert_eq!(bad_type.code, "GIT_MESSAGE_TYPE");
+        assert_eq!(bad_type.line, Some(2));
+
+        let reserved = parse("Subject\n--- okf\ntitle: Override\n---\n").unwrap_err();
+        assert_eq!(reserved.code, "GIT_MESSAGE_RESERVED_KEY");
+        assert_eq!(reserved.line, Some(2));
+
+        let no_body_sep = parse("Subject\n--- okf\ntype: Change\n---\nBody\n").unwrap_err();
+        assert_eq!(no_body_sep.code, "GIT_MESSAGE_BODY_SEPARATOR");
+        assert_eq!(no_body_sep.line, Some(5));
+    }
+
+    #[test]
+    fn try_format_rejects_metadata_without_envelope_while_format_preserves_it() {
+        let mut authored_metadata = Map::new();
+        authored_metadata.insert("type".into(), Value::String("Change".into()));
+        let authored = Authored {
+            subject: "Subject".into(),
+            authored_metadata: authored_metadata.clone(),
+            body: "Body".into(),
+            has_envelope: false,
+        };
+
+        let error = try_format(&authored).unwrap_err();
+        assert_eq!(error.code, "GIT_MESSAGE_ENVELOPE");
+
+        let rendered = format(&authored);
+        let reparsed = parse(&rendered).unwrap();
+        assert!(reparsed.has_envelope);
+        assert_eq!(reparsed.authored_metadata, authored_metadata);
+        assert_eq!(reparsed.body, "Body");
     }
 }

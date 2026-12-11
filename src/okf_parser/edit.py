@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict
 
-from okf_parser.rust_core import RustCoreError, call_native
+from okf_parser.rust_core import native_result
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -53,7 +53,7 @@ def _edit_concept(  # noqa: PLR0913 -- independent edit safety inputs.
     except UnicodeEncodeError as exc:
         msg = "body must be valid UTF-8 text"
         raise EditError(msg) from exc
-    response = call_native(
+    return native_result(
         "__edit",
         _EditRequest(
             path=str(Path(path)),
@@ -63,15 +63,8 @@ def _edit_concept(  # noqa: PLR0913 -- independent edit safety inputs.
             exclude=list(exclude),
             write=write,
         ),
+        {"request": EditError},
     )
-    if response.error is not None:
-        if response.error.kind == "request":
-            raise EditError(response.error.message)
-        raise RustCoreError(response.error.message)
-    if response.result is None:
-        msg = "okf-parser __edit answered with neither a result nor an error"
-        raise RustCoreError(msg)
-    return response.result
 
 
 def preview_concept_edit(

@@ -13,7 +13,9 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
+
+from codebase_okf_contract import RESOLUTION_TYPE
 
 from okf_parser import load_bundle
 
@@ -22,7 +24,7 @@ class QueryError(ValueError):
     """Expected user-facing query failure."""
 
 
-def fail(message: str) -> None:
+def fail(message: str) -> NoReturn:
     """Raise an expected query failure with a prebuilt message."""
     raise QueryError(message)
 
@@ -36,6 +38,8 @@ def _rows(bundle_path: Path) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
     for row in [record.model_dump() for record in bundle.concepts]:
         frontmatter = json.loads(row["frontmatter_json"])
+        if not isinstance(frontmatter, dict):
+            fail(f"concept frontmatter must be a JSON object: {row['path']}")
         result.append(
             {
                 "path": row["path"],
@@ -151,6 +155,32 @@ def _compact(row: dict[str, Any]) -> dict[str, Any]:
     return {key: row[key] for key in keys if row.get(key) not in (None, "", [])}
 
 
+def _report_empty_resolution_stage(
+    bundle_root: Path,
+    rows: list[dict[str, Any]],
+    args: argparse.Namespace,
+) -> None:
+    """Emit a diagnostic distinguishing a missing resolutions/ stage from zero matches."""
+    if not (args.dependency or args.type == RESOLUTION_TYPE):
+        return
+    has_resolutions_dir = (bundle_root / "resolutions").is_dir()
+    resolution_count = sum(row.get("type") == RESOLUTION_TYPE for row in rows)
+    has_resolution_spec = (bundle_root / "docs" / "types" / "codeimportresolution.md").is_file()
+    if not has_resolutions_dir and resolution_count == 0 and not has_resolution_spec:
+        import_count = sum(row.get("type") == "CodeImport" for row in rows)
+        print(
+            f"note: missing resolutions/ stage ({import_count} CodeImport concepts; "
+            "run resolve_codebase_okf.py to resolve local dependencies).",
+            file=sys.stderr,
+        )
+        return
+    print(
+        f"note: resolutions/ stage ran ({resolution_count} CodeImportResolution concepts), "
+        "0 matched dependency query.",
+        file=sys.stderr,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build a small code-domain query CLI without adding code semantics to core."""
     parser = argparse.ArgumentParser(description="Query a codebase-to-OKF derived bundle.")
@@ -186,13 +216,16 @@ def main(argv: list[str] | None = None) -> int:
         print("error: --limit must be positive", file=sys.stderr)
         return 2
 
+    bundle_root = args.bundle.resolve()
     try:
-        rows = _rows(args.bundle.resolve())
+        rows = _rows(bundle_root)
     except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
     matches = [row for row in rows if _matches(row, args)][: args.limit]
+    if not matches:
+        _report_empty_resolution_stage(bundle_root, rows, args)
     payload = matches if args.full else [_compact(row) for row in matches]
     print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
     return 0

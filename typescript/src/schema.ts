@@ -16,14 +16,27 @@ import {
 export type CastKind = LexemeKind;
 export type ZodImport = "zod" | "astro";
 
-export interface DeclaredLogicalType {
-  readonly sql: string;
-  readonly family: "string" | "boolean" | "integer" | "float" | "decimal" | "date" | "timestamp" | "timestamptz" | "uuid" | "list" | "other";
-  readonly element?: DeclaredLogicalType;
-  readonly precision?: number;
-  readonly scale?: number;
-  readonly isJsSafeInteger?: boolean;
-}
+export type DeclaredLogicalType =
+  | { readonly sql: string; readonly family: "integer"; readonly isJsSafeInteger: boolean }
+  | {
+      readonly sql: string;
+      readonly family: "decimal";
+      readonly precision: number;
+      readonly scale: number;
+    }
+  | { readonly sql: string; readonly family: "list"; readonly element: DeclaredLogicalType }
+  | {
+      readonly sql: string;
+      readonly family:
+        | "string"
+        | "boolean"
+        | "float"
+        | "date"
+        | "timestamp"
+        | "timestamptz"
+        | "uuid"
+        | "other";
+    };
 
 export type DeclaredTypesByType = Readonly<
   Record<string, Readonly<Record<string, DeclaredLogicalType>>>
@@ -106,6 +119,10 @@ export class SchemaNameCollisionError extends SchemaExportError {
   }
 }
 
+function assertNever(value: never): never {
+  throw new TypeError(`unexpected discriminated union member: ${JSON.stringify(value)}`);
+}
+
 function parseCasts(specifications: readonly string[]): Map<string, CastKind> {
   const casts = new Map<string, CastKind>();
   for (const specification of specifications) {
@@ -136,45 +153,73 @@ function isRecord(value: FrontmatterValue): value is Readonly<Record<string, Fro
 }
 
 function freezeDeclaredLogicalType(value: DeclaredLogicalType): DeclaredLogicalType {
-  return Object.freeze({
-    ...value,
-    ...(value.element === undefined ? {} : { element: freezeDeclaredLogicalType(value.element) }),
-  });
+  if (value.family === "list") {
+    return Object.freeze({
+      ...value,
+      element: freezeDeclaredLogicalType(value.element),
+    });
+  }
+  return Object.freeze({ ...value });
 }
 
 function freezeContractNode<T extends ContractNode>(node: T): T {
-  if (node.kind === "object") {
-    for (const field of node.fields) {
-      freezeContractNode(field.value);
-      Object.freeze(field);
-    }
-    Object.freeze(node.fields);
-  } else if (node.kind === "list") {
-    freezeContractNode(node.item);
+  switch (node.kind) {
+    case "object":
+      for (const field of node.fields) {
+        freezeContractNode(field.value);
+        Object.freeze(field);
+      }
+      Object.freeze(node.fields);
+      break;
+    case "list":
+      freezeContractNode(node.item);
+      break;
+    case "scalar":
+    case "literal":
+    case "any":
+      break;
+    default:
+      return assertNever(node);
   }
   return Object.freeze(node);
 }
 
 function declaredNode(declaredType: DeclaredLogicalType): ContractNode {
   const immutableDeclaredType = freezeDeclaredLogicalType(declaredType);
-  if (immutableDeclaredType.family === "list" && immutableDeclaredType.element !== undefined) {
-    return {
-      kind: "list",
-      item: declaredNode(immutableDeclaredType.element),
-      itemNullable: false,
-      declaredType: immutableDeclaredType,
-    };
+  switch (immutableDeclaredType.family) {
+    case "list":
+      return {
+        kind: "list",
+        item: declaredNode(immutableDeclaredType.element),
+        itemNullable: false,
+        declaredType: immutableDeclaredType,
+      };
+    case "boolean":
+      return { kind: "scalar", scalar: "boolean", declaredType: immutableDeclaredType };
+    case "integer":
+      return { kind: "scalar", scalar: "integer", declaredType: immutableDeclaredType };
+    case "float":
+    case "decimal":
+      return { kind: "scalar", scalar: "number", declaredType: immutableDeclaredType };
+    case "date":
+      return { kind: "scalar", scalar: "date", declaredType: immutableDeclaredType };
+    case "timestamp":
+    case "timestamptz":
+      return { kind: "scalar", scalar: "datetime", declaredType: immutableDeclaredType };
+    case "string":
+    case "uuid":
+    case "other":
+      return { kind: "scalar", scalar: "string", declaredType: immutableDeclaredType };
+    default:
+      return assertNever(immutableDeclaredType);
   }
-  const scalar: ScalarKind =
-    immutableDeclaredType.family === "boolean" ? "boolean" :
-    immutableDeclaredType.family === "integer" ? "integer" :
-    immutableDeclaredType.family === "float" || immutableDeclaredType.family === "decimal" ? "number" :
-    immutableDeclaredType.family === "date" ? "date" :
-    immutableDeclaredType.family === "timestamp" || immutableDeclaredType.family === "timestamptz" ? "datetime" : "string";
-  return { kind: "scalar", scalar, declaredType: immutableDeclaredType };
 }
 
-function scalarContract(values: readonly string[], fieldPath: string, options: CompileOptions, conceptType?: string): ContractNode {
+function scalarContract(
+  values: readonly string[],
+  fieldPath: string,
+  options: CompileOptions,
+): ContractNode {
   const explicit = options.casts.get(fieldPath);
   if (explicit !== undefined) {
     options.usedCasts.add(fieldPath);
@@ -186,8 +231,6 @@ function scalarContract(values: readonly string[], fieldPath: string, options: C
     }
     return { kind: "scalar", scalar: explicit };
   }
-  const declared = conceptType === undefined ? undefined : options.declaredTypesByType[conceptType]?.[fieldPath];
-  if (declared !== undefined) return declaredNode(declared);
   return { kind: "scalar", scalar: options.inferTypes ? classifyLexemes(values) : "string" };
 }
 
@@ -195,27 +238,18 @@ function compileValue(
   values: readonly FrontmatterValue[],
   fieldPath: string,
   options: CompileOptions,
-  conceptType?: string,
 ): ContractNode {
-  const declared = conceptType === undefined || options.casts.has(fieldPath)
-    ? undefined
-    : options.declaredTypesByType[conceptType]?.[fieldPath];
-  if (declared !== undefined) {
-    const node = declaredNode(declared);
-    if (node.kind === "list") {
-      const items = values.filter(Array.isArray).flatMap((value) => value);
-      return { ...node, itemNullable: items.some((item) => item === null) };
-    }
-    return node;
-  }
   const nonNull = values.filter((value): value is Exclude<FrontmatterValue, null> => value !== null);
-  if (nonNull.length === 0) return scalarContract([], fieldPath, options, conceptType);
+  if (nonNull.length === 0) {
+    const explicit = values.length > 0 ? options.casts.get(fieldPath) : undefined;
+    return { kind: "scalar", scalar: explicit ?? "string" };
+  }
 
   if (nonNull.every(isRecord)) {
     if (options.casts.has(fieldPath)) {
       throw new SchemaCastError(`cannot cast ${JSON.stringify(fieldPath)}: the field contains objects`);
     }
-    return compileObject(nonNull, fieldPath, options);
+    return compileNestedObject(nonNull, fieldPath, options);
   }
 
   if (nonNull.every(Array.isArray)) {
@@ -234,32 +268,73 @@ function compileValue(
     return { kind: "any" };
   }
 
-  return scalarContract(nonNull.map(String), fieldPath, options, conceptType);
+  return scalarContract(nonNull.map(String), fieldPath, options);
 }
 
-function compileObject(
+function compileNestedObject(
   documents: readonly Readonly<Record<string, FrontmatterValue>>[],
   parentPath: string,
   options: CompileOptions,
-  conceptType?: string,
 ): Extract<ContractNode, { readonly kind: "object" }> {
   const keys = new Set(documents.flatMap((document) => Object.keys(document)));
-  if (conceptType !== undefined) {
-    keys.add("type");
-    keys.add("title");
-    keys.add("description");
-    for (const declaredField of Object.keys(options.declaredTypesByType[conceptType] ?? {})) keys.add(declaredField);
-  }
   const fields: FieldContract[] = [];
   for (const name of [...keys].sort((left, right) => left.localeCompare(right, "en"))) {
-    const fieldPath = parentPath === "" ? name : `${parentPath}.${name}`;
-    const present = documents.filter((document) => Object.hasOwn(document, name)).map((document) => document[name]);
-    const required = name === "type" && conceptType !== undefined ? true : present.length === documents.length;
-    const nullable = name === "type" && conceptType !== undefined ? false : present.some((value) => value === null);
-    const value =
-      name === "type" && conceptType !== undefined
-        ? ({ kind: "literal", value: conceptType } as const)
-        : compileValue(present.filter((item): item is FrontmatterValue => item !== undefined), fieldPath, options, conceptType);
+    const fieldPath = `${parentPath}.${name}`;
+    const present = documents
+      .filter((document) => Object.hasOwn(document, name))
+      .map((document) => document[name])
+      .filter((item): item is FrontmatterValue => item !== undefined);
+    const required = present.length === documents.length;
+    const nullable = present.some((value) => value === null);
+    fields.push(Object.freeze({ name, required, nullable, value: compileValue(present, fieldPath, options) }));
+  }
+  return { kind: "object", fields: Object.freeze(fields) };
+}
+
+function compileRootObject(
+  documents: readonly Readonly<Record<string, FrontmatterValue>>[],
+  conceptType: string,
+  options: CompileOptions,
+): Extract<ContractNode, { readonly kind: "object" }> {
+  const declaredColumns = options.declaredTypesByType[conceptType] ?? {};
+  const keys = new Set(documents.flatMap((document) => Object.keys(document)));
+  keys.add("type");
+  keys.add("title");
+  keys.add("description");
+  for (const declaredField of Object.keys(declaredColumns)) keys.add(declaredField);
+
+  const fields: FieldContract[] = [];
+  for (const name of [...keys].sort((left, right) => left.localeCompare(right, "en"))) {
+    if (name === "type") {
+      fields.push(
+        Object.freeze({
+          name,
+          required: true,
+          nullable: false,
+          value: { kind: "literal", value: conceptType } as const,
+        }),
+      );
+      continue;
+    }
+    const present = documents
+      .filter((document) => Object.hasOwn(document, name))
+      .map((document) => document[name])
+      .filter((item): item is FrontmatterValue => item !== undefined);
+    const required = present.length === documents.length;
+    const nullable = present.some((value) => value === null);
+    const declared = options.casts.has(name) ? undefined : declaredColumns[name];
+    let value: ContractNode;
+    if (declared !== undefined) {
+      const node = declaredNode(declared);
+      if (node.kind === "list") {
+        const items = present.filter(Array.isArray).flatMap((item) => item);
+        value = { ...node, itemNullable: items.some((item) => item === null) };
+      } else {
+        value = node;
+      }
+    } else {
+      value = compileValue(present, name, options);
+    }
     fields.push(Object.freeze({ name, required, nullable, value }));
   }
   return { kind: "object", fields: Object.freeze(fields) };
@@ -328,7 +403,7 @@ export function compileBundleTypeContracts(bundle: Bundle, schemaOptions: Schema
       Object.freeze({
         conceptType,
         modelName: names.get(conceptType) ?? identifierName(conceptType, "Concept"),
-        root: freezeContractNode(compileObject(documents, "", options, conceptType)),
+        root: freezeContractNode(compileRootObject(documents, conceptType, options)),
       }),
     );
   const unused = [...options.casts.keys()].filter((field) => !options.usedCasts.has(field));
@@ -353,54 +428,98 @@ function titleFor(name: string): string {
 }
 
 function declaredScalarSchema(declaredType: DeclaredLogicalType): JsonSchema {
-  const schema: Record<string, unknown> = { "x-okf-duckdb-type": declaredType.sql };
-  if (declaredType.family === "string") schema.type = "string";
-  else if (declaredType.family === "boolean") schema.type = "boolean";
-  else if (declaredType.family === "integer") schema.type = "integer";
-  else if (declaredType.family === "float" || declaredType.family === "decimal") {
-    schema.type = "number";
-    if (declaredType.family === "decimal" && declaredType.scale !== undefined && declaredType.scale > 0) schema.multipleOf = Number(`1e-${declaredType.scale}`);
-  } else if (declaredType.family === "date") Object.assign(schema, { type: "string", format: "date" });
-  else if (declaredType.family === "timestamp") Object.assign(schema, { type: "string", "x-okf-temporal-kind": "timestamp-without-time-zone" });
-  else if (declaredType.family === "timestamptz") Object.assign(schema, { type: "string", format: "date-time" });
-  else if (declaredType.family === "uuid") Object.assign(schema, { type: "string", format: "uuid" });
-  return schema;
+  const base: Record<string, unknown> = { "x-okf-duckdb-type": declaredType.sql };
+  switch (declaredType.family) {
+    case "string":
+      return { ...base, type: "string" };
+    case "boolean":
+      return { ...base, type: "boolean" };
+    case "integer":
+      return { ...base, type: "integer" };
+    case "float":
+      return { ...base, type: "number" };
+    case "decimal":
+      return {
+        ...base,
+        type: "number",
+        ...(declaredType.scale > 0 ? { multipleOf: Number(`1e-${declaredType.scale}`) } : {}),
+      };
+    case "date":
+      return { ...base, type: "string", format: "date" };
+    case "timestamp":
+      return { ...base, type: "string", "x-okf-temporal-kind": "timestamp-without-time-zone" };
+    case "timestamptz":
+      return { ...base, type: "string", format: "date-time" };
+    case "uuid":
+      return { ...base, type: "string", format: "uuid" };
+    case "other":
+      return base;
+    case "list":
+      throw new SchemaExportError("OKF_SCHEMA_TYPE", "list declaredType cannot appear on a scalar node");
+    default:
+      return assertNever(declaredType);
+  }
 }
 
 function scalarSchema(kind: ScalarKind): JsonSchema {
-  if (kind === "boolean") return { type: "boolean" };
-  if (kind === "integer") return { type: "integer" };
-  if (kind === "number") return { type: "number" };
-  if (kind === "date") return { type: "string", format: "date" };
-  if (kind === "datetime") return { type: "string", format: "date-time" };
-  return { type: "string" };
+  switch (kind) {
+    case "boolean":
+      return { type: "boolean" };
+    case "integer":
+      return { type: "integer" };
+    case "number":
+      return { type: "number" };
+    case "date":
+      return { type: "string", format: "date" };
+    case "datetime":
+      return { type: "string", format: "date-time" };
+    case "string":
+      return { type: "string" };
+    default:
+      return assertNever(kind);
+  }
 }
 
 function nodeSchema(node: ContractNode): JsonSchema {
-  if (node.kind === "scalar") return node.declaredType === undefined ? scalarSchema(node.scalar) : declaredScalarSchema(node.declaredType);
-  if (node.kind === "literal") return { type: "string", const: node.value };
-  if (node.kind === "any") return {};
-  if (node.kind === "list") {
-    const item = node.itemNullable
-      ? { anyOf: [nodeSchema(node.item), { type: "null" }] }
-      : nodeSchema(node.item);
-    return { type: "array", items: item, ...(node.declaredType === undefined ? {} : { "x-okf-duckdb-type": node.declaredType.sql }) };
+  switch (node.kind) {
+    case "scalar":
+      return node.declaredType === undefined
+        ? scalarSchema(node.scalar)
+        : declaredScalarSchema(node.declaredType);
+    case "literal":
+      return { type: "string", const: node.value };
+    case "any":
+      return {};
+    case "list": {
+      const item = node.itemNullable
+        ? { anyOf: [nodeSchema(node.item), { type: "null" }] }
+        : nodeSchema(node.item);
+      return {
+        type: "array",
+        items: item,
+        ...(node.declaredType === undefined ? {} : { "x-okf-duckdb-type": node.declaredType.sql }),
+      };
+    }
+    case "object": {
+      const properties: Record<string, JsonSchema> = {};
+      const required: string[] = [];
+      for (const field of node.fields) {
+        const base = nodeSchema(field.value);
+        properties[field.name] = {
+          ...(field.nullable ? { anyOf: [base, { type: "null" }] } : base),
+          title: titleFor(field.name),
+        };
+        if (field.required) required.push(field.name);
+      }
+      return {
+        type: "object",
+        properties,
+        ...(required.length > 0 ? { required } : {}),
+      };
+    }
+    default:
+      return assertNever(node);
   }
-  const properties: Record<string, JsonSchema> = {};
-  const required: string[] = [];
-  for (const field of node.fields) {
-    const base = nodeSchema(field.value);
-    properties[field.name] = {
-      ...(field.nullable ? { anyOf: [base, { type: "null" }] } : base),
-      title: titleFor(field.name),
-    };
-    if (field.required) required.push(field.name);
-  }
-  return {
-    type: "object",
-    properties,
-    ...(required.length > 0 ? { required } : {}),
-  };
 }
 
 export function exportBundleJsonSchema(
@@ -432,43 +551,82 @@ export async function exportJsonSchema(
 }
 
 function declaredScalarZod(declaredType: DeclaredLogicalType): string {
-  if (declaredType.family === "integer") return declaredType.isJsSafeInteger === false ? "z.union([z.number().int(), z.bigint()])" : "z.number().int()";
-  if (declaredType.family === "string") return "z.string()";
-  if (declaredType.family === "boolean") return "z.boolean()";
-  if (declaredType.family === "float") return "z.number()";
-  if (declaredType.family === "decimal") return "z.string()";
-  if (declaredType.family === "date") return "z.iso.date()";
-  if (declaredType.family === "timestamp") return "z.string()";
-  if (declaredType.family === "timestamptz") return "z.iso.datetime({ offset: true })";
-  if (declaredType.family === "uuid") return "z.uuid()";
-  return "z.unknown()";
+  switch (declaredType.family) {
+    case "integer":
+      return declaredType.isJsSafeInteger
+        ? "z.number().int()"
+        : "z.union([z.number().int(), z.bigint()])";
+    case "string":
+      return "z.string()";
+    case "boolean":
+      return "z.boolean()";
+    case "float":
+      return "z.number()";
+    case "decimal":
+      return "z.string()";
+    case "date":
+      return "z.iso.date()";
+    case "timestamp":
+      return "z.string()";
+    case "timestamptz":
+      return "z.iso.datetime({ offset: true })";
+    case "uuid":
+      return "z.uuid()";
+    case "other":
+      return "z.unknown()";
+    case "list":
+      throw new SchemaExportError("OKF_SCHEMA_TYPE", "list declaredType cannot appear on a scalar node");
+    default:
+      return assertNever(declaredType);
+  }
 }
 
 function scalarZod(kind: ScalarKind): string {
-  if (kind === "boolean") return "z.boolean()";
-  if (kind === "integer") return "z.number().int()";
-  if (kind === "number") return "z.number()";
-  if (kind === "date") return "z.iso.date()";
-  if (kind === "datetime") return "z.iso.datetime({ offset: true, local: true })";
-  return "z.string()";
+  switch (kind) {
+    case "boolean":
+      return "z.boolean()";
+    case "integer":
+      return "z.number().int()";
+    case "number":
+      return "z.number()";
+    case "date":
+      return "z.iso.date()";
+    case "datetime":
+      return "z.iso.datetime({ offset: true, local: true })";
+    case "string":
+      return "z.string()";
+    default:
+      return assertNever(kind);
+  }
 }
 
 function nodeZod(node: ContractNode, indent = ""): string {
-  if (node.kind === "scalar") return node.declaredType === undefined ? scalarZod(node.scalar) : declaredScalarZod(node.declaredType);
-  if (node.kind === "literal") return `z.literal(${JSON.stringify(node.value)})`;
-  if (node.kind === "any") return "z.unknown()";
-  if (node.kind === "list") {
-    const item = `${nodeZod(node.item, indent)}${node.itemNullable ? ".nullable()" : ""}`;
-    return `z.array(${item})`;
+  switch (node.kind) {
+    case "scalar":
+      return node.declaredType === undefined
+        ? scalarZod(node.scalar)
+        : declaredScalarZod(node.declaredType);
+    case "literal":
+      return `z.literal(${JSON.stringify(node.value)})`;
+    case "any":
+      return "z.unknown()";
+    case "list": {
+      const item = `${nodeZod(node.item, indent)}${node.itemNullable ? ".nullable()" : ""}`;
+      return `z.array(${item})`;
+    }
+    case "object": {
+      const childIndent = `${indent}  `;
+      const rows = node.fields.map((field) => {
+        let rendered = nodeZod(field.value, childIndent);
+        if (field.nullable) rendered += ".nullable()";
+        if (!field.required) rendered += ".optional()";
+        return `${childIndent}${JSON.stringify(field.name)}: ${rendered}`;
+      });
+      return `z.object({\n${rows.join(",\n")}\n${indent}})`;
+    }
+    default:
+      return assertNever(node);
   }
-  const childIndent = `${indent}  `;
-  const rows = node.fields.map((field) => {
-    let rendered = nodeZod(field.value, childIndent);
-    if (field.nullable) rendered += ".nullable()";
-    if (!field.required) rendered += ".optional()";
-    return `${childIndent}${JSON.stringify(field.name)}: ${rendered}`;
-  });
-  return `z.object({\n${rows.join(",\n")}\n${indent}})`;
 }
 
 export async function exportZod(

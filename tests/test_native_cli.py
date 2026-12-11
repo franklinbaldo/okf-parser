@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -25,10 +26,18 @@ _BINARY = Path(_CONFIGURED) if _CONFIGURED else packaged_rust_core()
 pytestmark = pytest.mark.skipif(_BINARY is None, reason="the native okf-parser binary is not built")
 
 
+def _env() -> dict[str, str]:
+    return {**os.environ, "OKF_PYTHON": os.environ.get("OKF_PYTHON", sys.executable)}
+
+
 def _run(*args: str) -> tuple[int, Any]:
     assert _BINARY is not None
     completed = subprocess.run(  # noqa: S603 - fixed argv to the binary under test
-        [str(_BINARY), *args], capture_output=True, check=False, encoding="utf-8"
+        [str(_BINARY), *args],
+        env=_env(),
+        capture_output=True,
+        check=False,
+        encoding="utf-8",
     )
     payload = json.loads(completed.stdout)
     assert (
@@ -217,6 +226,7 @@ def test_text_schema_prints_the_service_text_with_one_trailing_newline(
 
     completed = subprocess.run(  # noqa: S603 - fixed argv to the binary under test
         [str(_BINARY), "schema", str(tmp_path), "--format", schema_format],
+        env=_env(),
         capture_output=True,
         check=True,
         encoding="utf-8",
@@ -243,6 +253,7 @@ def test_a_schema_error_exits_nonzero_with_its_message(tmp_path: Path) -> None:
 
     completed = subprocess.run(  # noqa: S603 - fixed argv to the binary under test
         [str(_BINARY), "schema", str(tmp_path), "--cast", "count=integer"],
+        env=_env(),
         capture_output=True,
         check=False,
         encoding="utf-8",
@@ -256,6 +267,7 @@ def _commit_msg(path: Path, *flags: str) -> subprocess.CompletedProcess[str]:
     assert _BINARY is not None
     return subprocess.run(  # noqa: S603 - fixed argv to the binary under test
         [str(_BINARY), "commit-msg", str(path), *flags],
+        env=_env(),
         capture_output=True,
         check=False,
         encoding="utf-8",
@@ -296,3 +308,83 @@ def test_commit_msg_reports_a_structural_error_and_an_unreadable_file(tmp_path: 
     assert "GIT_MESSAGE_UNTERMINATED_ENVELOPE" in unterminated.stderr
     assert missing.returncode == 1
     assert "cannot read" in missing.stderr
+
+
+def _run_raw(*args: str) -> subprocess.CompletedProcess[str]:
+    assert _BINARY is not None
+    return subprocess.run(  # noqa: S603 - fixed argv to the binary under test
+        [str(_BINARY), *args],
+        env=_env(),
+        capture_output=True,
+        check=False,
+        encoding="utf-8",
+    )
+
+
+def test_serve_stdio_rejects_http_flags() -> None:
+    completed = _run_raw("serve", "--transport", "stdio", "--port", "9000")
+    assert completed.returncode != 0
+    assert "--transport http" in completed.stderr
+
+
+def test_apply_rejects_simultaneous_sql_and_shorthand(tmp_path: Path) -> None:
+    _write(tmp_path / "a.md", "---\ntype: Note\nstatus: draft\n---\n")
+    completed = _run_raw(
+        "apply",
+        str(tmp_path),
+        "--sql",
+        "UPDATE Note SET status = 'final'",
+        "--type",
+        "Note",
+        "--field",
+        "status",
+        "--from",
+        "draft",
+        "--to",
+        "final",
+    )
+    assert completed.returncode != 0
+    assert completed.stderr
+
+
+def test_init_write_infer_schema_collision_writes_nothing(tmp_path: Path) -> None:
+    _write(tmp_path / "a.md", '---\ntype: Revisao Ciencia\ncount: "1"\n---\n')
+    _write(tmp_path / "b.md", '---\ntype: Revisão Ciência\ncount: "2"\n---\n')
+    _write(tmp_path / "c.md", '---\ntype: Note\ncount: "3"\n---\n')
+
+    code, payload = _run(
+        "init",
+        str(tmp_path),
+        "--spec-template",
+        "docs/{slug}.md",
+        "--write",
+        "--infer-schema",
+    )
+
+    assert code == 1
+    assert payload["specs"]["collisions"]
+    assert payload["schemas"]["collisions"]
+    assert not (tmp_path / "docs").exists()
+
+
+def test_check_rejects_normative_spec_without_require_spec(tmp_path: Path) -> None:
+    _write(tmp_path / "a.md", "---\ntype: Note\n---\n")
+    completed = _run_raw("check", str(tmp_path), "--normative-spec")
+    assert completed.returncode != 0
+    assert "--require-spec" in completed.stderr
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ("--format", "graphql", "--relational-schema", "okf.schema.sql"),
+        ("--format", "graphql", "--refs", "embed"),
+        ("--format", "json", "--zod-import", "astro"),
+        ("--format", "json", "--refs", "embed"),
+    ],
+)
+def test_schema_rejects_invalid_option_combinations(tmp_path: Path, flags: tuple[str, ...]) -> None:
+    _write(tmp_path / "a.md", "---\ntype: Note\n---\n")
+    completed = _run_raw("schema", str(tmp_path), *flags)
+    assert completed.returncode != 0
+    assert completed.stderr

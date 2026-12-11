@@ -2,7 +2,6 @@ import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { DuckDBConnection } from "@duckdb/node-api";
 import {
   type Bundle,
   type DeclaredLogicalType,
@@ -15,6 +14,8 @@ import {
   loadBundle,
   specRelativePath,
 } from "@franklinbaldo/okf-parser";
+
+import { duckDbIdentifierKey, withConnection } from "./normalized.js";
 
 export class DeclaredSchemaError extends Error {
   constructor(message: string) {
@@ -36,11 +37,20 @@ export interface DeclaredCatalogSchema {
 
 const DECIMAL_RE = /^DECIMAL\((\d+),\s*(\d+)\)$/u;
 
-function identifierKey(value: string): string {
-  return [...value].map((character) =>
-    character >= "A" && character <= "Z" ? character.toLowerCase() : character
-  ).join("");
-}
+type SimpleDeclaredFamily = Extract<
+  DeclaredLogicalType,
+  {
+    readonly family:
+      | "string"
+      | "boolean"
+      | "float"
+      | "date"
+      | "timestamp"
+      | "timestamptz"
+      | "uuid"
+      | "other";
+  }
+>["family"];
 
 function declaredSchemaRelativePath(specTemplate: string, conceptType: string): string | null {
   const relative = specRelativePath(specTemplate, conceptType);
@@ -71,7 +81,7 @@ function logicalType(dataType: string, precision?: number, scale?: number): Decl
   const integers = new Set(["TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT", "UHUGEINT"]);
   const safeIntegers = new Set(["TINYINT", "SMALLINT", "INTEGER", "UTINYINT", "USMALLINT", "UINTEGER"]);
   if (integers.has(key)) return Object.freeze({ sql, family: "integer", isJsSafeInteger: safeIntegers.has(key) });
-  const families: Readonly<Record<string, DeclaredLogicalType["family"]>> = {
+  const families: Readonly<Record<string, SimpleDeclaredFamily>> = {
     VARCHAR: "string",
     BOOLEAN: "boolean",
     FLOAT: "float",
@@ -102,8 +112,7 @@ export async function parseDeclaredSchema(
   sqlText: string,
   conceptType: string,
 ): Promise<DeclaredCatalogSchema> {
-  const connection = await DuckDBConnection.create();
-  try {
+  return withConnection(async (connection) => {
     await connection.run("SET TimeZone = 'UTC'");
     try {
       await connection.run(sqlText);
@@ -113,9 +122,13 @@ export async function parseDeclaredSchema(
     const tableReader = await connection.runAndReadAll(
       "SELECT database_oid, schema_oid, table_oid, table_name, comment FROM duckdb_tables() WHERE NOT temporary"
     );
-    const matches = tableReader.getRowsJS().filter((row) =>
-      typeof row[3] === "string" && identifierKey(row[3]) === identifierKey(conceptType)
-    );
+    const targetKey = duckDbIdentifierKey(conceptType);
+    const matches = tableReader.getRowsJS().filter((row) => {
+      if (typeof row[3] !== "string") {
+        throw new DeclaredSchemaError("DuckDB catalog returned a non-string table name");
+      }
+      return duckDbIdentifierKey(row[3]) === targetKey;
+    });
     if (matches.length === 0) {
       throw new DeclaredSchemaError(`declared schema script did not leave behind a table named ${JSON.stringify(conceptType)}`);
     }
@@ -142,13 +155,25 @@ export async function parseDeclaredSchema(
     const columns: Record<string, DeclaredLogicalType> = {};
     const columnComments: Record<string, string> = {};
     for (const row of columnsReader.getRowsJS()) {
-      if (typeof row[0] !== "string" || typeof row[1] !== "string") continue;
-      columns[row[0]] = logicalType(
-        row[1],
-        typeof row[3] === "number" ? row[3] : undefined,
-        typeof row[4] === "number" ? row[4] : undefined,
+      const [columnName, dataType, columnComment, precision, scale] = row;
+      if (typeof columnName !== "string" || typeof dataType !== "string") {
+        throw new DeclaredSchemaError("DuckDB catalog returned malformed column name or type");
+      }
+      if (columnComment !== null && typeof columnComment !== "string") {
+        throw new DeclaredSchemaError("DuckDB catalog returned a non-string column comment");
+      }
+      if (precision !== null && typeof precision !== "number") {
+        throw new DeclaredSchemaError("DuckDB catalog returned a non-numeric column precision");
+      }
+      if (scale !== null && typeof scale !== "number") {
+        throw new DeclaredSchemaError("DuckDB catalog returned a non-numeric column scale");
+      }
+      columns[columnName] = logicalType(
+        dataType,
+        precision ?? undefined,
+        scale ?? undefined,
       );
-      if (typeof row[2] === "string") columnComments[row[0]] = row[2];
+      if (columnComment !== null) columnComments[columnName] = columnComment;
     }
     return Object.freeze({
       tableName,
@@ -156,9 +181,7 @@ export async function parseDeclaredSchema(
       tableComment,
       columnComments: Object.freeze(columnComments),
     });
-  } finally {
-    connection.closeSync();
-  }
+  });
 }
 
 function resolveRoot(rootInput: string | URL): string {

@@ -487,3 +487,62 @@ def test_http_host_validation_is_separate_from_the_bind_address(
     finally:
         server.terminate()
         server.wait(timeout=10)
+
+
+@native
+def test_mcp_rejects_invalid_option_combinations(tmp_path: Path) -> None:
+    bundle = _bundle(tmp_path)
+    with McpSession("--allow-write") as session:
+        both_apply_preview = session.call(
+            "apply_preview",
+            {
+                "path": str(bundle),
+                "sql": "UPDATE Node SET title = 'x'",
+                "type": "Node",
+                "field": "title",
+                "from": "a",
+                "to": "b",
+            },
+        )
+        both_apply_write = session.call(
+            "apply_write",
+            {
+                "path": str(bundle),
+                "sql": "UPDATE Node SET title = 'x'",
+                "type": "Node",
+            },
+        )
+        normative_check = session.call("check", {"path": str(bundle), "normative_spec": True})
+        import_conflict = session.call(
+            "import_preview",
+            {
+                "source": "missing.csv",
+                "path": str(bundle),
+                "type": "Node",
+                "overwrite": True,
+                "on_conflict": "verify-identical",
+            },
+        )
+        graphql_rel = session.call(
+            "schema",
+            {"path": str(bundle), "format": "graphql", "relational_schema": "okf.schema.sql"},
+        )
+        graphql_embed = session.call(
+            "schema",
+            {"path": str(bundle), "format": "graphql", "refs": "embed"},
+        )
+        json_astro = session.call(
+            "schema",
+            {"path": str(bundle), "format": "json", "zod_import": "astro"},
+        )
+
+    for res in (
+        both_apply_preview,
+        both_apply_write,
+        normative_check,
+        import_conflict,
+        graphql_rel,
+        graphql_embed,
+        json_astro,
+    ):
+        assert res["isError"] is True, res

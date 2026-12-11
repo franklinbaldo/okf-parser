@@ -74,6 +74,19 @@ class DuckDBLogicalType:
     scale: int | None = None
     element: DuckDBLogicalType | None = None
 
+    def __post_init__(self) -> None:
+        """Enforce structural invariants across family, precision/scale, and element."""
+        if self.family == "list":
+            if self.element is None:
+                msg = "list DuckDBLogicalType requires an element type"
+                raise ValueError(msg)
+        elif self.element is not None:
+            msg = f"non-list DuckDBLogicalType ({self.family}) must not carry an element type"
+            raise ValueError(msg)
+        if self.family != "decimal" and (self.precision is not None or self.scale is not None):
+            msg = f"non-decimal DuckDBLogicalType ({self.family}) must not carry precision or scale"
+            raise ValueError(msg)
+
     @property
     def cast_kind(self) -> CastKind | None:
         """Return the legacy scalar vocabulary where it remains adequate."""
@@ -108,22 +121,33 @@ def logical_type_from_catalog(
     *,
     numeric_precision: int | None = None,
     numeric_scale: int | None = None,
+    element: DuckDBLogicalType | None = None,
 ) -> DuckDBLogicalType:
     """Classify a normalized catalog type while always preserving its SQL identity."""
     sql = " ".join(data_type.strip().split())
     key = sql.upper()
     if key.endswith("[]"):
+        resolved_element = element if element is not None else logical_type_from_catalog(sql[:-2])
         return DuckDBLogicalType(
             sql=sql,
             family="list",
-            element=logical_type_from_catalog(sql[:-2]),
+            precision=numeric_precision,
+            scale=numeric_scale,
+            element=resolved_element,
         )
-    if key.startswith("DECIMAL("):
+    if key.startswith("DECIMAL(") or key in {"DECIMAL", "NUMERIC"}:
         parsed_precision, parsed_scale = _decimal_parameters(sql)
         return DuckDBLogicalType(
             sql,
             "decimal",
             precision=numeric_precision if numeric_precision is not None else parsed_precision,
             scale=numeric_scale if numeric_scale is not None else parsed_scale,
+            element=element,
         )
-    return DuckDBLogicalType(sql, _SCALAR_FAMILIES.get(key, "unsupported"))
+    return DuckDBLogicalType(
+        sql,
+        _SCALAR_FAMILIES.get(key, "unsupported"),
+        precision=numeric_precision,
+        scale=numeric_scale,
+        element=element,
+    )

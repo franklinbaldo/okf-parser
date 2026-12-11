@@ -245,6 +245,17 @@ class _Runtime:
         projection: _Projection,
         typed_values: dict[str, dict[str, dict[str, object]]],
     ) -> None:
+        missing = sorted(
+            {
+                concept.concept_type
+                for concept in bundle.concepts
+                if concept.concept_type not in projection.type_names
+            }
+        )
+        if missing:
+            missing_list = ", ".join(repr(item) for item in missing)
+            msg = f"bundle contains concept types absent from GraphQL projection: {missing_list}"
+            raise SchemaExportError(msg)
         self.bundle = bundle
         self.projection = projection
         self.typed_values = typed_values

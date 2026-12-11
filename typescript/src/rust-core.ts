@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -8,14 +8,38 @@ import type { Bundle, Diagnostic, MarkdownFacts } from "./core.js";
 
 export type EngineMode = "auto" | "native";
 
+export type EngineSelection =
+  | { readonly kind: "native" }
+  | { readonly kind: "auto"; readonly rustBinary?: string }
+  | { readonly kind: "rust"; readonly rustBinary?: string };
+
+export type ResolvedEngine =
+  | { readonly kind: "native" }
+  | { readonly kind: "rust"; readonly executable: string };
+
+export interface RustProcessSpec {
+  readonly executable: string;
+  readonly args: readonly string[];
+  readonly stdinData?: string;
+  readonly signal?: AbortSignal;
+  readonly abortGraceMs?: number;
+}
+
+export type ProcessOutcome =
+  | { readonly kind: "exited"; readonly code: number; readonly stdout: Buffer; readonly stderr: Buffer }
+  | { readonly kind: "signaled"; readonly signal: NodeJS.Signals; readonly stdout: Buffer; readonly stderr: Buffer }
+  | { readonly kind: "spawn_error"; readonly error: unknown; readonly stdout: Buffer; readonly stderr: Buffer }
+  | { readonly kind: "aborted"; readonly stdout: Buffer; readonly stderr: Buffer };
+
 export class RustCoreError extends Error {
-  constructor(message: string) {
-    super(message);
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = "RustCoreError";
   }
 }
 
 const require = createRequire(import.meta.url);
+const DEFAULT_ABORT_GRACE_MS = 250;
 
 function binaryName(): string {
   return process.platform === "win32" ? "okf-core.exe" : "okf-core";
@@ -55,6 +79,61 @@ function pathRustCore(environment: NodeJS.ProcessEnv): string | undefined {
   return undefined;
 }
 
+function resolveExplicitBinary(rustBinary: string): string {
+  if (rustBinary.trim() === "") {
+    throw new RustCoreError("explicit Rust core executable path must not be empty");
+  }
+  return rustBinary;
+}
+
+function findAmbientRustBinary(environment: NodeJS.ProcessEnv): string | undefined {
+  const packaged = packagedRustCore();
+  if (packaged !== undefined) return packaged;
+  if (environment.OKF_CORE !== undefined && environment.OKF_CORE !== "") return environment.OKF_CORE;
+  return pathRustCore(environment);
+}
+
+export function engineSelectionFromOptions(
+  options: {
+    readonly engine?: EngineMode;
+    readonly explicit?: string;
+  } = {},
+): EngineSelection {
+  const engine = options.engine ?? "auto";
+  if (engine === "native") return { kind: "native" };
+  if (engine !== "auto") throw new TypeError(`unsupported OKF engine mode: ${String(engine)}`);
+  return options.explicit === undefined
+    ? { kind: "auto" }
+    : { kind: "auto", rustBinary: options.explicit };
+}
+
+export function resolveEngine(
+  selection: EngineSelection,
+  environment: NodeJS.ProcessEnv = process.env,
+): ResolvedEngine {
+  switch (selection.kind) {
+    case "native":
+      return { kind: "native" };
+    case "auto": {
+      if (selection.rustBinary !== undefined) {
+        return { kind: "rust", executable: resolveExplicitBinary(selection.rustBinary) };
+      }
+      const ambient = findAmbientRustBinary(environment);
+      return ambient === undefined ? { kind: "native" } : { kind: "rust", executable: ambient };
+    }
+    case "rust": {
+      if (selection.rustBinary !== undefined) {
+        return { kind: "rust", executable: resolveExplicitBinary(selection.rustBinary) };
+      }
+      const ambient = findAmbientRustBinary(environment);
+      if (ambient === undefined) {
+        throw new RustCoreError("Rust core executable not found");
+      }
+      return { kind: "rust", executable: ambient };
+    }
+  }
+}
+
 export function resolveRustCore(
   options: {
     readonly engine?: EngineMode;
@@ -62,15 +141,151 @@ export function resolveRustCore(
     readonly environment?: NodeJS.ProcessEnv;
   } = {},
 ): string | undefined {
-  const engine = options.engine ?? "auto";
-  if (engine === "native") return undefined;
-  if (engine !== "auto") throw new TypeError(`unsupported OKF engine mode: ${String(engine)}`);
-  if (options.explicit !== undefined) return options.explicit;
-  const packaged = packagedRustCore();
-  if (packaged !== undefined) return packaged;
-  const environment = options.environment ?? process.env;
-  if (environment.OKF_CORE !== undefined && environment.OKF_CORE !== "") return environment.OKF_CORE;
-  return pathRustCore(environment);
+  const resolved = resolveEngine(
+    engineSelectionFromOptions(options),
+    options.environment ?? process.env,
+  );
+  return resolved.kind === "rust" ? resolved.executable : undefined;
+}
+
+export async function runRustProcess(spec: RustProcessSpec): Promise<ProcessOutcome> {
+  if (spec.signal?.aborted) {
+    return { kind: "aborted", stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
+  }
+  if (spec.executable.trim() === "") {
+    return {
+      kind: "spawn_error",
+      error: new RustCoreError("Rust core executable path must not be empty"),
+      stdout: Buffer.alloc(0),
+      stderr: Buffer.alloc(0),
+    };
+  }
+
+  let child: ChildProcess;
+  try {
+    child = spawn(spec.executable, [...spec.args], {
+      stdio: [spec.stdinData === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+    });
+  } catch (error) {
+    return { kind: "spawn_error", error, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
+  }
+
+  const stdoutChunks: Buffer[] = [];
+  const stderrChunks: Buffer[] = [];
+  let aborted = false;
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const onStdout = (chunk: Buffer): void => {
+    stdoutChunks.push(chunk);
+  };
+  const onStderr = (chunk: Buffer): void => {
+    stderrChunks.push(chunk);
+  };
+  const onStdinError = (_error: Error): void => {
+    // Prevent unhandled EPIPE / ERR_STREAM_DESTROYED when child exits early or fails to spawn.
+  };
+
+  const onAbort = (): void => {
+    aborted = true;
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // Child may already have exited.
+    }
+    if (killTimer === undefined) {
+      killTimer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Child may already have exited.
+        }
+      }, spec.abortGraceMs ?? DEFAULT_ABORT_GRACE_MS);
+      killTimer.unref();
+    }
+  };
+
+  let onError: ((error: Error) => void) | undefined;
+  let onClose: ((code: number | null, signal: NodeJS.Signals | null) => void) | undefined;
+
+  try {
+    return await new Promise<ProcessOutcome>((resolve) => {
+      let settled = false;
+      const finish = (outcome: ProcessOutcome): void => {
+        if (settled) return;
+        settled = true;
+        resolve(outcome);
+      };
+
+      onError = (error: Error): void => {
+        const stdout = Buffer.concat(stdoutChunks);
+        const stderr = Buffer.concat(stderrChunks);
+        finish(
+          aborted
+            ? { kind: "aborted", stdout, stderr }
+            : { kind: "spawn_error", error, stdout, stderr },
+        );
+      };
+
+      onClose = (code: number | null, signal: NodeJS.Signals | null): void => {
+        const stdout = Buffer.concat(stdoutChunks);
+        const stderr = Buffer.concat(stderrChunks);
+        if (aborted) {
+          finish({ kind: "aborted", stdout, stderr });
+        } else if (signal !== null) {
+          finish({ kind: "signaled", signal, stdout, stderr });
+        } else {
+          finish({ kind: "exited", code: code ?? 1, stdout, stderr });
+        }
+      };
+
+      child.stdout?.on("data", onStdout);
+      child.stderr?.on("data", onStderr);
+      child.stdin?.on("error", onStdinError);
+      child.once("error", onError);
+      child.once("close", onClose);
+      spec.signal?.addEventListener("abort", onAbort, { once: true });
+
+      if (spec.stdinData !== undefined && child.stdin !== null) {
+        child.stdin.end(spec.stdinData);
+      }
+    });
+  } finally {
+    if (killTimer !== undefined) clearTimeout(killTimer);
+    spec.signal?.removeEventListener("abort", onAbort);
+    child.stdout?.off("data", onStdout);
+    child.stderr?.off("data", onStderr);
+    child.stdin?.off("error", onStdinError);
+    if (onError !== undefined) child.off("error", onError);
+    if (onClose !== undefined) child.off("close", onClose);
+  }
+}
+
+function unwrapProcessStdout(
+  outcome: ProcessOutcome,
+  label: string,
+  signal?: AbortSignal,
+): Buffer {
+  switch (outcome.kind) {
+    case "aborted":
+      signal?.throwIfAborted();
+      throw new RustCoreError(`${label} aborted`);
+    case "spawn_error":
+      throw new RustCoreError(
+        `failed to run ${label}: ${outcome.error instanceof Error ? outcome.error.message : String(outcome.error)}`,
+        { cause: outcome.error },
+      );
+    case "signaled":
+      throw new RustCoreError(
+        outcome.stderr.toString("utf8").trim() || `${label} terminated by signal ${outcome.signal}`,
+      );
+    case "exited":
+      if (outcome.code !== 0) {
+        throw new RustCoreError(
+          outcome.stderr.toString("utf8").trim() || `${label} exited with ${String(outcome.code)}`,
+        );
+      }
+      return outcome.stdout;
+  }
 }
 
 interface RustBundle {
@@ -91,30 +306,16 @@ export async function rustLoadBundle(
     readonly signal?: AbortSignal;
   },
 ): Promise<Bundle> {
-  options.signal?.throwIfAborted();
   const args = ["__engine-load", root, "--read-concurrency", String(options.readConcurrency)];
   for (const pattern of options.exclude ?? []) args.push("--exclude", pattern);
-  const child = spawn(executable, args, { stdio: ["ignore", "pipe", "pipe"] });
-  const stdout: Buffer[] = [];
-  const stderr: Buffer[] = [];
-  child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
-  child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
-  const abort = (): void => {
-    child.kill();
-  };
-  options.signal?.addEventListener("abort", abort, { once: true });
-  const code = await new Promise<number | null>((resolve, reject) => {
-    child.once("error", reject);
-    child.once("close", resolve);
-  }).finally(() => options.signal?.removeEventListener("abort", abort));
-  options.signal?.throwIfAborted();
-  if (code !== 0) {
-    throw new RustCoreError(
-      Buffer.concat(stderr).toString("utf8").trim() || `okf exited with ${String(code)}`,
-    );
-  }
+  const outcome = await runRustProcess({
+    executable,
+    args,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  });
+  const stdout = unwrapProcessStdout(outcome, "okf", options.signal);
   try {
-    const value = JSON.parse(Buffer.concat(stdout).toString("utf8")) as RustBundle;
+    const value = JSON.parse(stdout.toString("utf8")) as RustBundle;
     return Object.freeze({
       root: value.root,
       concepts: Object.freeze(
@@ -168,30 +369,15 @@ export async function rustMarkdownFactsBatch(
   executable: string,
   signal?: AbortSignal,
 ): Promise<readonly MarkdownFacts[]> {
-  signal?.throwIfAborted();
-  const child = spawn(executable, ["__engine-facts"], { stdio: ["pipe", "pipe", "pipe"] });
-  const stdout: Buffer[] = [];
-  const stderr: Buffer[] = [];
-  child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
-  child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
-  const abort = (): void => {
-    child.kill();
-  };
-  signal?.addEventListener("abort", abort, { once: true });
-  child.stdin.end(JSON.stringify({ documents: bodies }));
-
-  const code = await new Promise<number | null>((resolve, reject) => {
-    child.once("error", reject);
-    child.once("close", resolve);
-  }).finally(() => signal?.removeEventListener("abort", abort));
-  signal?.throwIfAborted();
-  if (code !== 0) {
-    throw new RustCoreError(
-      Buffer.concat(stderr).toString("utf8").trim() || `okf-core exited with ${String(code)}`,
-    );
-  }
+  const outcome = await runRustProcess({
+    executable,
+    args: ["__engine-facts"],
+    stdinData: JSON.stringify({ documents: bodies }),
+    ...(signal === undefined ? {} : { signal }),
+  });
+  const stdout = unwrapProcessStdout(outcome, "okf-core", signal);
   try {
-    const payload: unknown = JSON.parse(Buffer.concat(stdout).toString("utf8"));
+    const payload: unknown = JSON.parse(stdout.toString("utf8"));
     if (!Array.isArray(payload) || payload.length !== bodies.length) {
       throw new Error("response cardinality does not match request");
     }
