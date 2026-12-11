@@ -16,18 +16,22 @@ use rmcp::{ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router}
 use serde::{Deserialize, Serialize};
 
 use okf_db::export::ExportOptions;
-use okf_db::import::{ConflictPolicy, ImportRequest};
+use okf_db::import::{ExistingPolicy, ImportError, ImportMode, ImportReport, TypedImportRequest};
 use okf_db::query::QueryOptions;
 use okf_db::schema::{RefsMode, SchemaOptions};
 use okf_engine::search::{Detail, Mode, SearchOutput, SearchRequest};
 
 use crate::commands;
 
-const INSTRUCTIONS: &str = "Deterministic OKF inspection and preview tools. Explicit commit tools \
+const INSTRUCTIONS_READ_ONLY: &str = "Deterministic OKF inspection and preview tools. Explicit commit tools \
 are available only when the server is launched with --allow-write. Tool annotations describe \
 maximum effects and are hints, not authorization.";
 
+const INSTRUCTIONS_ALLOW_WRITE: &str = "Deterministic OKF inspection, preview, and explicit commit \
+tools. Tool annotations describe maximum effects and are hints, not authorization.";
+
 /// Tools that commit changes; registered only under `--allow-write`.
+#[cfg(test)]
 pub const WRITE_TOOLS: [&str; 5] = [
     "format_write",
     "apply_write",
@@ -36,10 +40,28 @@ pub const WRITE_TOOLS: [&str; 5] = [
     "duckdb_export",
 ];
 
+/// Tool capability profile exposed by the MCP server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerProfile {
+    ReadOnly,
+    AllowWrite,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum Transport {
     Stdio,
     Http,
+}
+
+/// Transport configuration for serving the MCP server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TransportConfig {
+    Stdio,
+    Http {
+        host: String,
+        port: u16,
+        allowed_hosts: Vec<String>,
+    },
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
@@ -228,23 +250,24 @@ pub struct ApplyArgs {
 }
 
 impl ApplyArgs {
-    fn into_input(
+    fn into_request(
         self,
-        write: bool,
-        expected_preview_token: Option<String>,
-    ) -> commands::ApplyInput {
-        commands::ApplyInput {
+        mode: commands::WriteMode,
+    ) -> Result<commands::TypedApplyRequest, commands::ApplyFailure> {
+        let spec = commands::ApplySpec::from_parts(
+            self.sql,
+            self.type_name,
+            self.field,
+            self.from_value,
+            self.to,
+        )?;
+        Ok(commands::TypedApplyRequest {
             path: self.path,
-            sql: self.sql,
-            type_name: self.type_name,
-            field: self.field,
-            from_value: self.from_value,
-            to: self.to,
+            spec,
             exclude: self.exclude.unwrap_or_default(),
             spec_template: self.spec_template,
-            write,
-            expected_preview_token,
-        }
+            mode,
+        })
     }
 }
 
@@ -271,7 +294,7 @@ pub struct ApplyWriteArgs {
 }
 
 impl ApplyWriteArgs {
-    fn into_input(self) -> commands::ApplyInput {
+    fn into_request(self) -> Result<commands::TypedApplyRequest, commands::ApplyFailure> {
         let apply = ApplyArgs {
             path: self.path,
             sql: self.sql,
@@ -282,7 +305,9 @@ impl ApplyWriteArgs {
             exclude: self.exclude,
             spec_template: self.spec_template,
         };
-        apply.into_input(true, self.expected_preview_token)
+        apply.into_request(commands::WriteMode::Commit {
+            expected_preview_token: self.expected_preview_token,
+        })
     }
 }
 
@@ -297,7 +322,9 @@ pub struct InitArgs {
     infer_schema: bool,
 }
 
-#[derive(Debug, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "kebab-case")]
 #[schemars(inline)]
 pub enum ImportConflictPolicy {
@@ -323,20 +350,24 @@ pub struct ImportPreviewArgs {
 }
 
 impl ImportPreviewArgs {
-    fn request<'a>(&'a self, write: bool, token: Option<&'a str>) -> ImportRequest<'a> {
-        ImportRequest {
+    fn execute(&self, mode: ImportMode<'_>) -> Result<ImportReport, ImportError> {
+        let existing = match (self.overwrite, self.on_conflict) {
+            (true, ImportConflictPolicy::VerifyIdentical) => {
+                return Err(ImportError::OverwriteAndVerify);
+            }
+            (true, ImportConflictPolicy::Skip) => ExistingPolicy::Overwrite,
+            (false, ImportConflictPolicy::Skip) => ExistingPolicy::Skip,
+            (false, ImportConflictPolicy::VerifyIdentical) => ExistingPolicy::VerifyIdentical,
+        };
+        let request = TypedImportRequest {
             source: &self.source,
             root: &self.path,
             concept_type: &self.type_name,
             id_column: self.id_column.as_deref(),
-            write,
-            overwrite: self.overwrite,
-            on_conflict: match self.on_conflict {
-                ImportConflictPolicy::Skip => ConflictPolicy::Skip,
-                ImportConflictPolicy::VerifyIdentical => ConflictPolicy::VerifyIdentical,
-            },
-            expected_preview_token: token,
-        }
+            existing,
+            mode,
+        };
+        commands::import(&request).map(ImportReport::from)
     }
 }
 
@@ -385,18 +416,25 @@ fn default_schema() -> String {
 
 #[derive(Clone)]
 pub struct OkfServer {
+    profile: ServerProfile,
     tool_router: ToolRouter<Self>,
 }
 
 impl OkfServer {
-    pub fn new(allow_write: bool) -> Self {
-        let mut tool_router = Self::tool_router();
-        if !allow_write {
-            for name in WRITE_TOOLS {
-                tool_router.remove_route(name);
-            }
+    pub fn new(profile: ServerProfile) -> Self {
+        let mut tool_router = Self::read_only_router();
+        if profile == ServerProfile::AllowWrite {
+            tool_router += Self::write_router();
         }
-        Self { tool_router }
+        Self {
+            profile,
+            tool_router,
+        }
+    }
+
+    #[cfg(test)]
+    pub const fn profile(&self) -> ServerProfile {
+        self.profile
     }
 }
 
@@ -442,7 +480,7 @@ fn exclude(patterns: &Option<Vec<String>>) -> &[String] {
     patterns.as_deref().unwrap_or_default()
 }
 
-#[tool_router]
+#[tool_router(router = read_only_router)]
 impl OkfServer {
     #[tool(
         description = "Validate every Markdown file recursively as OKF v0.2.",
@@ -589,17 +627,23 @@ impl OkfServer {
                 SchemaFormat::Pydantic => commands::SchemaFormat::Pydantic,
                 SchemaFormat::Graphql => commands::SchemaFormat::Graphql,
             };
-            let zod_import = match args.zod_import {
-                ZodImport::Zod => okf_db::schema::ZodImport::Zod,
-                ZodImport::Astro => okf_db::schema::ZodImport::Astro,
+            let explicit_zod_import = match args.zod_import {
+                ZodImport::Zod => None,
+                ZodImport::Astro => Some(okf_db::schema::ZodImport::Astro),
             };
-            commands::schema(&args.path, format, &options, zod_import)
+            commands::schema(&args.path, format, &options, explicit_zod_import)
         })
         .await;
         match answer {
             Ok(Ok(commands::SchemaAnswer::Json(value))) => CallToolResult::structured(value),
-            Ok(Ok(commands::SchemaAnswer::Text(text))) => {
+            Ok(Ok(commands::SchemaAnswer::Zod(text) | commands::SchemaAnswer::Pydantic(text))) => {
                 CallToolResult::success(vec![ContentBlock::text(text)])
+            }
+            Ok(Ok(commands::SchemaAnswer::Graphql { sdl, .. })) => {
+                CallToolResult::success(vec![ContentBlock::text(sdl.sdl)])
+            }
+            Ok(Ok(commands::SchemaAnswer::Contracts(_))) => {
+                unreachable!("MCP schema tool never requests raw contracts")
             }
             Ok(Err(error)) => tool_error(&error),
             Err(error) => tool_error(&error),
@@ -633,7 +677,11 @@ impl OkfServer {
         )
     )]
     async fn apply_preview(&self, Parameters(args): Parameters<ApplyArgs>) -> CallToolResult {
-        native(move || commands::apply(&args.into_input(false, None))).await
+        native(move || {
+            let request = args.into_request(commands::WriteMode::Preview)?;
+            commands::apply(request)
+        })
+        .await
     }
 
     #[tool(
@@ -662,9 +710,12 @@ impl OkfServer {
         &self,
         Parameters(args): Parameters<ImportPreviewArgs>,
     ) -> CallToolResult {
-        native(move || commands::import(&args.request(false, None))).await
+        native(move || args.execute(ImportMode::Preview)).await
     }
+}
 
+#[tool_router(router = write_router)]
+impl OkfServer {
     #[tool(
         description = "Rewrite Markdown files into canonical form: all of them, or on a \
             write error none. Text, code and HTML are kept byte for byte.",
@@ -690,7 +741,11 @@ impl OkfServer {
         )
     )]
     async fn apply_write(&self, Parameters(args): Parameters<ApplyWriteArgs>) -> CallToolResult {
-        native(move || commands::apply(&args.into_input())).await
+        native(move || {
+            let request = args.into_request()?;
+            commands::apply(request)
+        })
+        .await
     }
 
     #[tool(
@@ -725,7 +780,9 @@ impl OkfServer {
                 overwrite: args.overwrite,
                 on_conflict: args.on_conflict,
             };
-            commands::import(&preview.request(true, args.expected_preview_token.as_deref()))
+            preview.execute(ImportMode::Commit {
+                expected_preview_token: args.expected_preview_token.as_deref(),
+            })
         })
         .await
     }
@@ -760,9 +817,13 @@ impl OkfServer {
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for OkfServer {
     fn get_info(&self) -> ServerConfig {
+        let instructions = match self.profile {
+            ServerProfile::ReadOnly => INSTRUCTIONS_READ_ONLY,
+            ServerProfile::AllowWrite => INSTRUCTIONS_ALLOW_WRITE,
+        };
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("okf-parser", env!("CARGO_PKG_VERSION")))
-            .with_instructions(INSTRUCTIONS)
+            .with_instructions(instructions)
     }
 }
 
@@ -795,31 +856,32 @@ pub fn allowed_hosts(defaults: &[String], bind: &str, extra: &[String]) -> Vec<S
 }
 
 pub fn serve(
-    transport: Transport,
-    host: &str,
-    port: u16,
-    allowed_host: &[String],
-    allow_write: bool,
+    transport: TransportConfig,
+    profile: ServerProfile,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(async move {
         match transport {
-            Transport::Stdio => {
-                let service = OkfServer::new(allow_write)
+            TransportConfig::Stdio => {
+                let service = OkfServer::new(profile)
                     .serve(rmcp::transport::stdio())
                     .await?;
                 service.waiting().await?;
             }
-            Transport::Http => {
+            TransportConfig::Http {
+                host,
+                port,
+                allowed_hosts: extra_hosts,
+            } => {
                 let mut config = StreamableHttpServerConfig::default();
-                config.allowed_hosts = allowed_hosts(&config.allowed_hosts, host, allowed_host);
+                config.allowed_hosts = allowed_hosts(&config.allowed_hosts, &host, &extra_hosts);
                 let service = StreamableHttpService::new(
-                    move || Ok(OkfServer::new(allow_write)),
+                    move || Ok(OkfServer::new(profile)),
                     Arc::new(LocalSessionManager::default()),
                     config,
                 );
                 let router = axum::Router::new().nest_service("/mcp", service);
-                let listener = tokio::net::TcpListener::bind((host, port)).await?;
+                let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
                 axum::serve(listener, router).await?;
             }
         }
@@ -847,7 +909,9 @@ mod tests {
 
     #[test]
     fn default_profile_hides_every_commit_tool() {
-        let names = tool_names(&OkfServer::new(false));
+        let server = OkfServer::new(ServerProfile::ReadOnly);
+        assert_eq!(server.profile(), ServerProfile::ReadOnly);
+        let names = tool_names(&server);
         assert_eq!(
             names,
             [
@@ -867,7 +931,9 @@ mod tests {
 
     #[test]
     fn allow_write_adds_exactly_the_commit_tools() {
-        let names = tool_names(&OkfServer::new(true));
+        let server = OkfServer::new(ServerProfile::AllowWrite);
+        assert_eq!(server.profile(), ServerProfile::AllowWrite);
+        let names = tool_names(&server);
         assert_eq!(names.len(), 15);
         for tool in WRITE_TOOLS {
             assert!(names.iter().any(|name| name == tool), "missing {tool}");
@@ -962,5 +1028,76 @@ mod tests {
             serde_json::to_value(&result.content).unwrap()[0]["text"],
             "invalid cast 'x'"
         );
+    }
+
+    #[test]
+    fn readonly_profile_has_no_write_tools_and_preserves_annotations() {
+        let ro = OkfServer::new(ServerProfile::ReadOnly);
+        let ro_tools = ro.tool_router.list_all();
+        assert_eq!(ro_tools.len(), 10);
+        for write_tool in WRITE_TOOLS {
+            assert!(!ro_tools.iter().any(|tool| tool.name == write_tool));
+        }
+        let schema_tool = ro_tools
+            .iter()
+            .find(|tool| tool.name == "schema")
+            .expect("schema tool present in ReadOnly");
+        let ann = schema_tool
+            .annotations
+            .as_ref()
+            .expect("schema annotations");
+        assert_eq!(
+            (
+                ann.read_only_hint,
+                ann.destructive_hint,
+                ann.idempotent_hint,
+                ann.open_world_hint
+            ),
+            (Some(false), Some(true), Some(false), Some(true))
+        );
+    }
+
+    #[test]
+    fn apply_args_reject_simultaneous_sql_and_shorthand() {
+        let preview: ApplyArgs = serde_json::from_value(json!({
+            "path": ".",
+            "sql": "UPDATE Note SET status = 'done'",
+            "type": "Note",
+            "field": "status",
+            "from": "todo",
+            "to": "done"
+        }))
+        .unwrap();
+        assert!(matches!(
+            preview.into_request(commands::WriteMode::Preview),
+            Err(commands::ApplyFailure::Request(_))
+        ));
+
+        let write: ApplyWriteArgs = serde_json::from_value(json!({
+            "path": ".",
+            "sql": "UPDATE Note SET status = 'done'",
+            "type": "Note"
+        }))
+        .unwrap();
+        assert!(matches!(
+            write.into_request(),
+            Err(commands::ApplyFailure::Request(_))
+        ));
+    }
+
+    #[test]
+    fn import_args_reject_overwrite_with_verify_identical() {
+        let preview: ImportPreviewArgs = serde_json::from_value(json!({
+            "source": "a.csv",
+            "path": ".",
+            "type": "Note",
+            "overwrite": true,
+            "on_conflict": "verify-identical"
+        }))
+        .unwrap();
+        assert!(matches!(
+            preview.execute(ImportMode::Preview),
+            Err(ImportError::OverwriteAndVerify)
+        ));
     }
 }

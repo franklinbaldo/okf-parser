@@ -235,3 +235,19 @@ def test_adversarial_names_and_literals_stay_canonical(tmp_path: Path) -> None:
         name for name, field in generated.model_fields.items() if field.alias == long_key
     )
     assert value.model_dump()[customer_name] == "customer-123"
+
+
+def test_source_context_and_field_render_spec_enforce_invariants() -> None:
+    from dataclasses import FrozenInstanceError  # noqa: PLC0415
+
+    from okf_parser.pydantic_projection import _ExplicitFieldSpec, _SourceContext  # noqa: PLC0415
+
+    with pytest.raises(TypeError):
+        cast("Any", _SourceContext)()
+
+    context = _SourceContext(reference_names={"Note": "NoteConcept"})
+    with pytest.raises(FrozenInstanceError):
+        setattr(context, "reference_names", {})  # noqa: B010
+
+    with pytest.raises(ValueError, match="requires at least one"):
+        _ExplicitFieldSpec(default_none=False)

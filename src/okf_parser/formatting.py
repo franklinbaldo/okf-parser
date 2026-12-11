@@ -10,9 +10,9 @@ error, none.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, model_validator
 
 from okf_parser.rust_core import native_result
 
@@ -41,6 +41,21 @@ class FormatReport(BaseModel):
     skipped: tuple[SkippedDocument, ...]
     succeeded: bool
     written: bool
+
+    @model_validator(mode="after")
+    def _validate_status_flags(self) -> Self:
+        expected_clean = not self.changed_paths and not self.skipped
+        if self.clean != expected_clean:
+            msg = f"FormatReport.clean ({self.clean}) contradicts changed_paths/skipped"
+            raise ValueError(msg)
+        expected_succeeded = not self.skipped and (self.written or not self.changed_paths)
+        if self.succeeded != expected_succeeded:
+            msg = (
+                f"FormatReport.succeeded ({self.succeeded}) contradicts "
+                "skipped/written/changed_paths"
+            )
+            raise ValueError(msg)
+        return self
 
     @property
     def skipped_paths(self) -> tuple[str, ...]:

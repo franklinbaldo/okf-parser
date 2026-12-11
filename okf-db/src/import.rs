@@ -9,10 +9,12 @@
 //! `overwrite`, replaced.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use okf_engine::frontmatter::{RenderError, render_document};
 use okf_engine::parsed_digest;
@@ -23,7 +25,7 @@ use sha2::{Digest, Sha256};
 
 use crate::source::{SourceError, SourceRows, read_source};
 
-/// What to do with a destination that already exists.
+/// What to do with a destination that already exists (legacy compatibility input).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ConflictPolicy {
@@ -35,7 +37,36 @@ pub enum ConflictPolicy {
     VerifyIdentical,
 }
 
-/// One import.
+/// How an import handles an existing regular-file destination.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ExistingPolicy {
+    #[default]
+    Skip,
+    VerifyIdentical,
+    Overwrite,
+}
+
+/// Whether an import only previews or commits changes to disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportMode<'a> {
+    Preview,
+    Commit {
+        expected_preview_token: Option<&'a str>,
+    },
+}
+
+/// Validated typed import request.
+#[derive(Debug, Clone, Copy)]
+pub struct TypedImportRequest<'a> {
+    pub source: &'a str,
+    pub root: &'a Path,
+    pub concept_type: &'a str,
+    pub id_column: Option<&'a str>,
+    pub existing: ExistingPolicy,
+    pub mode: ImportMode<'a>,
+}
+
+/// One import (compatibility wire/API request for `rust-core`).
 #[derive(Debug, Clone, Copy)]
 pub struct ImportRequest<'a> {
     pub source: &'a str,
@@ -46,6 +77,64 @@ pub struct ImportRequest<'a> {
     pub overwrite: bool,
     pub on_conflict: ConflictPolicy,
     pub expected_preview_token: Option<&'a str>,
+}
+
+impl<'a> TryFrom<&ImportRequest<'a>> for TypedImportRequest<'a> {
+    type Error = ImportError;
+
+    fn try_from(request: &ImportRequest<'a>) -> Result<Self, Self::Error> {
+        let existing = match (request.overwrite, request.on_conflict) {
+            (true, ConflictPolicy::VerifyIdentical) => {
+                return Err(ImportError::OverwriteAndVerify);
+            }
+            (true, ConflictPolicy::Skip) => ExistingPolicy::Overwrite,
+            (false, ConflictPolicy::Skip) => ExistingPolicy::Skip,
+            (false, ConflictPolicy::VerifyIdentical) => ExistingPolicy::VerifyIdentical,
+        };
+        let mode = match (request.write, request.expected_preview_token) {
+            (false, Some(_)) => return Err(ImportError::PreviewTokenWithoutWrite),
+            (false, None) => ImportMode::Preview,
+            (true, expected_preview_token) => ImportMode::Commit {
+                expected_preview_token,
+            },
+        };
+        Ok(Self {
+            source: request.source,
+            root: request.root,
+            concept_type: request.concept_type,
+            id_column: request.id_column,
+            existing,
+            mode,
+        })
+    }
+}
+
+/// Typed outcome of an import operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportOutcome {
+    BlockedDuplicates {
+        duplicate_ids: Vec<String>,
+        preview_token: String,
+    },
+    BlockedConflicts {
+        would_create: Vec<String>,
+        skipped_existing: Vec<String>,
+        matched_existing: Vec<String>,
+        conflicting_existing: Vec<String>,
+        preview_token: String,
+    },
+    Previewed {
+        would_create: Vec<String>,
+        skipped_existing: Vec<String>,
+        matched_existing: Vec<String>,
+        preview_token: String,
+    },
+    Written {
+        created: Vec<String>,
+        skipped_existing: Vec<String>,
+        matched_existing: Vec<String>,
+        preview_token: String,
+    },
 }
 
 /// What an import found and did. Paths are bundle-relative.
@@ -62,6 +151,60 @@ pub struct ImportReport {
     pub written: bool,
 }
 
+impl From<ImportOutcome> for ImportReport {
+    fn from(outcome: ImportOutcome) -> Self {
+        match outcome {
+            ImportOutcome::BlockedDuplicates {
+                duplicate_ids,
+                preview_token,
+            } => Self {
+                duplicate_ids,
+                preview_token,
+                ..Self::default()
+            },
+            ImportOutcome::BlockedConflicts {
+                would_create,
+                skipped_existing,
+                matched_existing,
+                conflicting_existing,
+                preview_token,
+            } => Self {
+                would_create,
+                skipped_existing,
+                matched_existing,
+                conflicting_existing,
+                preview_token,
+                ..Self::default()
+            },
+            ImportOutcome::Previewed {
+                would_create,
+                skipped_existing,
+                matched_existing,
+                preview_token,
+            } => Self {
+                would_create,
+                skipped_existing,
+                matched_existing,
+                preview_token,
+                ..Self::default()
+            },
+            ImportOutcome::Written {
+                created,
+                skipped_existing,
+                matched_existing,
+                preview_token,
+            } => Self {
+                created,
+                skipped_existing,
+                matched_existing,
+                preview_token,
+                written: true,
+                ..Self::default()
+            },
+        }
+    }
+}
+
 impl ImportReport {
     /// Whether the import is blocked by duplicate ids or conflicts.
     pub fn blocked(&self) -> bool {
@@ -74,6 +217,8 @@ impl ImportReport {
 pub enum ImportError {
     /// `overwrite` and `verify-identical` contradict each other.
     OverwriteAndVerify,
+    /// `expected_preview_token` requires commit mode (`write = true`).
+    PreviewTokenWithoutWrite,
     Source(SourceError),
     /// The source has a `type` column, which would fight `--type`.
     ReservedTypeColumn,
@@ -84,6 +229,11 @@ pub enum ImportError {
     MissingId {
         row: usize,
         column: String,
+    },
+    /// A destination exists in a non-writable state (directory, symlink, or unreadable).
+    InvalidDestination {
+        path: PathBuf,
+        reason: String,
     },
     /// The destinations or the source changed since the preview.
     StalePreview,
@@ -100,6 +250,9 @@ impl fmt::Display for ImportError {
             Self::OverwriteAndVerify => {
                 f.write_str("overwrite and on_conflict='verify-identical' are mutually exclusive")
             }
+            Self::PreviewTokenWithoutWrite => {
+                f.write_str("expected_preview_token requires write=true")
+            }
             Self::Source(error) => error.fmt(f),
             Self::ReservedTypeColumn => {
                 f.write_str("source column 'type' is reserved; use --type to set concept identity")
@@ -111,6 +264,9 @@ impl fmt::Display for ImportError {
             ),
             Self::MissingId { row, column } => {
                 write!(f, "row {row} has no value in id column {column:?}")
+            }
+            Self::InvalidDestination { path, reason } => {
+                write!(f, "invalid destination {}: {reason}", path.display())
             }
             Self::StalePreview => {
                 f.write_str("import preview is stale; rerun preview before committing")
@@ -141,76 +297,127 @@ impl ImportError {
 
 /// Plan, and with `write` perform, one import.
 pub fn import_source(request: &ImportRequest<'_>) -> Result<ImportReport, ImportError> {
-    if request.overwrite && request.on_conflict == ConflictPolicy::VerifyIdentical {
-        return Err(ImportError::OverwriteAndVerify);
-    }
+    let typed = TypedImportRequest::try_from(request)?;
+    import_typed(&typed).map(ImportReport::from)
+}
+
+/// Typed import entry point returning [`ImportOutcome`].
+pub fn import_typed(request: &TypedImportRequest<'_>) -> Result<ImportOutcome, ImportError> {
     let source = read_source(request.source).map_err(ImportError::Source)?;
     let columns: Vec<String> = source.columns.iter().map(|c| c.name.clone()).collect();
     if columns.iter().any(|column| column == "type") {
         return Err(ImportError::ReservedTypeColumn);
     }
-    let (plan, duplicate_ids) = plan(request, &columns, &source)?;
-    let destinations: BTreeMap<&str, Value> = plan
-        .iter()
-        .map(|(relative, _)| {
-            (
-                relative.as_str(),
-                destination_state(&request.root.join(relative)),
-            )
-        })
-        .collect();
+    let (plan, duplicate_ids) = plan(request.concept_type, request.id_column, &columns, &source)?;
+    let mut destinations: BTreeMap<&str, DestinationState> = BTreeMap::new();
+    for (relative, _) in &plan {
+        destinations.insert(
+            relative.as_str(),
+            inspect_destination(&request.root.join(relative)),
+        );
+    }
     let preview_token = preview_token(request, &columns, &source, &destinations);
-    if request.write
-        && request
-            .expected_preview_token
-            .is_some_and(|expected| expected != preview_token)
+    if let ImportMode::Commit {
+        expected_preview_token: Some(expected),
+    } = request.mode
+        && expected != preview_token
     {
         return Err(ImportError::StalePreview);
     }
-    let mut report = ImportReport {
-        preview_token,
-        ..ImportReport::default()
-    };
     if !duplicate_ids.is_empty() {
-        report.duplicate_ids = duplicate_ids;
-        return Ok(report);
+        return Ok(ImportOutcome::BlockedDuplicates {
+            duplicate_ids,
+            preview_token,
+        });
     }
 
-    let mut to_write: Vec<(String, String)> = Vec::new();
+    let mut skipped_existing = Vec::new();
+    let mut matched_existing = Vec::new();
+    let mut conflicting_existing = Vec::new();
+    let mut to_write: Vec<PlannedWrite> = Vec::new();
     for (relative, row) in &plan {
         let candidate = render(request.concept_type, &columns, row)?;
         let destination = request.root.join(relative);
-        if destination.is_file() && !request.overwrite {
-            let bucket = match request.on_conflict {
-                ConflictPolicy::Skip => &mut report.skipped_existing,
-                ConflictPolicy::VerifyIdentical if same_document(&destination, &candidate) => {
-                    &mut report.matched_existing
+        let state = destinations
+            .remove(relative.as_str())
+            .unwrap_or_else(|| inspect_destination(&destination));
+        match (state, request.existing) {
+            (DestinationState::Absent, _) => to_write.push(PlannedWrite {
+                relative: relative.clone(),
+                destination,
+                candidate,
+                backup: None,
+            }),
+            (DestinationState::File { bytes, .. }, ExistingPolicy::Overwrite) => {
+                to_write.push(PlannedWrite {
+                    relative: relative.clone(),
+                    destination,
+                    candidate,
+                    backup: Some(bytes),
+                });
+            }
+            (DestinationState::File { .. }, ExistingPolicy::Skip) => {
+                skipped_existing.push(relative.clone());
+            }
+            (DestinationState::File { bytes, .. }, ExistingPolicy::VerifyIdentical) => {
+                if same_document_bytes(&bytes, &candidate) {
+                    matched_existing.push(relative.clone());
+                } else {
+                    conflicting_existing.push(relative.clone());
                 }
-                ConflictPolicy::VerifyIdentical => &mut report.conflicting_existing,
-            };
-            bucket.push(relative.clone());
-            continue;
+            }
+            (DestinationState::Symlink { target }, _) => {
+                return Err(ImportError::InvalidDestination {
+                    path: destination,
+                    reason: format!("destination is a symlink (target: {target:?})"),
+                });
+            }
+            (DestinationState::Other, _) => {
+                return Err(ImportError::InvalidDestination {
+                    path: destination,
+                    reason: "destination exists and is not a regular file".to_owned(),
+                });
+            }
+            (DestinationState::Unreadable { error }, _) => {
+                return Err(ImportError::InvalidDestination {
+                    path: destination,
+                    reason: format!("destination could not be read: {error}"),
+                });
+            }
         }
-        to_write.push((relative.clone(), candidate));
     }
-    report.skipped_existing.sort();
-    report.matched_existing.sort();
-    report.conflicting_existing.sort();
+    skipped_existing.sort();
+    matched_existing.sort();
+    conflicting_existing.sort();
     let mut planned: Vec<String> = to_write
         .iter()
-        .map(|(relative, _)| relative.clone())
+        .map(|entry| entry.relative.clone())
         .collect();
     planned.sort();
-    if !report.conflicting_existing.is_empty() || !request.write {
-        report.would_create = planned;
-        return Ok(report);
+    if !conflicting_existing.is_empty() {
+        return Ok(ImportOutcome::BlockedConflicts {
+            would_create: planned,
+            skipped_existing,
+            matched_existing,
+            conflicting_existing,
+            preview_token,
+        });
     }
-    for (relative, text) in &to_write {
-        write_staged(&request.root.join(relative), text)?;
+    if matches!(request.mode, ImportMode::Preview) {
+        return Ok(ImportOutcome::Previewed {
+            would_create: planned,
+            skipped_existing,
+            matched_existing,
+            preview_token,
+        });
     }
-    report.created = planned;
-    report.written = true;
-    Ok(report)
+    commit_writes(request.root, to_write, |from, to| fs::rename(from, to))?;
+    Ok(ImportOutcome::Written {
+        created: planned,
+        skipped_existing,
+        matched_existing,
+        preview_token,
+    })
 }
 
 type Row<'a> = &'a [Option<Value>];
@@ -220,11 +427,12 @@ type Plan<'a> = Vec<(String, Row<'a>)>;
 
 /// Each row's destination, in source order, and the id slugs that repeat.
 fn plan<'a>(
-    request: &ImportRequest<'_>,
+    concept_type: &str,
+    id_column: Option<&str>,
     columns: &[String],
     source: &'a SourceRows,
 ) -> Result<(Plan<'a>, Vec<String>), ImportError> {
-    let id_index = match request.id_column {
+    let id_index = match id_column {
         None => None,
         Some(column) => Some(columns.iter().position(|c| c == column).ok_or_else(|| {
             ImportError::UnknownIdColumn {
@@ -233,7 +441,7 @@ fn plan<'a>(
             }
         })?),
     };
-    let type_dir = match type_slug(request.concept_type) {
+    let type_dir = match type_slug(concept_type) {
         slug if slug.is_empty() => "concept".to_owned(),
         slug => slug,
     };
@@ -316,46 +524,84 @@ fn render(concept_type: &str, columns: &[String], row: Row<'_>) -> Result<String
 }
 
 /// Compare parsed documents, not incidental YAML spelling.
-fn same_document(destination: &Path, candidate: &str) -> bool {
-    let Ok(existing) = fs::read_to_string(destination) else {
+fn same_document_bytes(existing_bytes: &[u8], candidate: &str) -> bool {
+    let Ok(existing) = std::str::from_utf8(existing_bytes) else {
         return false;
     };
-    match (parsed_digest(&existing), parsed_digest(candidate)) {
+    match (parsed_digest(existing), parsed_digest(candidate)) {
         (Some(existing), Some(intended)) => existing == intended,
         _ => false,
     }
 }
 
-/// What must stay unchanged between a preview and its write.
-fn destination_state(destination: &Path) -> Value {
-    if let Ok(target) = fs::read_link(destination) {
-        return json!({"kind": "symlink", "target": target.to_string_lossy()});
+/// What must stay unchanged between a preview and its write, and what decides
+/// write planning.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum DestinationState {
+    Absent,
+    File {
+        sha256: String,
+        #[serde(skip)]
+        bytes: Vec<u8>,
+    },
+    Symlink {
+        target: String,
+    },
+    Unreadable {
+        #[serde(skip)]
+        error: String,
+    },
+    Other,
+}
+
+fn inspect_destination(destination: &Path) -> DestinationState {
+    let meta = match fs::symlink_metadata(destination) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return DestinationState::Absent,
+        Err(error) => {
+            return DestinationState::Unreadable {
+                error: error.to_string(),
+            };
+        }
+    };
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(destination)
+            .map_or_else(|_| String::new(), |p| p.to_string_lossy().into_owned());
+        return DestinationState::Symlink { target };
     }
-    if destination.is_file() {
+    if meta.file_type().is_file() {
         return match fs::read(destination) {
-            Ok(bytes) => json!({"kind": "file", "sha256": format!("{:x}", Sha256::digest(bytes))}),
-            Err(_) => json!({"kind": "unreadable"}),
+            Ok(bytes) => DestinationState::File {
+                sha256: format!("{:x}", Sha256::digest(&bytes)),
+                bytes,
+            },
+            Err(error) => DestinationState::Unreadable {
+                error: error.to_string(),
+            },
         };
     }
-    if destination.exists() {
-        return json!({"kind": "other"});
-    }
-    json!({"kind": "absent"})
+    DestinationState::Other
 }
 
 fn preview_token(
-    request: &ImportRequest<'_>,
+    request: &TypedImportRequest<'_>,
     columns: &[String],
     source: &SourceRows,
-    destinations: &BTreeMap<&str, Value>,
+    destinations: &BTreeMap<&str, DestinationState>,
 ) -> String {
+    let (overwrite, on_conflict) = match request.existing {
+        ExistingPolicy::Skip => (false, ConflictPolicy::Skip),
+        ExistingPolicy::VerifyIdentical => (false, ConflictPolicy::VerifyIdentical),
+        ExistingPolicy::Overwrite => (true, ConflictPolicy::Skip),
+    };
     let payload = json!({
         "version": 2,
         "source": request.source,
         "concept_type": request.concept_type,
         "id_column": request.id_column,
-        "overwrite": request.overwrite,
-        "on_conflict": request.on_conflict,
+        "overwrite": overwrite,
+        "on_conflict": on_conflict,
         "columns": columns,
         "rows": source.rows,
         "destinations": destinations,
@@ -363,25 +609,168 @@ fn preview_token(
     format!("{:x}", Sha256::digest(payload.to_string().as_bytes()))
 }
 
-/// Stage beside the destination and rename, so a crash never leaves a
-/// truncated concept behind.
-fn write_staged(destination: &Path, text: &str) -> Result<(), ImportError> {
-    let failed = |error| ImportError::Write {
-        path: destination.to_path_buf(),
-        error,
-    };
-    if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent).map_err(failed)?;
+struct PlannedWrite {
+    relative: String,
+    destination: PathBuf,
+    candidate: String,
+    backup: Option<Vec<u8>>,
+}
+
+struct StagedTemp(PathBuf);
+
+impl StagedTemp {
+    fn stage(destination: &Path, bytes: &[u8]) -> io::Result<Self> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let mut name = OsString::from(".");
+        name.push(destination.file_name().unwrap_or_default());
+        name.push(format!(
+            ".okf-write.{}.{}.tmp",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let staged = destination.with_file_name(name);
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)?;
+        if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&staged);
+            return Err(error);
+        }
+        Ok(Self(staged))
     }
-    let name = destination
-        .file_name()
-        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-    let staged = destination.with_file_name(format!(".{name}.okf-write.tmp"));
-    fs::write(&staged, text).map_err(failed)?;
-    fs::rename(&staged, destination).map_err(|error| {
-        let _ = fs::remove_file(&staged);
-        failed(error)
-    })
+
+    fn commit(
+        mut self,
+        destination: &Path,
+        rename: &impl Fn(&Path, &Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        rename(&self.0, destination)?;
+        self.0 = PathBuf::new();
+        Ok(())
+    }
+}
+
+impl Drop for StagedTemp {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+}
+
+struct RollbackGuard {
+    committed: Vec<(PathBuf, Option<Vec<u8>>)>,
+    created_dirs: Vec<PathBuf>,
+}
+
+impl RollbackGuard {
+    fn new() -> Self {
+        Self {
+            committed: Vec::new(),
+            created_dirs: Vec::new(),
+        }
+    }
+
+    fn ensure_parent(&mut self, root: &Path, parent: &Path) -> io::Result<()> {
+        let mut missing = Vec::new();
+        let mut cur = Some(parent);
+        while let Some(dir) = cur {
+            if dir.exists() {
+                break;
+            }
+            missing.push(dir.to_path_buf());
+            if dir == root {
+                break;
+            }
+            cur = dir.parent();
+        }
+        fs::create_dir_all(parent)?;
+        for dir in missing.into_iter().rev() {
+            if !self.created_dirs.contains(&dir) {
+                self.created_dirs.push(dir);
+            }
+        }
+        Ok(())
+    }
+
+    fn record_committed(&mut self, destination: PathBuf, backup: Option<Vec<u8>>) {
+        self.committed.push((destination, backup));
+    }
+
+    fn disarm(mut self) {
+        self.committed.clear();
+        self.created_dirs.clear();
+    }
+}
+
+impl Drop for RollbackGuard {
+    fn drop(&mut self) {
+        for (destination, backup) in self.committed.drain(..).rev() {
+            match backup {
+                None => {
+                    let _ = fs::remove_file(&destination);
+                }
+                Some(bytes) => {
+                    if let Ok(staged) = StagedTemp::stage(&destination, &bytes) {
+                        let _ = staged.commit(&destination, &|from, to| fs::rename(from, to));
+                    }
+                }
+            }
+        }
+        for dir in self.created_dirs.drain(..).rev() {
+            let _ = fs::remove_dir(&dir);
+        }
+    }
+}
+
+struct PreparedWrite {
+    destination: PathBuf,
+    staged: StagedTemp,
+    backup: Option<Vec<u8>>,
+}
+
+/// Stage all temporary files before replacing any destination, and roll back
+/// already-written destinations on mid-loop failure.
+fn commit_writes(
+    root: &Path,
+    writes: Vec<PlannedWrite>,
+    rename: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> Result<(), ImportError> {
+    if writes.is_empty() {
+        return Ok(());
+    }
+    let mut rollback = RollbackGuard::new();
+    let mut prepared = Vec::with_capacity(writes.len());
+    for entry in writes {
+        let failed = |error| ImportError::Write {
+            path: entry.destination.clone(),
+            error,
+        };
+        if let Some(parent) = entry.destination.parent() {
+            rollback.ensure_parent(root, parent).map_err(&failed)?;
+        }
+        let staged =
+            StagedTemp::stage(&entry.destination, entry.candidate.as_bytes()).map_err(&failed)?;
+        prepared.push(PreparedWrite {
+            destination: entry.destination,
+            staged,
+            backup: entry.backup,
+        });
+    }
+    for entry in prepared {
+        let destination = entry.destination;
+        if let Err(error) = entry.staged.commit(&destination, &rename) {
+            return Err(ImportError::Write {
+                path: destination,
+                error,
+            });
+        }
+        rollback.record_committed(destination, entry.backup);
+    }
+    rollback.disarm();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -557,5 +946,104 @@ mod tests {
             unknown.to_string(),
             "id column \"id\" is not a column of the source: name"
         );
+        let preview_with_token = import_source(&ImportRequest {
+            write: false,
+            expected_preview_token: Some("tok"),
+            ..request(&source, &root)
+        })
+        .unwrap_err();
+        assert!(matches!(
+            preview_with_token,
+            ImportError::PreviewTokenWithoutWrite
+        ));
+    }
+
+    #[test]
+    fn non_file_destinations_fail_cleanly_in_planning() {
+        // Directory at destination.
+        let fixture = Fixture::new("dir-dest", "id,name\nr1,Ana\nr2,Bia\n");
+        let (source, root) = (fixture.source(), fixture.root());
+        fs::create_dir_all(root.join("customer-account/r2.md")).unwrap();
+        let err = import_source(&ImportRequest {
+            write: true,
+            ..request(&source, &root)
+        })
+        .unwrap_err();
+        assert!(matches!(err, ImportError::InvalidDestination { .. }));
+        assert!(!root.join("customer-account/r1.md").exists());
+
+        // Broken symlink at destination.
+        #[cfg(unix)]
+        {
+            let fixture = Fixture::new("symlink-dest", "id,name\nr1,Ana\nr2,Bia\n");
+            let (source, root) = (fixture.source(), fixture.root());
+            fs::create_dir_all(root.join("customer-account")).unwrap();
+            std::os::unix::fs::symlink(
+                root.join("nonexistent-target.md"),
+                root.join("customer-account/r2.md"),
+            )
+            .unwrap();
+            let err = import_source(&ImportRequest {
+                write: true,
+                ..request(&source, &root)
+            })
+            .unwrap_err();
+            assert!(matches!(err, ImportError::InvalidDestination { .. }));
+            assert!(!root.join("customer-account/r1.md").exists());
+        }
+    }
+
+    #[test]
+    fn commit_writes_rolls_back_created_and_overwritten_files_on_mid_loop_failure() {
+        let dir = std::env::temp_dir().join(format!("okf-import-rollback-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("bundle");
+        let type_dir = root.join("customer-account");
+        fs::create_dir_all(&type_dir).unwrap();
+        let first_dest = type_dir.join("r1.md");
+        let second_dest = type_dir.join("r2.md");
+        let third_dest = type_dir.join("r3.md");
+        fs::write(&first_dest, b"original-r1").unwrap();
+
+        let writes = vec![
+            PlannedWrite {
+                relative: "customer-account/r1.md".into(),
+                destination: first_dest.clone(),
+                candidate: "new-r1".into(),
+                backup: Some(b"original-r1".to_vec()),
+            },
+            PlannedWrite {
+                relative: "customer-account/r2.md".into(),
+                destination: second_dest.clone(),
+                candidate: "new-r2".into(),
+                backup: None,
+            },
+            PlannedWrite {
+                relative: "customer-account/r3.md".into(),
+                destination: third_dest.clone(),
+                candidate: "new-r3".into(),
+                backup: None,
+            },
+        ];
+
+        let err = commit_writes(&root, writes, |from, to| {
+            if to == third_dest {
+                Err(io::Error::other("injected failure"))
+            } else {
+                fs::rename(from, to)
+            }
+        })
+        .unwrap_err();
+        assert!(matches!(err, ImportError::Write { .. }));
+        assert_eq!(fs::read(&first_dest).unwrap(), b"original-r1");
+        assert!(!second_dest.exists());
+        assert!(!third_dest.exists());
+        let leftovers: Vec<_> = fs::read_dir(&type_dir)
+            .unwrap()
+            .filter_map(|e| e.unwrap().file_name().into_string().ok())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

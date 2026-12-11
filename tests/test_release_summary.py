@@ -94,3 +94,26 @@ def test_cli_fails_when_the_plan_omits_an_entry(
     (release / "registry-state.json").write_text(json.dumps(registry), encoding="utf-8")
     assert main(["--directory", str(release)]) == 1
     assert "cannot render the release summary" in capsys.readouterr().err
+
+
+def test_does_not_duplicate_native_npm_already_in_manifest(tmp_path: Path) -> None:
+    native_name = "franklinbaldo-okf-parser-native-linux-x64-1.2.3.tgz"
+    native_path = f"native-npm/{native_name}"
+    release = _release(tmp_path, native=(native_name, "extra-unlisted-1.2.3.tgz"))
+    manifest = {
+        **_MANIFEST,
+        "artifacts": [
+            *_MANIFEST["artifacts"],  # type: ignore[misc]
+            {"path": native_path, "size": 512, "sha256": "d" * 64},
+        ],
+    }
+    (release / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    summary = render(release)
+    lines = summary.splitlines()
+    assert [line for line in lines if native_path in line] == [
+        f"| `{native_path}` | 512 | `{'d' * 64}` |"
+    ]
+    assert [line for line in lines if "native companion" in line] == [
+        "| `native-npm/extra-unlisted-1.2.3.tgz` | native companion | verified separately |"
+    ]

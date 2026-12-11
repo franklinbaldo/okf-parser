@@ -154,3 +154,17 @@ test("Markdown symlinks are not followed", async () => {
   expect(report.markdown_count).toBe(0);
   expect(await readFile(outside, "utf8")).toBe(original);
 });
+
+test("formatPath orders simple frontmatter with CRLF and EOF closing delimiter", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "okf-parser-format-crlf-eof-"));
+  const crlfPath = path.join(root, "crlf.md");
+  const eofPath = path.join(root, "eof.md");
+  await writeFile(crlfPath, "---\r\nstatus: active\r\ntype: Reference\r\n---\r\n# Example\r\n", "utf8");
+  await writeFile(eofPath, "---\nstatus: active\ntype: Reference\n---", "utf8");
+
+  const report = await formatPath(root, { write: true });
+  expect(report.succeeded).toBe(true);
+  expect(report.changed_paths).toEqual(["crlf.md", "eof.md"]);
+  expect(await readFile(crlfPath, "utf8")).toBe("---\ntype: Reference\nstatus: active\n---\n\n# Example\n");
+  expect(await readFile(eofPath, "utf8")).toBe("---\ntype: Reference\nstatus: active\n---\n");
+});

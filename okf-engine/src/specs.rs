@@ -9,7 +9,7 @@
 //! `## Required fields` table names the frontmatter each concept must author.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::{fmt, fs, io};
 
 use serde::Serialize;
@@ -82,36 +82,33 @@ fn is_space(character: char) -> bool {
 /// become hyphens, every other character outside `[a-z0-9-]` is removed, and
 /// hyphen runs collapse.
 pub fn type_slug(concept_type: &str) -> String {
-    let stripped: String = concept_type
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SlugState {
+        Empty,
+        Word,
+        PendingHyphen,
+    }
+
+    let mut slug = String::with_capacity(concept_type.len());
+    let mut state = SlugState::Empty;
+    for character in concept_type
         .nfkd()
         .filter(|character| !is_combining_mark(*character))
-        .collect();
-    let lowered = stripped.trim_matches(is_space).to_lowercase();
-    let mut slug = String::with_capacity(lowered.len());
-    let mut separator = false;
-    for character in lowered.chars() {
-        if is_space(character) || character == '/' {
-            separator = true;
-            continue;
-        }
-        if separator {
-            slug.push('-');
-            separator = false;
-        }
-        if character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-' {
+        .flat_map(char::to_lowercase)
+    {
+        if is_space(character) || character == '/' || character == '-' {
+            if state == SlugState::Word {
+                state = SlugState::PendingHyphen;
+            }
+        } else if character.is_ascii_lowercase() || character.is_ascii_digit() {
+            if state == SlugState::PendingHyphen {
+                slug.push('-');
+            }
             slug.push(character);
+            state = SlugState::Word;
         }
     }
-    if separator {
-        slug.push('-');
-    }
-    let mut collapsed = String::with_capacity(slug.len());
-    for character in slug.chars() {
-        if !(character == '-' && collapsed.ends_with('-')) {
-            collapsed.push(character);
-        }
-    }
-    collapsed.trim_matches('-').to_owned()
+    slug
 }
 
 fn severity(normative: bool) -> Severity {
@@ -201,41 +198,149 @@ pub fn split_lines(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+fn fence_open(trimmed: &str) -> Option<(char, usize)> {
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let len = trimmed.chars().take_while(|&c| c == first).count();
+    if len < 3 {
+        return None;
+    }
+    if first == '`' && trimmed[len..].contains('`') {
+        return None;
+    }
+    Some((first, len))
+}
+
+fn fence_close(trimmed: &str, marker: char, min_len: usize) -> bool {
+    let len = trimmed.chars().take_while(|&c| c == marker).count();
+    len >= min_len && trimmed[len..].trim_matches(is_space).is_empty()
+}
+
+fn first_table_cell(row: &str) -> &str {
+    row.trim_matches('|')
+        .split('|')
+        .next()
+        .unwrap_or_default()
+        .trim_matches(is_space)
+}
+
+fn is_separator_cell(cell: &str) -> bool {
+    !cell.is_empty() && cell.chars().all(|c| c == '-' || c == ':')
+}
+
+fn push_field(fields: &mut Vec<String>, cell: &str) {
+    let field = cell.trim_matches('`').trim_matches(is_space);
+    if !field.is_empty() && !fields.iter().any(|known| known == field) {
+        fields.push(field.to_owned());
+    }
+}
+
 /// The first column of a document's `## Required fields` pipe table.
 ///
 /// Specifications stay ordinary Markdown; this recognizes only the small
 /// explicit contract OKF producer specs already use.
 pub fn required_fields(spec: &str) -> Vec<String> {
-    let mut in_required = false;
+    #[derive(Clone, Copy)]
+    enum TablePhase {
+        SeekingHeader,
+        SeekingSeparator,
+        Rows,
+        Done,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Section {
+        Outside,
+        InRequired(TablePhase),
+    }
+
+    #[derive(Clone, Copy)]
+    enum SpecScan {
+        Normal(Section),
+        InFence {
+            marker: char,
+            len: usize,
+            resume: Section,
+        },
+    }
+
+    let mut scan = SpecScan::Normal(Section::Outside);
     let mut fields: Vec<String> = Vec::new();
     for line in split_lines(spec) {
         let stripped = line.trim_matches(is_space);
-        if let Some(heading) = stripped.strip_prefix("## ") {
-            let heading = casefold(heading.trim_matches(is_space));
-            if in_required && heading != "required fields" {
-                break;
+        match scan {
+            SpecScan::InFence {
+                marker,
+                len,
+                resume,
+            } => {
+                if fence_close(stripped, marker, len) {
+                    scan = SpecScan::Normal(resume);
+                }
             }
-            in_required = heading == "required fields";
-            continue;
-        }
-        if !in_required || !stripped.starts_with('|') {
-            continue;
-        }
-        let first = stripped
-            .trim_matches('|')
-            .split('|')
-            .next()
-            .unwrap_or_default()
-            .trim_matches(is_space);
-        if first.is_empty() || casefold(first) == "field" {
-            continue;
-        }
-        if first.chars().all(|c| c == '-' || c == ':') {
-            continue;
-        }
-        let field = first.trim_matches('`').trim_matches(is_space);
-        if !field.is_empty() && !fields.iter().any(|known| known == field) {
-            fields.push(field.to_owned());
+            SpecScan::Normal(section) => {
+                if let Some((marker, len)) = fence_open(stripped) {
+                    scan = SpecScan::InFence {
+                        marker,
+                        len,
+                        resume: section,
+                    };
+                    continue;
+                }
+                if let Some(heading) = stripped.strip_prefix("## ") {
+                    let heading = casefold(heading.trim_matches(is_space));
+                    match (section, heading.as_str()) {
+                        (Section::InRequired(_), h) if h != "required fields" => break,
+                        (_, "required fields") => {
+                            scan = SpecScan::Normal(Section::InRequired(TablePhase::SeekingHeader));
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                let Section::InRequired(phase) = section else {
+                    continue;
+                };
+                if !stripped.starts_with('|') {
+                    if matches!(phase, TablePhase::SeekingSeparator | TablePhase::Rows) {
+                        scan = SpecScan::Normal(Section::InRequired(TablePhase::Done));
+                    }
+                    continue;
+                }
+                let first = first_table_cell(stripped);
+                let next_phase = match phase {
+                    TablePhase::SeekingHeader => {
+                        if first.is_empty() || casefold(first) == "field" {
+                            TablePhase::SeekingSeparator
+                        } else if is_separator_cell(first) {
+                            TablePhase::Rows
+                        } else {
+                            push_field(&mut fields, first);
+                            TablePhase::Rows
+                        }
+                    }
+                    TablePhase::SeekingSeparator => {
+                        if is_separator_cell(first) {
+                            TablePhase::Rows
+                        } else {
+                            if !first.is_empty() && casefold(first) != "field" {
+                                push_field(&mut fields, first);
+                            }
+                            TablePhase::Rows
+                        }
+                    }
+                    TablePhase::Rows => {
+                        if !first.is_empty() && !is_separator_cell(first) {
+                            push_field(&mut fields, first);
+                        }
+                        TablePhase::Rows
+                    }
+                    TablePhase::Done => TablePhase::Done,
+                };
+                scan = SpecScan::Normal(Section::InRequired(next_phase));
+            }
         }
     }
     fields
@@ -324,10 +429,34 @@ fn stub(concept_type: &str) -> String {
 /// What a scaffold call would do: the documents to create, or the
 /// collisions that block every write.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScaffoldPlan {
-    collisions: Vec<Collision>,
+pub enum ScaffoldPlan {
+    Blocked(Vec<Collision>),
     /// `(type, bundle-relative path)` for each missing document.
-    to_create: Vec<(String, String)>,
+    Ready(Vec<(String, String)>),
+}
+
+struct CreatedGuard(Vec<PathBuf>);
+
+impl CreatedGuard {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn push(&mut self, path: PathBuf) {
+        self.0.push(path);
+    }
+
+    fn disarm(mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for CreatedGuard {
+    fn drop(&mut self) {
+        for path in self.0.drain(..) {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 /// Plan a stub for every type in use whose derived document is missing.
@@ -354,19 +483,15 @@ pub fn plan_scaffold<'a>(
             types: types.iter().map(|kind| (*kind).to_owned()).collect(),
         })
         .collect();
-    let to_create = if collisions.is_empty() {
-        by_path
-            .into_iter()
-            .filter(|(relative, _)| !root.join(relative).is_file())
-            .map(|(relative, types)| (types[0].to_owned(), relative))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    ScaffoldPlan {
-        collisions,
-        to_create,
+    if !collisions.is_empty() {
+        return ScaffoldPlan::Blocked(collisions);
     }
+    let to_create = by_path
+        .into_iter()
+        .filter(|(relative, _)| !root.join(relative).is_file())
+        .map(|(relative, types)| (types[0].to_owned(), relative))
+        .collect();
+    ScaffoldPlan::Ready(to_create)
 }
 
 /// Carry out a plan. A collision blocks every write of the call, so a caller
@@ -374,32 +499,38 @@ pub fn plan_scaffold<'a>(
 /// resolve. Each document is created exclusively: one that appeared since
 /// the plan was made is left exactly as it is and is not reported created.
 pub fn commit_scaffold(root: &Path, plan: ScaffoldPlan, write: bool) -> io::Result<Scaffold> {
-    if !plan.collisions.is_empty() {
-        return Ok(Scaffold {
-            created: Vec::new(),
-            would_create: Vec::new(),
-            collisions: plan.collisions,
-            written: false,
-        });
-    }
+    let to_create = match plan {
+        ScaffoldPlan::Blocked(collisions) => {
+            return Ok(Scaffold {
+                created: Vec::new(),
+                would_create: Vec::new(),
+                collisions,
+                written: false,
+            });
+        }
+        ScaffoldPlan::Ready(to_create) => to_create,
+    };
     if !write {
         return Ok(Scaffold {
             created: Vec::new(),
-            would_create: plan.to_create.into_iter().map(|(_, path)| path).collect(),
+            would_create: to_create.into_iter().map(|(_, path)| path).collect(),
             collisions: Vec::new(),
             written: false,
         });
     }
-    let mut created = Vec::with_capacity(plan.to_create.len());
-    for (kind, relative) in plan.to_create {
+    let mut created = Vec::with_capacity(to_create.len());
+    let mut guard = CreatedGuard::new();
+    for (kind, relative) in to_create {
         let destination = root.join(&relative);
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)?;
         }
         if create_exclusive(&destination, stub(&kind).as_bytes())? {
+            guard.push(destination);
             created.push(relative);
         }
     }
+    guard.disarm();
     Ok(Scaffold {
         created,
         would_create: Vec::new(),
@@ -534,5 +665,68 @@ mod tests {
     fn lines_split_like_python() {
         let lines: Vec<_> = split_lines("a\r\nb\rc\u{2028}d\n").collect();
         assert_eq!(lines, ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn type_slug_collapses_runs_and_strips_edges() {
+        assert_eq!(type_slug("---"), "");
+        assert_eq!(type_slug("___"), "");
+        assert_eq!(type_slug(" -a--b- "), "a-b");
+        assert_eq!(type_slug("A_B/C--D"), "ab-c-d");
+    }
+
+    #[test]
+    fn required_fields_ignores_fenced_blocks_and_subsequent_tables() {
+        let spec = "\
+# Spec
+
+```markdown
+## Required fields
+| Field | Note |
+|---|---|
+| `inside_fence` | nope |
+```
+
+## Required fields
+
+~~~
+| `also_fenced` | nope |
+~~~
+
+| Field | Note |
+|---|---|
+| `owner` | who |
+| status | state |
+
+Trailing paragraph ending first table.
+
+| `second_table_ignored` | nope |
+|---|---|
+";
+        assert_eq!(required_fields(spec), ["owner", "status"]);
+    }
+
+    #[test]
+    fn commit_scaffold_rolls_back_created_files_on_mid_loop_error() {
+        let root = temp_root("rollback");
+        let plan = ScaffoldPlan::Ready(vec![
+            ("First".into(), "docs/first.md".into()),
+            ("Second".into(), "docs/first.md/sub/second.md".into()),
+        ]);
+        let error = commit_scaffold(&root, plan, true).unwrap_err();
+        assert!(
+            !root.join("docs/first.md").exists(),
+            "rollback failed after: {error}"
+        );
+
+        let template = SpecTemplate::new("docs/{slug}.md").unwrap();
+        let blocked = plan_scaffold(&root, ["Foo Bar", "Foo/Bar"], template);
+        assert!(matches!(blocked, ScaffoldPlan::Blocked(_)));
+        let scaffold = commit_scaffold(&root, blocked, true).unwrap();
+        assert!(!scaffold.written);
+        assert_eq!(scaffold.collisions.len(), 1);
+        assert!(scaffold.created.is_empty());
+
+        fs::remove_dir_all(root).unwrap();
     }
 }

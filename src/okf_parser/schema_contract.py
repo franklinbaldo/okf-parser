@@ -221,9 +221,13 @@ class _WireContracts(_Wire):
 
 def _logical_type(wire: _WireType) -> DuckDBLogicalType:
     # The catalog classifier is the one source of the family; the binary's
-    # precision and scale are DuckDB's own and win over the spelling.
+    # precision, scale, and element are DuckDB's own and win over the spelling.
+    element = None if wire.element is None else _logical_type(wire.element)
     return logical_type_from_catalog(
-        wire.sql, numeric_precision=wire.precision, numeric_scale=wire.scale
+        wire.sql,
+        numeric_precision=wire.precision,
+        numeric_scale=wire.scale,
+        element=element,
     )
 
 

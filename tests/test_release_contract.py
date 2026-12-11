@@ -121,7 +121,7 @@ def _tar_member(archive: tarfile.TarFile, name: str, data: bytes) -> None:
 
 WHEEL_MEMBERS = ("okf_parser/__init__.py", "okf_parser/rust_core.py", "okf_parser/parser.py")
 SDIST_MEMBERS = ("README.md", "pyproject.toml", "src/okf_parser/__init__.py")
-NPM_NATIVE_MEMBERS = ("README.md", "bin/okf-core")
+NPM_NATIVE_MEMBERS = ("README.md", "bin/okf-core", "bin/libduckdb.so")
 NPM_MEMBERS = (
     "README.md",
     "LICENSE",
@@ -523,3 +523,37 @@ def test_action_reference_cannot_hide_a_suffix(tmp_path: Path, suffix: str) -> N
     readme.write_text(readme.read_text().replace(f"@v{VERSION}", f"@v{VERSION}{suffix}"))
     with pytest.raises(ContractError, match="exact current-version ref"):
         verify_source(tmp_path)
+
+
+def test_verify_source_rejects_empty_changelog_fragment_body(tmp_path: Path) -> None:
+    _write_source(tmp_path)
+    note = tmp_path / "changelog" / VERSION / "test-note.md"
+    note.write_text("---\ntype: Release Note\ntitle: Empty\n---\n\n", encoding="utf-8")
+    with pytest.raises(ContractError, match="no notes"):
+        verify_source(tmp_path)
+
+
+def test_verify_source_accepts_bom_in_changelog_fragment(tmp_path: Path) -> None:
+    _write_source(tmp_path)
+    note = tmp_path / "changelog" / VERSION / "test-note.md"
+    note.write_text("\ufeff" + note.read_text(encoding="utf-8"), encoding="utf-8")
+    assert verify_source(tmp_path).version == VERSION
+
+
+def test_verify_contents_rejects_npm_native_without_libduckdb(tmp_path: Path) -> None:
+    _write_source(tmp_path)
+    release = tmp_path / "release"
+    _write_artifacts(release)
+    native = release / "native-npm" / f"franklinbaldo-okf-parser-native-linux-x64-{VERSION}.tgz"
+    with tarfile.open(native, mode="r:gz") as archive:
+        kept = [
+            (member.name, _tar_bytes(archive, member))
+            for member in archive.getmembers()
+            if not member.name.endswith("bin/libduckdb.so")
+        ]
+    with tarfile.open(native, mode="w:gz") as archive:
+        for name, data in kept:
+            _tar_member(archive, name, data)
+    build_manifest(tmp_path, release, BUILD_CONTEXT)
+    with pytest.raises(ContractError, match=r"missing bin/libduckdb\.so"):
+        verify_contents(tmp_path, release / "manifest.json")

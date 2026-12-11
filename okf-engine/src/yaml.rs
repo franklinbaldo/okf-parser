@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::num::NonZeroUsize;
 
 use serde_json::{Map, Value};
 use yaml_rust2::parser::{Event, MarkedEventReceiver, Parser, Tag};
@@ -11,13 +12,42 @@ const UNSAFE_VALUE_PREFIXES: &[char] = &[
     '-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`',
 ];
 
-#[derive(Default)]
+enum MappingEntry {
+    ExpectKey,
+    ExpectValue(String),
+}
+
+enum RootState {
+    Empty,
+    Complete(Value),
+}
+
+enum LoaderState {
+    Running {
+        root: RootState,
+        stack: Vec<(Container, Option<NonZeroUsize>)>,
+        anchors: HashMap<NonZeroUsize, Value>,
+        lossy_tags: BTreeSet<String>,
+    },
+    Failed(StructureError),
+    MultipleDocuments,
+}
+
 struct Loader {
-    documents: Vec<Value>,
-    stack: Vec<(Container, usize)>,
-    anchors: HashMap<usize, Value>,
-    error: Option<StructureError>,
-    lossy_tags: BTreeSet<String>,
+    state: LoaderState,
+}
+
+impl Default for Loader {
+    fn default() -> Self {
+        Self {
+            state: LoaderState::Running {
+                root: RootState::Empty,
+                stack: Vec::new(),
+                anchors: HashMap::new(),
+                lossy_tags: BTreeSet::new(),
+            },
+        }
+    }
 }
 
 /// A YAML stream that scanned but does not describe a JSON-shaped document.
@@ -81,77 +111,18 @@ enum Container {
     Sequence(Vec<Value>),
     Mapping {
         values: Map<String, Value>,
-        key: Option<String>,
+        entry: MappingEntry,
     },
 }
 
-impl Loader {
-    fn insert(&mut self, value: Value, anchor: usize) {
-        if anchor > 0 {
-            self.anchors.insert(anchor, value.clone());
-        }
-        let Some((parent, _)) = self.stack.last_mut() else {
-            self.documents.push(value);
-            return;
-        };
-        match parent {
-            Container::Sequence(values) => values.push(value),
-            Container::Mapping { values, key } => {
-                if let Some(name) = key.take() {
-                    if name == "<<" {
-                        let merged = match value {
-                            Value::Object(mapping) => vec![mapping],
-                            Value::Array(items) => items
-                                .into_iter()
-                                .map(|item| match item {
-                                    Value::Object(mapping) => Ok(mapping),
-                                    _ => Err(StructureError::MergeItemNotMapping),
-                                })
-                                .collect::<Result<Vec<_>, _>>()
-                                .unwrap_or_else(|error| {
-                                    self.error = Some(error);
-                                    Vec::new()
-                                }),
-                            _ => {
-                                self.error = Some(StructureError::MergeValueNotMapping);
-                                Vec::new()
-                            }
-                        };
-                        for mapping in merged {
-                            for (key, value) in mapping {
-                                values.entry(key).or_insert(value);
-                            }
-                        }
-                    } else if let Some(entry) = values.get_mut(&name) {
-                        *entry = value;
-                        self.error = Some(StructureError::DuplicateKey(name));
-                    } else {
-                        values.insert(name, value);
-                    }
-                } else if let Value::String(name) = value {
-                    *key = Some(name);
-                } else {
-                    self.error = Some(StructureError::NonStringKey);
-                }
-            }
-        }
-    }
+enum EndKind {
+    Sequence,
+    Mapping,
+}
 
-    fn finish(&mut self) {
-        let Some((container, anchor)) = self.stack.pop() else {
-            self.error = Some(StructureError::UnexpectedEnd);
-            return;
-        };
-        let value = match container {
-            Container::Sequence(values) => Value::Array(values),
-            Container::Mapping { values, key: None } => Value::Object(values),
-            Container::Mapping { key: Some(_), .. } => {
-                self.error = Some(StructureError::KeyWithoutValue);
-                return;
-            }
-        };
-        self.insert(value, anchor);
-    }
+enum LoadFailure {
+    Structure(StructureError),
+    MultipleDocuments,
 }
 
 /// Standard tags whose values have a JSON representation. Scalars keep their
@@ -170,65 +141,199 @@ const JSON_TAGS: &[&str] = &[
     "seq",
 ];
 
-impl Loader {
-    /// Remember a tag whose meaning JSON cannot carry.
-    fn note_tag(&mut self, tag: Option<&Tag>) {
-        let Some(tag) = tag else {
-            return;
-        };
-        let yaml = tag.handle == "tag:yaml.org,2002:";
-        let standard = yaml && JSON_TAGS.contains(&tag.suffix.as_str());
-        let non_specific = tag.handle == "!" && tag.suffix.is_empty();
-        if standard || non_specific {
-            return;
-        }
-        let handle = if yaml { "!!" } else { tag.handle.as_str() };
-        self.lossy_tags.insert(format!("{handle}{}", tag.suffix));
+fn note_tag(lossy_tags: &mut BTreeSet<String>, tag: Option<&Tag>) {
+    let Some(tag) = tag else {
+        return;
+    };
+    let yaml = tag.handle == "tag:yaml.org,2002:";
+    let standard = yaml && JSON_TAGS.contains(&tag.suffix.as_str());
+    let non_specific = tag.handle == "!" && tag.suffix.is_empty();
+    if standard || non_specific {
+        return;
     }
+    let handle = if yaml { "!!" } else { tag.handle.as_str() };
+    lossy_tags.insert(format!("{handle}{}", tag.suffix));
+}
+
+fn insert(
+    root: &mut RootState,
+    stack: &mut [(Container, Option<NonZeroUsize>)],
+    anchors: &mut HashMap<NonZeroUsize, Value>,
+    value: Value,
+    anchor: Option<NonZeroUsize>,
+) -> Result<(), LoadFailure> {
+    if let Some(id) = anchor {
+        anchors.insert(id, value.clone());
+    }
+    let Some((parent, _)) = stack.last_mut() else {
+        return match root {
+            RootState::Empty => {
+                *root = RootState::Complete(value);
+                Ok(())
+            }
+            RootState::Complete(_) => Err(LoadFailure::MultipleDocuments),
+        };
+    };
+    match parent {
+        Container::Sequence(values) => {
+            values.push(value);
+            Ok(())
+        }
+        Container::Mapping { values, entry } => {
+            match std::mem::replace(entry, MappingEntry::ExpectKey) {
+                MappingEntry::ExpectKey => match value {
+                    Value::String(name) => {
+                        *entry = MappingEntry::ExpectValue(name);
+                        Ok(())
+                    }
+                    _ => Err(LoadFailure::Structure(StructureError::NonStringKey)),
+                },
+                MappingEntry::ExpectValue(name) => {
+                    if name == "<<" {
+                        let merged = match value {
+                            Value::Object(mapping) => vec![mapping],
+                            Value::Array(items) => items
+                                .into_iter()
+                                .map(|item| match item {
+                                    Value::Object(mapping) => Ok(mapping),
+                                    _ => Err(LoadFailure::Structure(
+                                        StructureError::MergeItemNotMapping,
+                                    )),
+                                })
+                                .collect::<Result<Vec<_>, _>>()?,
+                            _ => {
+                                return Err(LoadFailure::Structure(
+                                    StructureError::MergeValueNotMapping,
+                                ));
+                            }
+                        };
+                        for mapping in merged {
+                            for (key, value) in mapping {
+                                values.entry(key).or_insert(value);
+                            }
+                        }
+                        Ok(())
+                    } else if values.contains_key(&name) {
+                        Err(LoadFailure::Structure(StructureError::DuplicateKey(name)))
+                    } else {
+                        values.insert(name, value);
+                        Ok(())
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn finish(
+    root: &mut RootState,
+    stack: &mut Vec<(Container, Option<NonZeroUsize>)>,
+    anchors: &mut HashMap<NonZeroUsize, Value>,
+    expected: EndKind,
+) -> Result<(), LoadFailure> {
+    let Some((container, anchor)) = stack.pop() else {
+        return Err(LoadFailure::Structure(StructureError::UnexpectedEnd));
+    };
+    let value = match (expected, container) {
+        (EndKind::Sequence, Container::Sequence(values)) => Value::Array(values),
+        (
+            EndKind::Mapping,
+            Container::Mapping {
+                values,
+                entry: MappingEntry::ExpectKey,
+            },
+        ) => Value::Object(values),
+        (
+            EndKind::Mapping,
+            Container::Mapping {
+                entry: MappingEntry::ExpectValue(_),
+                ..
+            },
+        ) => return Err(LoadFailure::Structure(StructureError::KeyWithoutValue)),
+        (EndKind::Sequence, Container::Mapping { .. })
+        | (EndKind::Mapping, Container::Sequence(_)) => {
+            return Err(LoadFailure::Structure(StructureError::UnexpectedEnd));
+        }
+    };
+    insert(root, stack, anchors, value, anchor)
+}
+
+fn step(
+    root: &mut RootState,
+    stack: &mut Vec<(Container, Option<NonZeroUsize>)>,
+    anchors: &mut HashMap<NonZeroUsize, Value>,
+    lossy_tags: &mut BTreeSet<String>,
+    event: Event,
+) -> Result<(), LoadFailure> {
+    match event {
+        Event::DocumentStart => {
+            if matches!(root, RootState::Complete(_)) {
+                return Err(LoadFailure::MultipleDocuments);
+            }
+        }
+        Event::SequenceStart(anchor, tag) => {
+            note_tag(lossy_tags, tag.as_ref());
+            stack.push((Container::Sequence(Vec::new()), NonZeroUsize::new(anchor)));
+        }
+        Event::MappingStart(anchor, tag) => {
+            note_tag(lossy_tags, tag.as_ref());
+            stack.push((
+                Container::Mapping {
+                    values: Map::new(),
+                    entry: MappingEntry::ExpectKey,
+                },
+                NonZeroUsize::new(anchor),
+            ));
+        }
+        Event::SequenceEnd => finish(root, stack, anchors, EndKind::Sequence)?,
+        Event::MappingEnd => finish(root, stack, anchors, EndKind::Mapping)?,
+        Event::Scalar(value, style, anchor, tag) => {
+            note_tag(lossy_tags, tag.as_ref());
+            let tagged_null = tag.as_ref().is_some_and(|tag: &Tag| {
+                tag.handle == "tag:yaml.org,2002:" && tag.suffix == "null"
+            });
+            let implicit_null = style == TScalarStyle::Plain
+                && matches!(value.as_str(), "" | "~" | "null" | "Null" | "NULL");
+            insert(
+                root,
+                stack,
+                anchors,
+                if tagged_null || implicit_null {
+                    Value::Null
+                } else {
+                    Value::String(value)
+                },
+                NonZeroUsize::new(anchor),
+            )?;
+        }
+        Event::Alias(anchor) => {
+            let value = NonZeroUsize::new(anchor)
+                .and_then(|id| anchors.get(&id))
+                .cloned()
+                .ok_or(LoadFailure::Structure(StructureError::UnknownAnchor))?;
+            insert(root, stack, anchors, value, None)?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 impl MarkedEventReceiver for Loader {
     fn on_event(&mut self, event: Event, _marker: Marker) {
-        if self.error.is_some() {
+        let LoaderState::Running {
+            root,
+            stack,
+            anchors,
+            lossy_tags,
+        } = &mut self.state
+        else {
             return;
-        }
-        match event {
-            Event::SequenceStart(anchor, tag) => {
-                self.note_tag(tag.as_ref());
-                self.stack.push((Container::Sequence(Vec::new()), anchor));
-            }
-            Event::MappingStart(anchor, tag) => {
-                self.note_tag(tag.as_ref());
-                self.stack.push((
-                    Container::Mapping {
-                        values: Map::new(),
-                        key: None,
-                    },
-                    anchor,
-                ));
-            }
-            Event::SequenceEnd | Event::MappingEnd => self.finish(),
-            Event::Scalar(value, style, anchor, tag) => {
-                self.note_tag(tag.as_ref());
-                let tagged_null = tag.as_ref().is_some_and(|tag: &Tag| {
-                    tag.handle == "tag:yaml.org,2002:" && tag.suffix == "null"
-                });
-                let implicit_null = style == TScalarStyle::Plain
-                    && matches!(value.as_str(), "" | "~" | "null" | "Null" | "NULL");
-                self.insert(
-                    if tagged_null || implicit_null {
-                        Value::Null
-                    } else {
-                        Value::String(value)
-                    },
-                    anchor,
-                );
-            }
-            Event::Alias(anchor) => match self.anchors.get(&anchor).cloned() {
-                Some(value) => self.insert(value, 0),
-                None => self.error = Some(StructureError::UnknownAnchor),
-            },
-            _ => {}
+        };
+        if let Err(failure) = step(root, stack, anchors, lossy_tags, event) {
+            self.state = match failure {
+                LoadFailure::Structure(error) => LoaderState::Failed(error),
+                LoadFailure::MultipleDocuments => LoaderState::MultipleDocuments,
+            };
         }
     }
 }
@@ -329,23 +434,35 @@ fn parse_frontmatter_yaml(source: &str) -> Result<Frontmatter, FrontmatterError>
     let mut parser = Parser::new_from_str(source);
     let mut loader = Loader::default();
     parser
-        .load(&mut loader, false)
+        .load(&mut loader, true)
         .map_err(FrontmatterError::Scan)?;
-    if let Some(error) = loader.error {
-        return Err(FrontmatterError::Structure(error));
+    match loader.state {
+        LoaderState::Failed(error) => Err(FrontmatterError::Structure(error)),
+        LoaderState::MultipleDocuments => Err(FrontmatterError::MultipleDocuments),
+        LoaderState::Running {
+            root,
+            stack,
+            lossy_tags,
+            ..
+        } => {
+            if !stack.is_empty() {
+                return Err(FrontmatterError::Structure(StructureError::UnexpectedEnd));
+            }
+            let value = match root {
+                RootState::Empty => Value::Null,
+                RootState::Complete(value) => value,
+            };
+            let mapping = match value {
+                Value::Null => Map::new(),
+                Value::Object(mapping) => mapping,
+                _ => return Err(FrontmatterError::NotAMapping),
+            };
+            Ok(Frontmatter {
+                mapping,
+                lossy_tags: lossy_tags.into_iter().collect(),
+            })
+        }
     }
-    if loader.documents.len() > 1 {
-        return Err(FrontmatterError::MultipleDocuments);
-    }
-    let mapping = match loader.documents.into_iter().next().unwrap_or(Value::Null) {
-        Value::Null => Map::new(),
-        Value::Object(mapping) => mapping,
-        _ => return Err(FrontmatterError::NotAMapping),
-    };
-    Ok(Frontmatter {
-        mapping,
-        lossy_tags: loader.lossy_tags.into_iter().collect(),
-    })
 }
 
 pub fn parse_mapping(source: &str) -> Result<Map<String, Value>, FrontmatterError> {
@@ -616,5 +733,104 @@ mod tests {
             assert!(try_parse_canonical_mapping(source).is_none());
             assert_eq!(parse_mapping(source), parse_mapping_yaml(source));
         }
+    }
+
+    #[test]
+    fn loader_rejects_mismatched_and_empty_collection_ends() {
+        use super::{Loader, LoaderState};
+        use yaml_rust2::parser::{Event, MarkedEventReceiver, Parser};
+        use yaml_rust2::scanner::{Marker, TScalarStyle};
+
+        struct GrabMarker(Option<Marker>);
+        impl MarkedEventReceiver for GrabMarker {
+            fn on_event(&mut self, _: Event, marker: Marker) {
+                if self.0.is_none() {
+                    self.0 = Some(marker);
+                }
+            }
+        }
+        let mut grab = GrabMarker(None);
+        Parser::new_from_str("a: 1").load(&mut grab, false).unwrap();
+        let marker = grab.0.unwrap();
+
+        let mut empty = Loader::default();
+        empty.on_event(Event::SequenceEnd, marker);
+        assert!(matches!(
+            empty.state,
+            LoaderState::Failed(StructureError::UnexpectedEnd)
+        ));
+
+        let mut map_seq = Loader::default();
+        map_seq.on_event(Event::MappingStart(0, None), marker);
+        map_seq.on_event(Event::SequenceEnd, marker);
+        // Subsequent valid events must not clear the sticky Failed state.
+        map_seq.on_event(
+            Event::Scalar("ignored".into(), TScalarStyle::Plain, 0, None),
+            marker,
+        );
+        assert!(matches!(
+            map_seq.state,
+            LoaderState::Failed(StructureError::UnexpectedEnd)
+        ));
+
+        let mut seq_map = Loader::default();
+        seq_map.on_event(Event::SequenceStart(0, None), marker);
+        seq_map.on_event(Event::MappingEnd, marker);
+        assert!(matches!(
+            seq_map.state,
+            LoaderState::Failed(StructureError::UnexpectedEnd)
+        ));
+    }
+
+    #[test]
+    fn duplicate_key_fails_immediately_without_overwriting() {
+        use super::{Loader, LoaderState};
+        use yaml_rust2::parser::{Event, MarkedEventReceiver, Parser};
+        use yaml_rust2::scanner::{Marker, TScalarStyle};
+
+        assert!(matches!(
+            parse_frontmatter("type: Note\ntype: Other"),
+            Err(FrontmatterError::Structure(StructureError::DuplicateKey(ref key))) if key == "type"
+        ));
+
+        struct GrabMarker(Option<Marker>);
+        impl MarkedEventReceiver for GrabMarker {
+            fn on_event(&mut self, _: Event, marker: Marker) {
+                if self.0.is_none() {
+                    self.0 = Some(marker);
+                }
+            }
+        }
+        let mut grab = GrabMarker(None);
+        Parser::new_from_str("a: 1").load(&mut grab, false).unwrap();
+        let marker = grab.0.unwrap();
+
+        let mut loader = Loader::default();
+        for event in [
+            Event::MappingStart(0, None),
+            Event::Scalar("a".into(), TScalarStyle::Plain, 0, None),
+            Event::Scalar("first".into(), TScalarStyle::Plain, 0, None),
+            Event::Scalar("a".into(), TScalarStyle::Plain, 0, None),
+            Event::Scalar("second".into(), TScalarStyle::Plain, 0, None),
+            Event::MappingEnd,
+        ] {
+            loader.on_event(event, marker);
+        }
+        assert!(matches!(
+            loader.state,
+            LoaderState::Failed(StructureError::DuplicateKey(ref key)) if key == "a"
+        ));
+    }
+
+    #[test]
+    fn multiple_yaml_documents_are_rejected() {
+        assert!(matches!(
+            parse_frontmatter("a: 1\n...\nb: 2"),
+            Err(FrontmatterError::MultipleDocuments)
+        ));
+        assert!(matches!(
+            parse_frontmatter("---\na: 1\n---\nb: 2"),
+            Err(FrontmatterError::MultipleDocuments)
+        ));
     }
 }

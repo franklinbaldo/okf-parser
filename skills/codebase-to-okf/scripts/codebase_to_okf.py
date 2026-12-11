@@ -12,9 +12,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+
+from codebase_okf_contract import SPEC_TEMPLATE
+
+from okf_parser import validate_path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 GENERATOR = SCRIPT_DIR / "python_codebase_to_okf.py"
@@ -29,6 +35,112 @@ class StepError(RuntimeError):
         """Remember the lower-level exit classification without duplicating diagnostics."""
         super().__init__()
         self.exit_code = exit_code
+
+
+class OutputBoundaryError(ValueError):
+    """Expected destination boundary error before or during staging promotion."""
+
+    @classmethod
+    def source_missing(cls, source_root: Path) -> OutputBoundaryError:
+        """Build an error when the source root is not an existing directory."""
+        return cls(f"source is not a directory: {source_root}")
+
+    @classmethod
+    def filesystem_root(cls) -> OutputBoundaryError:
+        """Build an error when output points to a filesystem root."""
+        return cls("refusing to use a filesystem root as output")
+
+    @classmethod
+    def source_ancestor(cls) -> OutputBoundaryError:
+        """Build an error when output contains or equals the source tree."""
+        return cls("output must not be the source root or one of its ancestors")
+
+    @classmethod
+    def not_directory(cls, output_root: Path) -> OutputBoundaryError:
+        """Build an error when an existing output path is not a directory."""
+        return cls(f"output exists and is not a directory: {output_root}")
+
+    @classmethod
+    def non_empty(cls) -> OutputBoundaryError:
+        """Build an error when output is non-empty and --force was not passed."""
+        return cls("output is not empty; pass --force to replace it")
+
+
+def _is_under(path: Path, parent: Path) -> bool:
+    """Return whether path is equal to or below parent."""
+    try:
+        path.relative_to(parent)
+    except ValueError:
+        return False
+    return True
+
+
+def _validate_boundaries(source_root: Path, output_root: Path, *, force: bool) -> None:
+    """Validate source and destination boundaries before creating any staging files."""
+    if not source_root.is_dir():
+        raise OutputBoundaryError.source_missing(source_root)
+    if output_root == Path(output_root.anchor):
+        raise OutputBoundaryError.filesystem_root()
+    if output_root == source_root or _is_under(source_root, output_root):
+        raise OutputBoundaryError.source_ancestor()
+    if output_root.exists():
+        if not output_root.is_dir():
+            raise OutputBoundaryError.not_directory(output_root)
+        if any(output_root.iterdir()) and not force:
+            raise OutputBoundaryError.non_empty()
+
+
+def _missing_parents(directory: Path) -> list[Path]:
+    """Return non-existent parent directories from deepest to shallowest."""
+    missing: list[Path] = []
+    current = directory
+    while not current.exists():
+        missing.append(current)
+        if current.parent == current:
+            break
+        current = current.parent
+    return missing
+
+
+def _cleanup_empty_parents(created_parents: list[Path]) -> None:
+    """Remove empty parent directories created only for staging on failure."""
+    for directory in created_parents:
+        try:
+            directory.rmdir()
+        except OSError:
+            break
+
+
+def _promote_staging(staging_dir: Path, output_root: Path, *, force: bool) -> None:
+    """Atomically promote a validated staging bundle into output_root on the same filesystem."""
+    if not output_root.exists():
+        staging_dir.rename(output_root)
+        return
+    if not output_root.is_dir():
+        raise OutputBoundaryError.not_directory(output_root)
+    if not any(output_root.iterdir()):
+        staging_dir.rename(output_root)
+        return
+    if not force:
+        raise OutputBoundaryError.non_empty()
+
+    backup_holder = Path(
+        tempfile.mkdtemp(
+            prefix=f".{output_root.name[:40]}.okf-backup-",
+            dir=output_root.parent,
+        )
+    )
+    backup_path = backup_holder / "previous"
+    try:
+        output_root.rename(backup_path)
+        try:
+            staging_dir.rename(output_root)
+        except OSError:
+            if not output_root.exists() and backup_path.exists():
+                backup_path.rename(output_root)
+            raise
+    finally:
+        shutil.rmtree(backup_holder, ignore_errors=True)
 
 
 def _run(script: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
@@ -77,6 +189,14 @@ def _require_step(script: Path, args: list[str], step: str) -> dict[str, object]
     return payload
 
 
+def _int_field(payload: dict[str, object], key: str) -> int:
+    """Safely read an integer field from a JSON object payload."""
+    value = payload.get(key, 0)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the one-shot codebase projection CLI."""
     parser = argparse.ArgumentParser(
@@ -101,31 +221,70 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     """Run source, manifest, and normative finalization as one agent-facing transaction."""
     args = build_parser().parse_args(argv)
-    generation_args = [str(args.source), str(args.output)]
-    if args.force:
-        generation_args.append("--force")
+    source_root = args.source.resolve()
+    output_root = args.output.resolve()
+
+    try:
+        _validate_boundaries(source_root, output_root, force=args.force)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    created_parents = _missing_parents(output_root.parent)
+    output_root.parent.mkdir(parents=True, exist_ok=True)
+    staging_holder = Path(
+        tempfile.mkdtemp(
+            prefix=f".{output_root.name[:40]}.okf-stage-",
+            dir=output_root.parent,
+        )
+    )
+    staging_dir = staging_holder / "bundle"
+    generation_args = [str(source_root), str(staging_dir)]
     for name in args.exclude_dir:
         generation_args.extend(["--exclude-dir", name])
 
+    promoted = False
     try:
         generation = _require_step(GENERATOR, generation_args, "generation")
         metadata = _require_step(
             PROJECT_METADATA,
-            [str(args.source), str(args.output)],
+            [str(source_root), str(staging_dir)],
             "project metadata projection",
         )
-        finalization = _require_step(FINALIZER, [str(args.output)], "type finalization")
+        finalization = _require_step(FINALIZER, [str(staging_dir)], "type finalization")
+        if finalization.get("conformant") is not True:
+            print("error: type finalization did not report conformant=true", file=sys.stderr)
+            return 1
+        report = validate_path(staging_dir, require_spec=SPEC_TEMPLATE, normative_spec=True)
+        if not report.is_conformant:
+            for violation in report.violations:
+                if violation.severity.value == "error":
+                    print(
+                        f"{violation.path}: {violation.code}: {violation.message}",
+                        file=sys.stderr,
+                    )
+            return 1
+        _promote_staging(staging_dir, output_root, force=args.force)
+        promoted = True
     except StepError as exc:
         return exc.exit_code
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    finally:
+        shutil.rmtree(staging_holder, ignore_errors=True)
+        if not promoted:
+            _cleanup_empty_parents(created_parents)
 
-    source_concepts = int(generation.get("concepts", 0))
-    manifest_concepts = int(metadata.get("concepts", 0))
+    source_concepts = _int_field(generation, "concepts")
+    manifest_concepts = _int_field(metadata, "concepts")
     projected_concepts = source_concepts + manifest_concepts
-    spec_count = int(finalization.get("spec_count", 0))
+    spec_count = _int_field(finalization, "spec_count")
     print(
         json.dumps(
             {
                 **generation,
+                "output": str(output_root),
                 "concepts": projected_concepts,
                 "source_concepts": source_concepts,
                 "manifest_concepts": manifest_concepts,

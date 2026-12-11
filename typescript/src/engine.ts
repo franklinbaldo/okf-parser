@@ -1,10 +1,9 @@
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-
-import { loadBundle as loadBundleNative } from "./core.js";
+import { loadBundleWithSelection, validateReadConcurrency } from "./core.js";
 import type { Bundle, LoadOptions } from "./core.js";
-import { resolveRustCore, rustLoadBundle } from "./rust-core.js";
-import type { EngineMode } from "./rust-core.js";
+import { engineSelectionFromOptions } from "./rust-core.js";
+import type { EngineMode, EngineSelection, ResolvedEngine } from "./rust-core.js";
+
+export type { EngineMode, EngineSelection, ResolvedEngine };
 
 export interface EngineLoadOptions extends Omit<LoadOptions, "rustCore"> {
   readonly engine?: EngineMode;
@@ -15,18 +14,11 @@ export async function loadBundle(
   rootInput: string | URL,
   options: EngineLoadOptions = {},
 ): Promise<Bundle> {
-  const root = path.resolve(rootInput instanceof URL ? fileURLToPath(rootInput) : rootInput);
-  const executable = resolveRustCore({
-    ...(options.engine === undefined ? {} : { engine: options.engine }),
-    ...(options.rustCore === undefined ? {} : { explicit: options.rustCore }),
+  const readConcurrency = validateReadConcurrency(options.readConcurrency);
+  const { engine, rustCore, ...loadOptions } = options;
+  const selection = engineSelectionFromOptions({
+    ...(engine === undefined ? {} : { engine }),
+    ...(rustCore === undefined ? {} : { explicit: rustCore }),
   });
-  if (executable === undefined) {
-    const { engine: _engine, rustCore: _rustCore, ...nativeOptions } = options;
-    return loadBundleNative(root, nativeOptions);
-  }
-  return rustLoadBundle(root, executable, {
-    readConcurrency: options.readConcurrency ?? 32,
-    ...(options.exclude === undefined ? {} : { exclude: options.exclude }),
-    ...(options.signal === undefined ? {} : { signal: options.signal }),
-  });
+  return loadBundleWithSelection(rootInput, selection, { ...loadOptions, readConcurrency });
 }

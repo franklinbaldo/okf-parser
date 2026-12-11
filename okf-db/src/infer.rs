@@ -4,8 +4,8 @@
 //! casts into cleanly; a field that is always a list or mapping becomes
 //! `JSON`; a field mixing both is left out for the author to decide.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use duckdb::Connection;
 use duckdb::params_from_iter;
@@ -66,6 +66,64 @@ const CANDIDATES: [(&str, StarterKind, Fit); 5] = [
     ("TIMESTAMPTZ", StarterKind::Datetime, Fit::Cast),
 ];
 
+struct ColumnProbe<'a> {
+    name: &'a str,
+    non_null_expr: String,
+    candidate_exprs: [(StarterKind, String); CANDIDATES.len()],
+}
+
+impl<'a> ColumnProbe<'a> {
+    fn new(name: &'a str) -> Self {
+        let column = quote_ident(name);
+        let non_null_expr = format!("count({column})");
+        let candidate_exprs = std::array::from_fn(|index| {
+            let (sql, kind, fit) = CANDIDATES[index];
+            let cast = format!("TRY_CAST({column} AS {sql})");
+            let expr = match fit {
+                Fit::Cast => format!("count({cast})"),
+                Fit::RoundTrip => {
+                    format!("count(*) FILTER (WHERE CAST({cast} AS VARCHAR) = {column})")
+                }
+                Fit::RoundTripIgnoringCase => {
+                    format!("count(*) FILTER (WHERE CAST({cast} AS VARCHAR) = lower({column}))")
+                }
+            };
+            (kind, expr)
+        });
+        Self {
+            name,
+            non_null_expr,
+            candidate_exprs,
+        }
+    }
+
+    fn exprs(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.non_null_expr.as_str())
+            .chain(self.candidate_exprs.iter().map(|(_, expr)| expr.as_str()))
+    }
+
+    fn read_from_row(
+        &self,
+        row: &duckdb::Row<'_>,
+        offset: usize,
+    ) -> Result<(usize, Option<StarterKind>), duckdb::Error> {
+        let next = offset + 1 + self.candidate_exprs.len();
+        let non_null: i64 = row.get(offset)?;
+        if non_null == 0 {
+            return Ok((next, None));
+        }
+        let mut chosen = StarterKind::String;
+        for (idx, (kind, _)) in self.candidate_exprs.iter().enumerate() {
+            let matched: i64 = row.get(offset + 1 + idx)?;
+            if matched == non_null {
+                chosen = *kind;
+                break;
+            }
+        }
+        Ok((next, Some(chosen)))
+    }
+}
+
 /// The kind of every column with at least one non-null value, in one
 /// DuckDB pass over all columns at once.
 pub fn infer_kinds(
@@ -94,42 +152,23 @@ pub fn infer_kinds(
             })))?;
         }
     }
-    let mut select = Vec::new();
-    for name in columns.keys() {
-        let column = quote_ident(name);
-        select.push(format!("count({column})"));
-        for (sql, _, fit) in CANDIDATES {
-            let cast = format!("TRY_CAST({column} AS {sql})");
-            select.push(match fit {
-                Fit::Cast => format!("count({cast})"),
-                Fit::RoundTrip => {
-                    format!("count(*) FILTER (WHERE CAST({cast} AS VARCHAR) = {column})")
-                }
-                Fit::RoundTripIgnoringCase => {
-                    format!("count(*) FILTER (WHERE CAST({cast} AS VARCHAR) = lower({column}))")
-                }
-            });
+    let probes: Vec<ColumnProbe<'_>> = columns
+        .keys()
+        .map(|name| ColumnProbe::new(name.as_str()))
+        .collect();
+    let select: Vec<&str> = probes.iter().flat_map(ColumnProbe::exprs).collect();
+    connection.query_row(&format!("SELECT {} FROM t", select.join(", ")), [], |row| {
+        let mut kinds = BTreeMap::new();
+        let mut offset = 0;
+        for probe in &probes {
+            let (next, kind) = probe.read_from_row(row, offset)?;
+            offset = next;
+            if let Some(kind) = kind {
+                kinds.insert(probe.name.to_owned(), kind);
+            }
         }
-    }
-    let counts: Vec<i64> =
-        connection.query_row(&format!("SELECT {} FROM t", select.join(", ")), [], |row| {
-            (0..select.len()).map(|index| row.get(index)).collect()
-        })?;
-    let stride = CANDIDATES.len() + 1;
-    let mut kinds = BTreeMap::new();
-    for (name, counts) in columns.keys().zip(counts.chunks(stride)) {
-        let non_null = counts[0];
-        if non_null == 0 {
-            continue;
-        }
-        let kind = CANDIDATES
-            .iter()
-            .zip(&counts[1..])
-            .find(|(_, count)| **count == non_null)
-            .map_or(StarterKind::String, |((_, kind, _), _)| *kind);
-        kinds.insert(name.clone(), kind);
-    }
-    Ok(kinds)
+        Ok(kinds)
+    })
 }
 
 /// A starter `CREATE TABLE`, columns in name order.
@@ -148,47 +187,66 @@ pub fn render_starter_schema(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FieldShape {
+    NullOnly,
+    Scalar,
+    Structured,
+    Mixed,
+}
+
+impl FieldShape {
+    fn observe(&mut self, value: &Value) {
+        *self = match (*self, value) {
+            (state, Value::Null) => state,
+            (Self::NullOnly | Self::Structured, Value::Array(_) | Value::Object(_)) => {
+                Self::Structured
+            }
+            (Self::Scalar, Value::Array(_) | Value::Object(_)) => Self::Mixed,
+            (Self::NullOnly | Self::Scalar, _) => Self::Scalar,
+            (Self::Structured | Self::Mixed, _) => Self::Mixed,
+        };
+    }
+}
+
 /// The starter columns of one type, from its documents' frontmatter.
 pub fn starter_columns(
     documents: &[serde_json::Map<String, Value>],
 ) -> Result<BTreeMap<String, StarterKind>, duckdb::Error> {
-    let mut names = BTreeSet::new();
-    let mut structured = BTreeSet::new();
-    let mut scalar = BTreeSet::new();
+    let mut shapes: BTreeMap<&str, FieldShape> = BTreeMap::new();
     for document in documents {
         for (key, value) in document {
             if key == "type" {
                 continue;
             }
-            names.insert(key.as_str());
-            match value {
-                Value::Null => {}
-                Value::Array(_) | Value::Object(_) => {
-                    structured.insert(key.as_str());
-                }
-                _ => {
-                    scalar.insert(key.as_str());
-                }
-            }
+            shapes
+                .entry(key.as_str())
+                .or_insert(FieldShape::NullOnly)
+                .observe(value);
         }
     }
-    let columns: BTreeMap<String, Vec<Option<String>>> = names
-        .difference(&structured)
-        .map(|name| {
-            let values = documents
-                .iter()
-                .map(|document| match document.get(*name) {
-                    None | Some(Value::Null) => None,
-                    Some(Value::String(text)) => Some(text.clone()),
-                    Some(other) => Some(other.to_string()),
-                })
-                .collect();
-            ((*name).to_owned(), values)
-        })
-        .collect();
-    let mut kinds = infer_kinds(&columns)?;
-    for name in structured.difference(&scalar) {
-        kinds.insert((*name).to_owned(), StarterKind::Json);
+    let mut scalar_columns: BTreeMap<String, Vec<Option<String>>> = BTreeMap::new();
+    let mut structured_names: Vec<&str> = Vec::new();
+    for (name, shape) in shapes {
+        match shape {
+            FieldShape::Scalar => {
+                let values = documents
+                    .iter()
+                    .map(|document| match document.get(name) {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(text)) => Some(text.clone()),
+                        Some(other) => Some(other.to_string()),
+                    })
+                    .collect();
+                scalar_columns.insert(name.to_owned(), values);
+            }
+            FieldShape::Structured => structured_names.push(name),
+            FieldShape::NullOnly | FieldShape::Mixed => {}
+        }
+    }
+    let mut kinds = infer_kinds(&scalar_columns)?;
+    for name in structured_names {
+        kinds.insert(name.to_owned(), StarterKind::Json);
     }
     Ok(kinds)
 }
@@ -218,15 +276,45 @@ impl std::error::Error for InferError {
     }
 }
 
-/// Propose, or with `write` create, a starter `.schema.sql` for every type
-/// whose declaration is missing and that has at least one inferable field.
-/// A derived-path collision blocks the whole call; existing files are never
-/// touched.
-pub fn scaffold_starter_schemas(
+/// What scaffolding starter `.schema.sql` files would do: the schemas to
+/// create, or the path collisions that block any write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StarterSchemaPlan {
+    Blocked(Vec<Collision>),
+    /// `(bundle-relative path, rendered SQL)` for each missing `.schema.sql`.
+    Ready(Vec<(String, String)>),
+}
+
+struct CreatedGuard(Vec<PathBuf>);
+
+impl CreatedGuard {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn push(&mut self, path: PathBuf) {
+        self.0.push(path);
+    }
+
+    fn disarm(mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for CreatedGuard {
+    fn drop(&mut self) {
+        for path in self.0.drain(..) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Plan a starter `.schema.sql` for every type whose declaration is missing and
+/// that has at least one inferable field.
+pub fn plan_starter_schemas(
     data: &BundleData,
     template: SpecTemplate<'_>,
-    write: bool,
-) -> Result<Scaffold, InferError> {
+) -> Result<StarterSchemaPlan, InferError> {
     let root = Path::new(&data.root);
     let mut documents: BTreeMap<&str, Vec<serde_json::Map<String, Value>>> = BTreeMap::new();
     for concept in &data.concepts {
@@ -252,12 +340,7 @@ pub fn scaffold_starter_schemas(
         })
         .collect();
     if !collisions.is_empty() {
-        return Ok(Scaffold {
-            created: Vec::new(),
-            would_create: Vec::new(),
-            collisions,
-            written: false,
-        });
+        return Ok(StarterSchemaPlan::Blocked(collisions));
     }
     let mut planned = Vec::new();
     for (relative, types) in by_path {
@@ -270,6 +353,27 @@ pub fn scaffold_starter_schemas(
             planned.push((relative, render_starter_schema(concept_type, &columns)));
         }
     }
+    Ok(StarterSchemaPlan::Ready(planned))
+}
+
+/// Carry out a planned starter-schema scaffold, rolling back newly created
+/// files if a mid-loop I/O error occurs.
+pub fn commit_starter_schemas(
+    root: &Path,
+    plan: StarterSchemaPlan,
+    write: bool,
+) -> Result<Scaffold, InferError> {
+    let planned = match plan {
+        StarterSchemaPlan::Blocked(collisions) => {
+            return Ok(Scaffold {
+                created: Vec::new(),
+                would_create: Vec::new(),
+                collisions,
+                written: false,
+            });
+        }
+        StarterSchemaPlan::Ready(planned) => planned,
+    };
     if !write {
         return Ok(Scaffold {
             created: Vec::new(),
@@ -278,22 +382,38 @@ pub fn scaffold_starter_schemas(
             written: false,
         });
     }
-    let mut created = Vec::new();
+    let mut created = Vec::with_capacity(planned.len());
+    let mut guard = CreatedGuard::new();
     for (relative, content) in planned {
         let destination = root.join(&relative);
         if let Some(parent) = destination.parent() {
             std::fs::create_dir_all(parent).map_err(InferError::Io)?;
         }
         if create_exclusive(&destination, content.as_bytes()).map_err(InferError::Io)? {
+            guard.push(destination);
             created.push(relative);
         }
     }
+    guard.disarm();
     Ok(Scaffold {
         created,
         would_create: Vec::new(),
         collisions: Vec::new(),
         written: true,
     })
+}
+
+/// Propose, or with `write` create, a starter `.schema.sql` for every type
+/// whose declaration is missing and that has at least one inferable field.
+/// A derived-path collision blocks the whole call; existing files are never
+/// touched.
+pub fn scaffold_starter_schemas(
+    data: &BundleData,
+    template: SpecTemplate<'_>,
+    write: bool,
+) -> Result<Scaffold, InferError> {
+    let plan = plan_starter_schemas(data, template)?;
+    commit_starter_schemas(Path::new(&data.root), plan, write)
 }
 
 #[cfg(test)]
@@ -354,5 +474,28 @@ mod tests {
             render_starter_schema("Note", &columns),
             "CREATE TABLE \"Note\" (\n    \"n\" BIGINT,\n    \"tags\" JSON\n);\n"
         );
+    }
+
+    #[test]
+    fn commit_starter_schemas_rolls_back_on_mid_loop_io_error() {
+        let root = std::env::temp_dir().join(format!("okf-infer-rollback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let plan = StarterSchemaPlan::Ready(vec![
+            (
+                "specs/first.schema.sql".into(),
+                "CREATE TABLE \"First\" (a VARCHAR);\n".into(),
+            ),
+            (
+                "specs/first.schema.sql/sub/second.schema.sql".into(),
+                "CREATE TABLE \"Second\" (b VARCHAR);\n".into(),
+            ),
+        ]);
+        let error = commit_starter_schemas(&root, plan, true).unwrap_err();
+        assert!(
+            !root.join("specs/first.schema.sql").exists(),
+            "rollback failed after: {error}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

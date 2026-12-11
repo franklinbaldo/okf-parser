@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 import subprocess
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
 
-from scripts.project_version import VersionError, main, project_version
+from scripts.project_version import (
+    VersionError,
+    compare_semver,
+    latest_semver,
+    main,
+    outranks,
+    project_version,
+)
 from scripts.release_contract import verify_source
 
 
@@ -246,3 +254,67 @@ def test_ref_outside_git_reports_failure(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "cannot find Git repository" in captured.err
+
+
+def test_ref_does_not_fall_back_to_pyproject_when_cargo_toml_read_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _git(tmp_path, "init", "-q")
+    target = _manifest(tmp_path, '[workspace.package]\nversion = "1.2.3"\n')
+    (tmp_path / "pyproject.toml").write_text('[project]\nversion = "0.9.9"\n', encoding="utf-8")
+    revision = _commit(tmp_path)
+
+    real_run = subprocess.run
+
+    def failing_show(
+        command: list[str],
+        *,
+        capture_output: bool = False,
+        check: bool = False,
+        encoding: str | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        if "show" in command and any(arg.endswith(":Cargo.toml") for arg in command):
+            return subprocess.CompletedProcess(
+                args=command, returncode=128, stdout="", stderr="fatal: corrupt blob"
+            )
+        return real_run(
+            command,
+            capture_output=capture_output,
+            check=check,
+            encoding=encoding or "utf-8",
+        )
+
+    monkeypatch.setattr(subprocess, "run", failing_show)
+    assert main(["--manifest", str(target), "--ref", revision]) == 1
+    assert "cannot read" in capsys.readouterr().err
+
+
+def test_semver_comparison_handles_prereleases_and_build_metadata(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    ordered = [
+        "1.0.0-alpha",
+        "1.0.0-alpha.1",
+        "1.0.0-alpha.beta",
+        "1.0.0-beta",
+        "1.0.0-beta.2",
+        "1.0.0-beta.11",
+        "1.0.0-rc.1",
+        "1.0.0",
+    ]
+    for earlier, later in pairwise(ordered):
+        assert outranks(later, earlier)
+        assert not outranks(earlier, later)
+    assert compare_semver("1.2.3+build.1", "1.2.3+build.2") == 0
+    assert not outranks("1.2.3+build.2", "1.2.3+build.1")
+
+    assert latest_semver(["v1.2.2", "v1.2.3-rc.1", "v9.9.9.9", "notes"]) == "1.2.3-rc.1"
+    assert latest_semver(["v1.2.2", "v1.2.3-rc.1", "v9.9.9.9"], stable_only=True) == "1.2.2"
+
+    assert main(["--outranks", "1.2.3", "1.2.3-rc.1"]) == 0
+    assert main(["--outranks", "1.2.3-rc.1", "1.2.3"]) == 1
+    assert main(["--outranks", "not-semver", "1.2.3"]) == 2
+    assert main(["--latest-tag", "--stable-only", "v1.2.2", "v1.3.0-rc.1", "bad"]) == 0
+    assert capsys.readouterr().out.strip().splitlines()[-1] == "1.2.2"

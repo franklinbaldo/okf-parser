@@ -300,3 +300,39 @@ def test_check_does_not_report_success_when_a_file_needs_formatting(tmp_path: Pa
     (tmp_path / "a.md").write_text("# Heading\n\n-   item\n", encoding="utf-8")
 
     assert not format_path(tmp_path).succeeded
+
+
+def test_format_report_rejects_contradictory_status_flags() -> None:
+    from pydantic import ValidationError  # noqa: PLC0415
+
+    from okf_parser.formatting import FormatReport, SkippedDocument  # noqa: PLC0415
+
+    with pytest.raises(ValidationError, match="clean"):
+        FormatReport(
+            markdown_count=1,
+            clean=True,
+            changed_paths=("a.md",),
+            skipped=(),
+            succeeded=True,
+            written=True,
+        )
+
+    with pytest.raises(ValidationError, match="succeeded"):
+        FormatReport(
+            markdown_count=1,
+            clean=False,
+            changed_paths=("a.md",),
+            skipped=(),
+            succeeded=True,
+            written=False,
+        )
+
+    with pytest.raises(ValidationError, match="succeeded"):
+        FormatReport(
+            markdown_count=1,
+            clean=False,
+            changed_paths=(),
+            skipped=(SkippedDocument(path="a.md", reason="bad"),),
+            succeeded=True,
+            written=True,
+        )

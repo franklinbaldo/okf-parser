@@ -9,7 +9,8 @@ import unicodedata
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Literal, cast
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, ForwardRef, Literal, cast
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, create_model
@@ -28,6 +29,8 @@ from okf_parser.schema_contract import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from okf_parser.schema_contract import CastKind
 
 type FieldDefinition = tuple[Any, Any]
@@ -169,48 +172,88 @@ def _python_type(kind: CastKind) -> type:
     }[kind]
 
 
+@dataclass(frozen=True, slots=True)
+class _DynamicContext:
+    reference_names: Mapping[str, str]
+    registry: PydanticModelNameRegistry = field(default_factory=PydanticModelNameRegistry)
+    built_models: dict[str, type[BaseModel]] = field(default_factory=dict)
+    needs_rebuild: set[str] = field(default_factory=set)
+
+
+def _runtime_scalar(node: ScalarNode) -> object:
+    declared = node.declared_type
+    if declared is None:
+        return _python_type(node.kind)
+    return {
+        "string": str,
+        "boolean": bool,
+        "integer": int,
+        "float": float,
+        "decimal": Decimal,
+        "date": date,
+        "timestamp": datetime,
+        "timestamptz": datetime,
+        "uuid": UUID,
+        "unsupported": Any,
+    }.get(declared.family, Any)
+
+
+def _embedded_runtime_ref(
+    node: ContractNode,
+    *,
+    enclosing_model: str,
+    context: _DynamicContext,
+) -> object | None:
+    if isinstance(node, RefNode) and node.embedded:
+        emitted = context.reference_names.get(node.concept_type)
+        if emitted is not None:
+            built = context.built_models.get(emitted)
+            if built is not None:
+                return built
+            context.needs_rebuild.add(enclosing_model)
+            return ForwardRef(emitted)
+    return None
+
+
 def _runtime_annotation(
     node: ContractNode,
     *,
     suggested_name: str,
     path: StructuralPath,
-    registry: PydanticModelNameRegistry,
+    enclosing_model: str,
+    context: _DynamicContext,
 ) -> object:
+    embedded = _embedded_runtime_ref(node, enclosing_model=enclosing_model, context=context)
+    if embedded is not None:
+        return embedded
     carried = node
     while isinstance(carried, RefNode):
         # A reference is metadata about the value; the annotation is the value's.
         carried = carried.value
+    result: object
     if isinstance(carried, ScalarNode):
-        declared = carried.declared_type
-        if declared is None:
-            return _python_type(carried.kind)
-        return {
-            "string": str,
-            "boolean": bool,
-            "integer": int,
-            "float": float,
-            "decimal": Decimal,
-            "date": date,
-            "timestamp": datetime,
-            "timestamptz": datetime,
-            "uuid": UUID,
-            "unsupported": Any,
-        }.get(declared.family, Any)
-    if isinstance(carried, LiteralNode):
-        return cast("Any", Literal)[carried.value]
-    if isinstance(carried, AnyNode):
-        return Any
-    if isinstance(carried, ListNode):
+        result = _runtime_scalar(carried)
+    elif isinstance(carried, LiteralNode):
+        result = cast("Any", Literal)[carried.value]
+    elif isinstance(carried, AnyNode):
+        result = Any
+    elif isinstance(carried, ListNode):
         item: Any = _runtime_annotation(
             carried.item,
             suggested_name=f"{suggested_name}Item",
             path=(*path, "[]"),
-            registry=registry,
+            enclosing_model=enclosing_model,
+            context=context,
         )
         if carried.item_nullable:
             item = item | None
-        return list[item]
-    return _dynamic_model(suggested_name, carried, path=path, registry=registry)
+        result = list[item]
+    else:
+        nested_model = _dynamic_model(suggested_name, carried, path=path, context=context)
+        if nested_model.__name__ in context.needs_rebuild:
+            context.needs_rebuild.add(enclosing_model)
+        result = nested_model
+    return result
 
 
 def _dynamic_model(
@@ -218,10 +261,10 @@ def _dynamic_model(
     node: ObjectNode,
     *,
     path: StructuralPath,
-    registry: PydanticModelNameRegistry,
+    context: _DynamicContext,
 ) -> type[BaseModel]:
     emitted_name = _pydantic_model_name(name, path)
-    registry.register(emitted_name, path)
+    context.registry.register(emitted_name, path)
     fields: dict[str, FieldDefinition] = {}
     used: dict[str, str] = {}
     for field_contract in node.fields:
@@ -231,7 +274,8 @@ def _dynamic_model(
             field_contract.value,
             suggested_name=nested_name,
             path=(*path, field_contract.name),
-            registry=registry,
+            enclosing_model=emitted_name,
+            context=context,
         )
         if field_contract.nullable:
             annotation = annotation | None
@@ -239,26 +283,41 @@ def _dynamic_model(
         if mapped.alias is not None:
             default = Field(default=default, alias=mapped.alias)
         fields[mapped.python_name] = (annotation, default)
-    return create_model(
+    model = create_model(
         emitted_name,
         __config__=ConfigDict(extra="allow"),
         **cast("dict[str, Any]", fields),
     )
+    context.built_models[emitted_name] = model
+    return model
 
 
 def build_dynamic_pydantic_models(
     contracts: tuple[TypeContract, ...],
 ) -> dict[str, type[BaseModel]]:
     """Build dynamic Pydantic models under the same naming policy as source output."""
-    registry = PydanticModelNameRegistry()
+    context = _DynamicContext(
+        reference_names=MappingProxyType(
+            {
+                contract.concept_type: _pydantic_model_name(
+                    contract.model_name, (contract.concept_type,)
+                )
+                for contract in contracts
+            }
+        )
+    )
     models: dict[str, type[BaseModel]] = {}
     for contract in contracts:
         models[contract.concept_type] = _dynamic_model(
             contract.model_name,
             contract.root,
             path=(contract.concept_type,),
-            registry=registry,
+            context=context,
         )
+    if context.needs_rebuild:
+        for emitted_name, model in context.built_models.items():
+            if emitted_name in context.needs_rebuild:
+                model.model_rebuild(_types_namespace=context.built_models)
     return models
 
 
@@ -278,13 +337,60 @@ class _SourceAnnotation:
 
 
 @dataclass(frozen=True, slots=True)
+class _RequiredFieldSpec:
+    """Required field without alias or reference metadata: ``name: T``."""
+
+    kind: Literal["required"] = "required"
+
+
+@dataclass(frozen=True, slots=True)
+class _NullableDefaultFieldSpec:
+    """Optional nullable field without Field keywords: ``name: T | None = None``."""
+
+    kind: Literal["nullable_default"] = "nullable_default"
+
+
+@dataclass(frozen=True, slots=True)
+class _ExplicitFieldSpec:
+    """Field requiring ``Field(...)`` for ``default=None``, alias, or metadata."""
+
+    default_none: bool
+    alias: str | None = None
+    references: dict[str, object] | None = None
+    kind: Literal["explicit"] = "explicit"
+
+    def __post_init__(self) -> None:
+        if not self.default_none and self.alias is None and self.references is None:
+            msg = "_ExplicitFieldSpec requires at least one Field(...) argument"
+            raise ValueError(msg)
+
+
+type _FieldRenderSpec = _RequiredFieldSpec | _NullableDefaultFieldSpec | _ExplicitFieldSpec
+
+
+def _field_render_spec(
+    *,
+    required: bool,
+    nullable: bool,
+    alias: str | None,
+    references: dict[str, object] | None,
+) -> _FieldRenderSpec:
+    if alias is not None or references is not None or (not required and not nullable):
+        return _ExplicitFieldSpec(
+            default_none=not required,
+            alias=alias,
+            references=references,
+        )
+    if required:
+        return _RequiredFieldSpec()
+    return _NullableDefaultFieldSpec()
+
+
+@dataclass(frozen=True, slots=True)
 class _SourceField:
     name: str
     annotation: _SourceAnnotation
-    required: bool
-    nullable: bool
-    alias: str | None
-    references: dict[str, object] | None = None
+    spec: _FieldRenderSpec
 
 
 @dataclass(frozen=True, slots=True)
@@ -293,13 +399,13 @@ class _SourceModel:
     fields: tuple[_SourceField, ...]
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class _SourceContext:
+    reference_names: Mapping[str, str]
     registry: PydanticModelNameRegistry = field(default_factory=PydanticModelNameRegistry)
     imports: _SourceImports = field(default_factory=_SourceImports)
     models: list[_SourceModel] = field(default_factory=list)
-    reference_names: dict[str, str] = field(default_factory=dict)
-    forward_referenced: set[str] = field(default_factory=set)
+    needs_rebuild: set[str] = field(default_factory=set)
 
 
 def _string_literal_parts(value: str) -> tuple[str, ...]:
@@ -396,12 +502,13 @@ def _source_annotation(
     *,
     suggested_name: str,
     path: StructuralPath,
+    enclosing_model: str,
     context: _SourceContext,
 ) -> _SourceAnnotation:
     if isinstance(node, RefNode) and node.embedded:
         emitted = context.reference_names.get(node.concept_type)
         if emitted is not None:
-            context.forward_referenced.add(emitted)
+            context.needs_rebuild.add(enclosing_model)
             return _SourceAnnotation(emitted)
     carried = node
     while isinstance(carried, RefNode):
@@ -420,6 +527,7 @@ def _source_annotation(
             carried.item,
             suggested_name=f"{suggested_name}Item",
             path=(*path, "[]"),
+            enclosing_model=enclosing_model,
             context=context,
         )
         if carried.item_nullable:
@@ -431,6 +539,8 @@ def _source_annotation(
         path=path,
         context=context,
     )
+    if emitted_name in context.needs_rebuild:
+        context.needs_rebuild.add(enclosing_model)
     return _SourceAnnotation(emitted_name)
 
 
@@ -452,28 +562,22 @@ def _collect_source_model(
             field_contract.value,
             suggested_name=nested_name,
             path=(*path, field_contract.name),
+            enclosing_model=emitted_name,
             context=context,
         )
         if field_contract.nullable:
             annotation = _nullable_source_annotation(annotation)
         value = field_contract.value
         references = value.reference_metadata if isinstance(value, RefNode) else None
-        if (
-            mapped.alias is not None
-            or references is not None
-            or (not field_contract.required and not field_contract.nullable)
-        ):
-            context.imports.field = True
-        source_fields.append(
-            _SourceField(
-                mapped.python_name,
-                annotation,
-                field_contract.required,
-                field_contract.nullable,
-                mapped.alias,
-                references,
-            )
+        spec = _field_render_spec(
+            required=field_contract.required,
+            nullable=field_contract.nullable,
+            alias=mapped.alias,
+            references=references,
         )
+        if isinstance(spec, _ExplicitFieldSpec):
+            context.imports.field = True
+        source_fields.append(_SourceField(mapped.python_name, annotation, spec))
     context.models.append(_SourceModel(emitted_name, tuple(source_fields)))
     return emitted_name
 
@@ -548,36 +652,15 @@ def _render_extra_keyword(references: dict[str, object]) -> list[str]:
     return lines
 
 
-def _render_implicit_field(field_contract: _SourceField) -> list[str]:
-    """Render a field that needs no `Field(...)` keyword beyond its default."""
+def _render_explicit_field(field_contract: _SourceField, spec: _ExplicitFieldSpec) -> list[str]:
+    """Render a field requiring ``Field(...)`` for default, alias, or reference metadata."""
     annotation = field_contract.annotation
-    if field_contract.required:
-        return _render_annotation_assignment(field_contract, "")
-    if field_contract.nullable:
-        compact = f"    {field_contract.name}: {annotation.compact} = None"
-        return (
-            [compact]
-            if annotation.lines is None and len(compact) <= _MAX_SOURCE_LINE
-            else _render_annotation_assignment(field_contract, " = None")
-        )
-    compact = f"    {field_contract.name}: {annotation.compact} = Field(default=None)"
-    if annotation.lines is None and len(compact) <= _MAX_SOURCE_LINE:
-        return [compact]
-    lines = _render_annotation_assignment(field_contract, " = Field(")
-    lines.extend(["        default=None,", "    )"])
-    return lines
-
-
-def _render_keyword_field(field_contract: _SourceField) -> list[str]:
-    """Render a field whose alias or reference metadata requires `Field(...)`."""
-    annotation = field_contract.annotation
-    references = field_contract.references
-    needs_default = not field_contract.required
+    references = spec.references
     keywords: list[str] = []
-    if needs_default:
+    if spec.default_none:
         keywords.append("default=None")
-    if field_contract.alias is not None:
-        keywords.append(f"alias={json.dumps(field_contract.alias, ensure_ascii=False)}")
+    if spec.alias is not None:
+        keywords.append(f"alias={json.dumps(spec.alias, ensure_ascii=False)}")
     if references is not None:
         keywords.append(f"json_schema_extra={_extra_payload(references)}")
 
@@ -586,10 +669,10 @@ def _render_keyword_field(field_contract: _SourceField) -> list[str]:
         return [compact]
 
     lines = _render_annotation_assignment(field_contract, " = Field(")
-    if needs_default:
+    if spec.default_none:
         lines.append("        default=None,")
-    if field_contract.alias is not None:
-        lines.extend(_render_string_keyword("alias", field_contract.alias))
+    if spec.alias is not None:
+        lines.extend(_render_string_keyword("alias", spec.alias))
     if references is not None:
         lines.extend(_render_extra_keyword(references))
     lines.append("    )")
@@ -597,20 +680,34 @@ def _render_keyword_field(field_contract: _SourceField) -> list[str]:
 
 
 def _render_field(field_contract: _SourceField) -> list[str]:
-    """Render one model field, using `Field(...)` only when a keyword needs it."""
-    explicit = field_contract.alias is not None or field_contract.references is not None
-    if explicit:
-        return _render_keyword_field(field_contract)
-    return _render_implicit_field(field_contract)
+    """Render one model field using its precomputed ``_FieldRenderSpec``."""
+    match field_contract.spec:
+        case _RequiredFieldSpec(kind="required"):
+            return _render_annotation_assignment(field_contract, "")
+        case _NullableDefaultFieldSpec(kind="nullable_default"):
+            annotation = field_contract.annotation
+            compact = f"    {field_contract.name}: {annotation.compact} = None"
+            return (
+                [compact]
+                if annotation.lines is None and len(compact) <= _MAX_SOURCE_LINE
+                else _render_annotation_assignment(field_contract, " = None")
+            )
+        case _ExplicitFieldSpec(kind="explicit") as spec:
+            return _render_explicit_field(field_contract, spec)
 
 
 def render_pydantic_source(contracts: tuple[TypeContract, ...]) -> str:
     """Render deterministic importable Pydantic v2 source from shared contracts."""
-    context = _SourceContext()
-    context.reference_names = {
-        contract.concept_type: _pydantic_model_name(contract.model_name, (contract.concept_type,))
-        for contract in contracts
-    }
+    context = _SourceContext(
+        reference_names=MappingProxyType(
+            {
+                contract.concept_type: _pydantic_model_name(
+                    contract.model_name, (contract.concept_type,)
+                )
+                for contract in contracts
+            }
+        )
+    )
     for contract in contracts:
         _collect_source_model(
             contract.model_name,
@@ -622,7 +719,7 @@ def render_pydantic_source(contracts: tuple[TypeContract, ...]) -> str:
     lines = _render_imports(
         context.imports,
         has_models=bool(context.models),
-        postponed=bool(context.forward_referenced),
+        postponed=bool(context.needs_rebuild),
     )
     for model in context.models:
         lines.extend(["", "", f"class {model.name}(BaseModel):"])
@@ -642,10 +739,10 @@ def render_pydantic_source(contracts: tuple[TypeContract, ...]) -> str:
 
 
 def _render_rebuilds(context: _SourceContext) -> list[str]:
-    """Resolve the forward references a cycle needs, once every class exists."""
-    if not context.forward_referenced:
+    """Resolve forward/cyclic references once every class exists."""
+    if not context.needs_rebuild:
         return []
-    names = [model.name for model in context.models if model.name in context.forward_referenced]
+    names = [model.name for model in context.models if model.name in context.needs_rebuild]
     return ["", "", *(f"{name}.model_rebuild()" for name in sorted(names))]
 
 

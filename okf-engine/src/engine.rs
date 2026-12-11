@@ -45,6 +45,15 @@ pub struct ConceptRecord {
     pub frontmatter_json: String,
     pub body: String,
 }
+
+impl ConceptRecord {
+    /// The concept's trimmed `type`, or `None` when empty.
+    pub fn typed_name(&self) -> Option<&str> {
+        let name = self.concept_type.trim();
+        (!name.is_empty()).then_some(name)
+    }
+}
+
 /// The two reserved documents OKF gives a fixed meaning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReservedFile {
@@ -88,6 +97,15 @@ impl LinkOrigin {
         }
     }
 }
+
+/// What a local Markdown link resolved to within the bundle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkTarget {
+    Missing,
+    NonConcept,
+    Concept(String),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LinkRecord {
     pub source_id: String,
@@ -95,6 +113,19 @@ pub struct LinkRecord {
     pub target_id: Option<String>,
     pub exists: bool,
     pub origin: LinkOrigin,
+}
+
+impl LinkRecord {
+    /// Classify the link's resolution target without inspecting raw fields.
+    pub fn target(&self) -> LinkTarget {
+        if !self.exists {
+            LinkTarget::Missing
+        } else if let Some(id) = &self.target_id {
+            LinkTarget::Concept(id.clone())
+        } else {
+            LinkTarget::NonConcept
+        }
+    }
 }
 /// How much a diagnostic matters: errors are normative, warnings are advice.
 /// Declared in the order diagnostics sort (`error` before `warning`).
@@ -492,44 +523,73 @@ fn level(value: HeadingLevel) -> u8 {
     }
 }
 pub fn markdown_facts(source: &str) -> Facts {
+    use std::ops::Range;
+
+    enum HeadingScan {
+        Outside,
+        Empty { level: u8 },
+        Span { level: u8, range: Range<usize> },
+    }
+
     let mut links = Vec::new();
     let mut headings = Vec::new();
-    let mut heading = None;
+    let mut scan = HeadingScan::Outside;
     for (event, range) in Parser::new(source).into_offset_iter() {
-        match &event {
-            Event::Start(Tag::Link { dest_url, .. }) => links.push(dest_url.to_string()),
+        if let Event::Start(Tag::Link { dest_url, .. }) = &event {
+            links.push(dest_url.to_string());
+        }
+        match event {
             Event::Start(Tag::Heading { level: value, .. }) => {
-                heading = Some((level(*value), None, 0))
+                scan = HeadingScan::Empty {
+                    level: level(value),
+                };
             }
             Event::End(TagEnd::Heading(_)) => {
-                if let Some((value, start, end)) = heading.take() {
-                    headings.push((
-                        value,
-                        start.map_or_else(String::new, |start| source[start..end].into()),
-                    ));
+                match std::mem::replace(&mut scan, HeadingScan::Outside) {
+                    HeadingScan::Outside => {}
+                    HeadingScan::Empty { level } => headings.push((level, String::new())),
+                    HeadingScan::Span { level, range } => {
+                        headings.push((level, source[range].to_owned()));
+                    }
                 }
             }
-            _ if heading.is_some() => {
-                if let Some((_, start, end)) = heading.as_mut() {
-                    *start = Some(start.map_or(range.start, |v: usize| v.min(range.start)));
-                    *end = (*end).max(range.end);
-                }
+            _ => {
+                scan = match scan {
+                    HeadingScan::Outside => HeadingScan::Outside,
+                    HeadingScan::Empty { level } => HeadingScan::Span { level, range },
+                    HeadingScan::Span { level, range: span } => HeadingScan::Span {
+                        level,
+                        range: span.start.min(range.start)..span.end.max(range.end),
+                    },
+                };
             }
-            _ => {}
         }
     }
     Facts { links, headings }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrontmatterSplit<'a> {
+    Absent,
+    Unclosed,
+    Present { frontmatter: &'a str, body: &'a str },
+}
+
 fn delimiter(line: &str) -> bool {
     let v = line.strip_suffix('\n').unwrap_or(line);
     let v = v.strip_suffix('\r').unwrap_or(v);
     v.starts_with("---") && v[3..].trim_matches([' ', '\t']).is_empty()
 }
-pub(crate) fn split_source(text: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_source(text: &str) -> FrontmatterSplit<'_> {
     let value = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let opening = value.find('\n')?;
+    if !value.starts_with("---") {
+        return FrontmatterSplit::Absent;
+    }
+    let Some(opening) = value.find('\n') else {
+        return FrontmatterSplit::Unclosed;
+    };
     if !delimiter(&value[..=opening]) {
-        return None;
+        return FrontmatterSplit::Unclosed;
     }
     let mut cursor = opening + 1;
     while cursor <= value.len() {
@@ -543,20 +603,31 @@ pub(crate) fn split_source(text: &str) -> Option<(&str, &str)> {
                     block -= 1;
                 }
             }
-            return Some((&value[opening + 1..block], &value[end..]));
+            return FrontmatterSplit::Present {
+                frontmatter: &value[opening + 1..block],
+                body: &value[end..],
+            };
         }
-        cursor = newline? + 1;
+        let Some(next) = newline else {
+            return FrontmatterSplit::Unclosed;
+        };
+        cursor = next + 1;
     }
-    None
+    FrontmatterSplit::Unclosed
 }
-type OptionalFrontmatter<'a> = (Option<Map<String, Value>>, &'a str);
-fn optional(text: &str) -> Result<OptionalFrontmatter<'_>, DocumentError> {
-    let v = text.strip_prefix('\u{feff}').unwrap_or(text);
-    if !v.starts_with("---") {
-        return Ok((None, v));
+type OptionalFrontmatter = (Option<Map<String, Value>>, String);
+fn optional(text: &str) -> Result<OptionalFrontmatter, DocumentError> {
+    let normalized = normalized_newlines(text);
+    let value = normalized
+        .strip_prefix('\u{feff}')
+        .unwrap_or(normalized.as_ref());
+    match split_source(value) {
+        FrontmatterSplit::Absent => Ok((None, value.to_owned())),
+        FrontmatterSplit::Unclosed => Err(DocumentError::UnclosedFrontmatter),
+        FrontmatterSplit::Present { frontmatter, body } => {
+            Ok((Some(parse_mapping(frontmatter)?), body.to_owned()))
+        }
     }
-    let (s, b) = split_source(v).ok_or(DocumentError::UnclosedFrontmatter)?;
-    Ok((Some(parse_mapping(s)?), b))
 }
 fn field(map: &Map<String, Value>, name: &str) -> Option<String> {
     map.get(name).and_then(Value::as_str).map(str::to_owned)
@@ -622,28 +693,32 @@ fn strict(frontmatter: &str) -> Result<Map<String, Value>, DocumentError> {
 /// spelling as a string, and a tag JSON cannot carry is an error.
 pub fn parse_text(text: &str, optional: bool) -> Result<ParsedText, DocumentError> {
     let normalized = normalized_newlines(text);
-    let value = normalized.strip_prefix('\u{feff}').unwrap_or(&normalized);
-    if optional && !value.starts_with("---") {
-        return Ok(ParsedText {
+    let value = normalized
+        .strip_prefix('\u{feff}')
+        .unwrap_or(normalized.as_ref());
+    match split_source(value) {
+        FrontmatterSplit::Absent if optional => Ok(ParsedText {
             frontmatter: None,
             body: value.to_owned(),
             source_digest: hash("sha256:", text),
             parsed_digest: None,
-        });
+        }),
+        FrontmatterSplit::Absent | FrontmatterSplit::Unclosed => Err(if optional {
+            DocumentError::UnclosedFrontmatter
+        } else {
+            DocumentError::NoFrontmatter
+        }),
+        FrontmatterSplit::Present { frontmatter, body } => {
+            let mapping = strict(frontmatter)?;
+            let (source_digest, parsed_digest) = digests(text, &mapping, body);
+            Ok(ParsedText {
+                frontmatter: Some(mapping),
+                body: body.to_owned(),
+                source_digest,
+                parsed_digest: Some(parsed_digest),
+            })
+        }
     }
-    let (frontmatter, body) = split_source(value).ok_or(if optional {
-        DocumentError::UnclosedFrontmatter
-    } else {
-        DocumentError::NoFrontmatter
-    })?;
-    let mapping = strict(frontmatter)?;
-    let (source_digest, parsed_digest) = digests(text, &mapping, body);
-    Ok(ParsedText {
-        frontmatter: Some(mapping),
-        body: body.to_owned(),
-        source_digest,
-        parsed_digest: Some(parsed_digest),
-    })
 }
 
 /// The source digest of exact text.
@@ -662,7 +737,9 @@ pub fn parsed_value_digest(frontmatter: &Map<String, Value>, body: &str) -> Stri
 /// One document's frontmatter mapping, or `None` when it has none that parses.
 pub fn frontmatter_of(text: &str) -> Option<Map<String, Value>> {
     let normalized = normalized_newlines(text);
-    let (frontmatter, _) = split_source(normalized.as_ref())?;
+    let FrontmatterSplit::Present { frontmatter, .. } = split_source(normalized.as_ref()) else {
+        return None;
+    };
     Some(parse_frontmatter(frontmatter).ok()?.mapping)
 }
 
@@ -671,7 +748,9 @@ pub fn frontmatter_of(text: &str) -> Option<Map<String, Value>> {
 /// document share it.
 pub fn parsed_digest(text: &str) -> Option<String> {
     let normalized = normalized_newlines(text);
-    let (frontmatter, body) = split_source(normalized.as_ref())?;
+    let FrontmatterSplit::Present { frontmatter, body } = split_source(normalized.as_ref()) else {
+        return None;
+    };
     let mapping = parse_frontmatter(frontmatter).ok()?.mapping;
     Some(digests(text, &mapping, body).1)
 }
@@ -703,7 +782,13 @@ pub(crate) fn concept_identity(
 
 fn parse_concept(path: String, text: &str) -> Result<Parsed, DocumentError> {
     let normalized = normalized_newlines(text);
-    let (s, b) = split_source(normalized.as_ref()).ok_or(DocumentError::NoFrontmatter)?;
+    let FrontmatterSplit::Present {
+        frontmatter: s,
+        body: b,
+    } = split_source(normalized.as_ref())
+    else {
+        return Err(DocumentError::NoFrontmatter);
+    };
     let Frontmatter {
         mapping: map,
         lossy_tags,
@@ -798,7 +883,7 @@ fn validate_reserved(
             return (record(text), vec![diagnostic]);
         }
     };
-    let facts = markdown_facts(body);
+    let facts = markdown_facts(&body);
     let mut ds = Vec::new();
     match kind {
         ReservedFile::Index => {
@@ -870,7 +955,6 @@ fn validate_reserved(
             }
         }
     }
-    let body = body.to_owned();
     (record(body), ds)
 }
 /// A concept's links, awaiting resolution once every concept is known.
@@ -1249,5 +1333,92 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn markdown_facts_records_links_inside_headings_and_full_heading_spans() {
+        let facts = markdown_facts("# Before [Target](target.md) After\n\n## [Only](only.md)\n");
+        assert_eq!(facts.links, ["target.md", "only.md"]);
+        assert_eq!(
+            facts.headings,
+            [
+                (1, "Before [Target](target.md) After".to_owned()),
+                (2, "[Only](only.md)".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn frontmatter_split_and_parse_text_normalize_crlf_consistently() {
+        assert_eq!(split_source("Plain text"), FrontmatterSplit::Absent);
+        assert_eq!(
+            split_source("---\r\ntype: Note\r\nunclosed"),
+            FrontmatterSplit::Unclosed
+        );
+        assert_eq!(
+            split_source("\u{feff}---\r\ntype: Note\r\n---\r\nBody\r\n"),
+            FrontmatterSplit::Present {
+                frontmatter: "type: Note",
+                body: "Body\r\n",
+            }
+        );
+
+        let optional_doc = parse_text("Line 1\r\nLine 2\r\n", true).unwrap();
+        assert_eq!(optional_doc.frontmatter, None);
+        assert_eq!(optional_doc.body, "Line 1\nLine 2\n");
+        assert_eq!(optional_doc.parsed_digest, None);
+
+        assert!(matches!(
+            parse_text("---\r\ntype: Note\r\n", true),
+            Err(DocumentError::UnclosedFrontmatter)
+        ));
+        assert!(matches!(
+            parse_text("Plain text", false),
+            Err(DocumentError::NoFrontmatter)
+        ));
+    }
+
+    #[test]
+    fn link_target_and_concept_typed_name_classify_records() {
+        let missing = LinkRecord {
+            source_id: "a".into(),
+            raw_target: "missing.md".into(),
+            target_id: None,
+            exists: false,
+            origin: LinkOrigin::Body,
+        };
+        let non_concept = LinkRecord {
+            source_id: "a".into(),
+            raw_target: "asset.png".into(),
+            target_id: None,
+            exists: true,
+            origin: LinkOrigin::Body,
+        };
+        let concept_link = LinkRecord {
+            source_id: "a".into(),
+            raw_target: "b.md".into(),
+            target_id: Some("b".into()),
+            exists: true,
+            origin: LinkOrigin::Body,
+        };
+        assert_eq!(missing.target(), LinkTarget::Missing);
+        assert_eq!(non_concept.target(), LinkTarget::NonConcept);
+        assert_eq!(concept_link.target(), LinkTarget::Concept("b".into()));
+
+        let mut concept = ConceptRecord {
+            concept_id: "a".into(),
+            logical_key: "a".into(),
+            path: "a.md".into(),
+            concept_type: "  Note  ".into(),
+            title: None,
+            description: None,
+            source_digest: "s".into(),
+            parsed_digest: "p".into(),
+            frontmatter_json: "{}".into(),
+            body: String::new(),
+        };
+        assert_eq!(concept.typed_name(), Some("Note"));
+        concept.concept_type = "   ".into();
+        assert_eq!(concept.typed_name(), None);
     }
 }

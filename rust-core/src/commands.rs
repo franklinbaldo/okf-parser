@@ -3,38 +3,41 @@
 //! Each returns a typed report; the CLI renders it as sorted, indented JSON
 //! and MCP as structured content.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::{fmt, io};
 
 use okf_db::apply::{plan_apply, sugar_sql};
 use okf_db::export::{ExportError, ExportOptions, ExportReport, export_bundle};
-use okf_db::import::{ImportError, ImportReport, ImportRequest, import_source};
-use okf_db::infer::{InferError, scaffold_starter_schemas};
+use okf_db::import::{ImportError, ImportOutcome, TypedImportRequest, import_typed};
+use okf_db::infer::{InferError, StarterSchemaPlan, commit_starter_schemas, plan_starter_schemas};
 use okf_db::query::{QueryError, QueryOptions, QueryResult, query_bundle};
 use okf_db::relational::{RelationalSchemaError, load_relational_schema, validate_relations};
 use okf_db::schema::{
-    RefsMode, SchemaError, SchemaOptions, ZodImport, build_contracts, render_graphql,
-    render_json_schema, render_zod,
+    Contract, GraphqlSdl, RefsMode, SchemaError, SchemaOptions, ZodImport, build_contracts,
+    render_graphql, render_json_schema, render_zod,
 };
 use okf_engine::check::{
-    self, CheckError, CheckReport, Inventory, READ_CONCURRENCY, SpecRules, check_loaded,
+    self, CheckError, CheckReport, Inventory, READ_CONCURRENCY, SpecPolicy, SpecRules,
+    check_loaded_with_policy,
 };
 use okf_engine::format::{FormatReport, FormatTreeError, Skipped, format_tree};
 use okf_engine::search::{SearchError, SearchOutput, SearchRequest};
 use okf_engine::specs::{
-    Scaffold, SpecTemplate, SpecTemplateError, commit_scaffold, plan_scaffold,
+    Scaffold, ScaffoldPlan, SpecTemplate, SpecTemplateError, commit_scaffold, plan_scaffold,
 };
 use okf_engine::write::{
     ApplyOutcome, ApplyReport, ApplyRequest, ValidationItem, WriteError, apply_commit,
     planning_snapshot,
 };
 use okf_engine::{ConceptGraph, GraphSummary, LoadError, Severity, load_bundle};
+use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Why `check` could not produce a report.
 #[derive(Debug)]
 pub enum CheckFailure {
+    NormativeRequiresSpec,
     Check(CheckError),
     Relational(RelationalSchemaError),
 }
@@ -42,6 +45,9 @@ pub enum CheckFailure {
 impl fmt::Display for CheckFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NormativeRequiresSpec => {
+                f.write_str("normative_spec requires require_spec to be set")
+            }
             Self::Check(error) => error.fmt(f),
             Self::Relational(error) => error.fmt(f),
         }
@@ -51,6 +57,7 @@ impl fmt::Display for CheckFailure {
 impl std::error::Error for CheckFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::NormativeRequiresSpec => None,
             Self::Check(error) => Some(error),
             Self::Relational(error) => Some(error),
         }
@@ -78,31 +85,29 @@ pub fn check(
     exclude: &[String],
     options: CheckOptions<'_>,
 ) -> Result<CheckReport, CheckFailure> {
-    let Some(relational) = options.relational_schema else {
-        let rules = SpecRules {
-            require_spec: options.require_spec,
-            normative: options.normative_spec,
-        };
-        return Ok(check::check(path, exclude, rules, options.classify)?);
-    };
-    let template = options
-        .require_spec
-        .map(SpecTemplate::new)
-        .transpose()
-        .map_err(CheckError::from)?;
+    if options.normative_spec && options.require_spec.is_none() {
+        return Err(CheckFailure::NormativeRequiresSpec);
+    }
+    let policy = SpecPolicy::from_rules(SpecRules {
+        require_spec: options.require_spec,
+        normative: options.normative_spec,
+    })
+    .map_err(CheckError::from)?;
     let data = load_bundle(path, exclude, READ_CONCURRENCY).map_err(CheckError::from)?;
-    let mut report = check_loaded(&data, template, options.normative_spec, options.classify)
-        .map_err(CheckError::from)?;
-    let schema = load_relational_schema(&Path::new(&data.root).join(relational))
-        .map_err(CheckFailure::Relational)?;
-    report
-        .diagnostics
-        .extend(validate_relations(&data, &schema));
-    check::order(&mut report.diagnostics);
-    report.conformant = !report
-        .diagnostics
-        .iter()
-        .any(|item| item.severity == Severity::Error);
+    let mut report =
+        check_loaded_with_policy(&data, policy, options.classify).map_err(CheckError::from)?;
+    if let Some(relational) = options.relational_schema {
+        let schema = load_relational_schema(&Path::new(&data.root).join(relational))
+            .map_err(CheckFailure::Relational)?;
+        report
+            .diagnostics
+            .extend(validate_relations(&data, &schema));
+        check::order(&mut report.diagnostics);
+        report.conformant = !report
+            .diagnostics
+            .iter()
+            .any(|item| item.severity == Severity::Error);
+    }
     Ok(report)
 }
 
@@ -159,46 +164,97 @@ impl std::error::Error for InitError {
     }
 }
 
-/// `init`: `{"specs": ...}`, plus `"schemas"` with `--infer-schema`.
-#[derive(Debug, Serialize)]
-pub struct InitReport {
-    pub specs: Scaffold,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub schemas: Option<Scaffold>,
+/// Outcome of `init`: `{"specs": ...}`, plus `"schemas"` with `--infer-schema`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InitOutcome {
+    Blocked {
+        specs: Scaffold,
+        schemas: Option<Scaffold>,
+    },
+    Previewed {
+        specs: Scaffold,
+        schemas: Option<Scaffold>,
+    },
+    Written {
+        specs: Scaffold,
+        schemas: Option<Scaffold>,
+    },
 }
 
-impl InitReport {
-    /// Whether a derived-path collision blocked part of the scaffold.
-    pub fn collided(&self) -> bool {
-        !self.specs.collisions.is_empty()
-            || self
-                .schemas
-                .as_ref()
-                .is_some_and(|schemas| !schemas.collisions.is_empty())
+impl InitOutcome {
+    pub const fn parts(&self) -> (&Scaffold, Option<&Scaffold>) {
+        match self {
+            Self::Blocked { specs, schemas }
+            | Self::Previewed { specs, schemas }
+            | Self::Written { specs, schemas } => (specs, schemas.as_ref()),
+        }
+    }
+
+    /// Whether a derived-path collision blocked the scaffold.
+    pub const fn collided(&self) -> bool {
+        matches!(self, Self::Blocked { .. })
+    }
+}
+
+impl Serialize for InitOutcome {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let (specs, schemas) = self.parts();
+        let len = 1 + usize::from(schemas.is_some());
+        let mut state = serializer.serialize_struct("InitOutcome", len)?;
+        state.serialize_field("specs", specs)?;
+        if let Some(schemas) = schemas {
+            state.serialize_field("schemas", schemas)?;
+        }
+        state.end()
     }
 }
 
 /// Plan, or with `write` create, a stub for every type in use lacking a
 /// spec and, with `infer_schema`, a starter `.schema.sql` for every type
-/// lacking a declaration. Both read one load of the bundle.
+/// lacking a declaration. Both read one load of the bundle and check both
+/// collision lists before writing either.
 pub fn init(
     path: &Path,
     exclude: &[String],
     spec_template: &str,
     write: bool,
     infer_schema: bool,
-) -> Result<InitReport, InitError> {
+) -> Result<InitOutcome, InitError> {
     let template = SpecTemplate::new(spec_template).map_err(InitError::SpecTemplate)?;
     let data = load_bundle(path, exclude, READ_CONCURRENCY).map_err(InitError::Load)?;
     let root = Path::new(&data.root);
     let types = data.concepts.iter().map(|c| c.concept_type.as_str());
-    let plan = plan_scaffold(root, types, template);
-    let schemas = infer_schema
-        .then(|| scaffold_starter_schemas(&data, template, write))
+    let specs_plan = plan_scaffold(root, types, template);
+    let schemas_plan = infer_schema
+        .then(|| plan_starter_schemas(&data, template))
         .transpose()
         .map_err(InitError::Infer)?;
-    let specs = commit_scaffold(root, plan, write).map_err(InitError::Io)?;
-    Ok(InitReport { specs, schemas })
+    let blocked = matches!(&specs_plan, ScaffoldPlan::Blocked(c) if !c.is_empty())
+        || matches!(&schemas_plan, Some(StarterSchemaPlan::Blocked(c)) if !c.is_empty());
+    let commit_write = write && !blocked;
+    let specs = commit_scaffold(root, specs_plan, commit_write).map_err(InitError::Io)?;
+    let schemas = match schemas_plan {
+        Some(plan) => match commit_starter_schemas(root, plan, commit_write) {
+            Ok(scaffold) => Some(scaffold),
+            Err(error) => {
+                for relative in &specs.created {
+                    let _ = std::fs::remove_file(root.join(relative));
+                }
+                return Err(InitError::Infer(error));
+            }
+        },
+        None => None,
+    };
+    Ok(if blocked {
+        InitOutcome::Blocked { specs, schemas }
+    } else if commit_write {
+        InitOutcome::Written { specs, schemas }
+    } else {
+        InitOutcome::Previewed { specs, schemas }
+    })
 }
 
 /// What `okf-parser duckdb` answers. Refusing to replace existing tables is
@@ -275,7 +331,106 @@ pub fn sql(
     query_bundle(&data, query, options).map_err(SqlError::Query)
 }
 
-/// What `apply` should do: `sql`, or the `type`/`field`/`from`/`to` shorthand
+/// The mutation requested of `apply`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApplySpec {
+    Sql(String),
+    ReplaceField {
+        type_name: String,
+        field: String,
+        from: String,
+        to: String,
+    },
+}
+
+impl ApplySpec {
+    pub fn from_parts(
+        sql: Option<String>,
+        type_name: Option<String>,
+        field: Option<String>,
+        from: Option<String>,
+        to: Option<String>,
+    ) -> Result<Self, ApplyFailure> {
+        match (sql, type_name, field, from, to) {
+            (Some(sql), None, None, None, None) => {
+                if sql.trim().is_empty() {
+                    return Err(ApplyFailure::Request("sql must not be empty"));
+                }
+                Ok(Self::Sql(sql))
+            }
+            (Some(_), ..) => Err(ApplyFailure::Request(
+                "cannot specify both sql and type/field/from/to shorthand",
+            )),
+            (None, Some(type_name), Some(field), Some(from), Some(to)) => {
+                if type_name.trim().is_empty() {
+                    return Err(ApplyFailure::Request("type must not be empty"));
+                }
+                if field.trim().is_empty() {
+                    return Err(ApplyFailure::Request("field must not be empty"));
+                }
+                Ok(Self::ReplaceField {
+                    type_name,
+                    field,
+                    from,
+                    to,
+                })
+            }
+            (None, ..) => Err(ApplyFailure::Request(
+                "either --sql, or --type/--field/--from/--to together, are required",
+            )),
+        }
+    }
+
+    pub fn into_sql(self) -> String {
+        match self {
+            Self::Sql(sql) => sql,
+            Self::ReplaceField {
+                type_name,
+                field,
+                from,
+                to,
+            } => sugar_sql(&type_name, &field, &from, &to),
+        }
+    }
+}
+
+/// Whether `apply` only previews or commits changes to disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteMode {
+    Preview,
+    Commit {
+        expected_preview_token: Option<String>,
+    },
+}
+
+impl WriteMode {
+    pub fn from_parts(
+        write: bool,
+        expected_preview_token: Option<String>,
+    ) -> Result<Self, ApplyFailure> {
+        match (write, expected_preview_token) {
+            (false, Some(_)) => Err(ApplyFailure::Request(
+                "expected_preview_token requires write=true",
+            )),
+            (false, None) => Ok(Self::Preview),
+            (true, expected_preview_token) => Ok(Self::Commit {
+                expected_preview_token,
+            }),
+        }
+    }
+}
+
+/// Validated `apply` request ready for execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedApplyRequest {
+    pub path: PathBuf,
+    pub spec: ApplySpec,
+    pub exclude: Vec<String>,
+    pub spec_template: Option<String>,
+    pub mode: WriteMode,
+}
+
+/// Wire input for `__apply`: `sql`, or the `type`/`field`/`from`/`to` shorthand
 /// for one `UPDATE`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -299,6 +454,28 @@ pub struct ApplyInput {
     pub write: bool,
     #[serde(default)]
     pub expected_preview_token: Option<String>,
+}
+
+impl TryFrom<ApplyInput> for TypedApplyRequest {
+    type Error = ApplyFailure;
+
+    fn try_from(input: ApplyInput) -> Result<Self, Self::Error> {
+        let spec = ApplySpec::from_parts(
+            input.sql,
+            input.type_name,
+            input.field,
+            input.from_value,
+            input.to,
+        )?;
+        let mode = WriteMode::from_parts(input.write, input.expected_preview_token)?;
+        Ok(Self {
+            path: input.path,
+            spec,
+            exclude: input.exclude,
+            spec_template: input.spec_template,
+            mode,
+        })
+    }
 }
 
 /// Why `apply` could not even try.
@@ -326,116 +503,213 @@ impl std::error::Error for ApplyFailure {
     }
 }
 
-/// The JSON shape `apply` has always answered. A plan the script could not
-/// produce, or a commit the engine refused, is an answer with `error`.
-#[derive(Debug, Default, Serialize, PartialEq, Eq)]
-pub struct ApplyResult {
-    changed_paths: Vec<String>,
-    skipped_paths: Vec<String>,
-    succeeded: bool,
-    written: bool,
-    validation: Vec<ValidationItem>,
-    conflict_paths: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    preview_token: Option<String>,
+/// Typed `apply` answer serializing to the exact v1 JSON wire shape. A plan
+/// the script could not produce, or a commit the engine refused, is an answer
+/// with `error`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ApplyAnswer {
+    PlanFailed { error: String },
+    Executed(ApplyReport),
 }
 
-impl ApplyResult {
-    fn failed(error: String) -> Self {
-        Self {
-            error: Some(error),
-            ..Self::default()
-        }
-    }
-
-    pub fn succeeded(&self) -> bool {
-        self.succeeded
+impl ApplyAnswer {
+    pub const fn succeeded(&self) -> bool {
+        matches!(
+            self,
+            Self::Executed(ApplyReport {
+                outcome: ApplyOutcome::Unchanged
+                    | ApplyOutcome::Previewed(_)
+                    | ApplyOutcome::Written(_),
+                ..
+            })
+        )
     }
 }
 
-impl From<ApplyReport> for ApplyResult {
+impl From<ApplyReport> for ApplyAnswer {
     fn from(report: ApplyReport) -> Self {
-        let refused = |error: &str| Self::failed(error.to_owned());
-        let mut result = match report.outcome {
-            ApplyOutcome::Unchanged => Self::default(),
-            ApplyOutcome::Replanned => refused("the bundle changed while apply was planning it"),
-            ApplyOutcome::Lossy(paths) => Self {
-                skipped_paths: paths,
-                ..refused("one or more matched documents cannot round-trip losslessly")
-            },
-            ApplyOutcome::TokenMismatch(paths) => Self {
-                changed_paths: paths.clone(),
-                conflict_paths: paths,
-                ..refused("apply candidate no longer matches the reviewed preview")
-            },
-            ApplyOutcome::Previewed(paths) => Self {
-                changed_paths: paths,
-                ..Self::default()
-            },
-            ApplyOutcome::Written(paths) => Self {
-                changed_paths: paths,
-                written: true,
-                ..Self::default()
-            },
-            ApplyOutcome::Invalid(items) => Self {
-                validation: items,
-                ..refused("candidate bundle introduces new normative diagnostics")
-            },
-            ApplyOutcome::Conflict(paths) => Self {
-                conflict_paths: paths,
-                ..refused("the bundle changed since apply validated it")
-            },
+        Self::Executed(report)
+    }
+}
+
+impl Serialize for ApplyAnswer {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let empty_paths: &[String] = &[];
+        let empty_validation: &[ValidationItem] = &[];
+        let (
+            changed_paths,
+            skipped_paths,
+            succeeded,
+            written,
+            validation,
+            conflict_paths,
+            error,
+            preview_token,
+        ): (
+            &[String],
+            &[String],
+            bool,
+            bool,
+            &[ValidationItem],
+            &[String],
+            Option<&str>,
+            Option<&str>,
+        ) = match self {
+            Self::PlanFailed { error } => (
+                empty_paths,
+                empty_paths,
+                false,
+                false,
+                empty_validation,
+                empty_paths,
+                Some(error.as_str()),
+                None,
+            ),
+            Self::Executed(report) => {
+                let token = report.preview_token.as_deref();
+                match &report.outcome {
+                    ApplyOutcome::Unchanged => (
+                        empty_paths,
+                        empty_paths,
+                        true,
+                        false,
+                        empty_validation,
+                        empty_paths,
+                        None,
+                        token,
+                    ),
+                    ApplyOutcome::Replanned => (
+                        empty_paths,
+                        empty_paths,
+                        false,
+                        false,
+                        empty_validation,
+                        empty_paths,
+                        Some("the bundle changed while apply was planning it"),
+                        token,
+                    ),
+                    ApplyOutcome::Lossy(paths) => (
+                        empty_paths,
+                        paths.as_slice(),
+                        false,
+                        false,
+                        empty_validation,
+                        empty_paths,
+                        Some("one or more matched documents cannot round-trip losslessly"),
+                        token,
+                    ),
+                    ApplyOutcome::TokenMismatch(paths) => (
+                        paths.as_slice(),
+                        empty_paths,
+                        false,
+                        false,
+                        empty_validation,
+                        paths.as_slice(),
+                        Some("apply candidate no longer matches the reviewed preview"),
+                        token,
+                    ),
+                    ApplyOutcome::Previewed(paths) => (
+                        paths.as_slice(),
+                        empty_paths,
+                        true,
+                        false,
+                        empty_validation,
+                        empty_paths,
+                        None,
+                        token,
+                    ),
+                    ApplyOutcome::Written(paths) => (
+                        paths.as_slice(),
+                        empty_paths,
+                        true,
+                        true,
+                        empty_validation,
+                        empty_paths,
+                        None,
+                        token,
+                    ),
+                    ApplyOutcome::Invalid(items) => (
+                        empty_paths,
+                        empty_paths,
+                        false,
+                        false,
+                        items.as_slice(),
+                        empty_paths,
+                        Some("candidate bundle introduces new normative diagnostics"),
+                        token,
+                    ),
+                    ApplyOutcome::Conflict(paths) => (
+                        empty_paths,
+                        empty_paths,
+                        false,
+                        false,
+                        empty_validation,
+                        paths.as_slice(),
+                        Some("the bundle changed since apply validated it"),
+                        token,
+                    ),
+                }
+            }
         };
-        result.succeeded = result.error.is_none();
-        result.preview_token = report.preview_token;
-        result
+
+        let len = 6 + usize::from(error.is_some()) + usize::from(preview_token.is_some());
+        let mut state = serializer.serialize_struct("ApplyAnswer", len)?;
+        state.serialize_field("changed_paths", changed_paths)?;
+        state.serialize_field("skipped_paths", skipped_paths)?;
+        state.serialize_field("succeeded", &succeeded)?;
+        state.serialize_field("written", &written)?;
+        state.serialize_field("validation", validation)?;
+        state.serialize_field("conflict_paths", conflict_paths)?;
+        if let Some(error) = error {
+            state.serialize_field("error", error)?;
+        }
+        if let Some(preview_token) = preview_token {
+            state.serialize_field("preview_token", preview_token)?;
+        }
+        state.end()
     }
 }
 
 /// `okf-parser apply`: run the script over a snapshot of the bundle, read the
 /// changes back from the final tables, and preview or commit them.
-pub fn apply(input: &ApplyInput) -> Result<ApplyResult, ApplyFailure> {
-    let sql = match (
-        &input.sql,
-        &input.type_name,
-        &input.field,
-        &input.from_value,
-        &input.to,
-    ) {
-        (Some(sql), ..) => sql.clone(),
-        (None, Some(type_name), Some(field), Some(from), Some(to)) => {
-            sugar_sql(type_name, field, from, to)
-        }
-        _ => {
-            return Err(ApplyFailure::Request(
-                "either --sql, or --type/--field/--from/--to together, are required",
-            ));
-        }
-    };
-    let snapshot = planning_snapshot(&input.path, &input.exclude).map_err(ApplyFailure::Write)?;
+pub fn apply(request: TypedApplyRequest) -> Result<ApplyAnswer, ApplyFailure> {
+    let sql = request.spec.into_sql();
+    let snapshot =
+        planning_snapshot(&request.path, &request.exclude).map_err(ApplyFailure::Write)?;
     let changes = match plan_apply(
         Path::new(&snapshot.root),
         &snapshot.concepts,
         &sql,
-        input.spec_template.as_deref(),
+        request.spec_template.as_deref(),
     ) {
         Ok(changes) => changes,
-        Err(error) => return Ok(ApplyResult::failed(error.to_string())),
+        Err(error) => {
+            return Ok(ApplyAnswer::PlanFailed {
+                error: error.to_string(),
+            });
+        }
+    };
+    let (write, expected_preview_token) = match request.mode {
+        WriteMode::Preview => (false, None),
+        WriteMode::Commit {
+            expected_preview_token,
+        } => (true, expected_preview_token),
     };
     let request = ApplyRequest {
-        path: input.path.clone(),
-        exclude: input.exclude.clone(),
-        spec_template: input.spec_template.clone(),
+        path: request.path,
+        exclude: request.exclude,
+        spec_template: request.spec_template,
         sql,
         snapshot_digest: snapshot.digest,
         changes,
-        expected_preview_token: input.expected_preview_token.clone(),
-        write: input.write,
+        expected_preview_token,
+        write,
     };
     apply_commit(&request)
-        .map(ApplyResult::from)
+        .map(ApplyAnswer::from)
         .map_err(ApplyFailure::Write)
 }
 
@@ -458,32 +732,117 @@ pub fn sorted(value: Value) -> Value {
     }
 }
 
+/// What formatting found and did; `clean`, `succeeded`, and `written` are
+/// derived from this state during serialization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormatOutcome {
+    CheckedClean,
+    CheckedNeedsFormat {
+        changed_paths: Vec<String>,
+        skipped: Vec<Skipped>,
+    },
+    Written {
+        changed_paths: Vec<String>,
+    },
+    WriteSkipped {
+        changed_paths: Vec<String>,
+        skipped: Vec<Skipped>,
+    },
+}
+
 /// `okf-parser format`: what the formatter found and did, with its verdicts.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormatAnswer {
-    markdown_count: usize,
-    clean: bool,
-    changed_paths: Vec<String>,
-    skipped: Vec<Skipped>,
-    succeeded: bool,
-    written: bool,
+    pub markdown_count: usize,
+    pub outcome: FormatOutcome,
 }
 
 impl FormatAnswer {
     pub const fn succeeded(&self) -> bool {
-        self.succeeded
+        matches!(
+            self.outcome,
+            FormatOutcome::CheckedClean | FormatOutcome::Written { .. }
+        )
+    }
+}
+
+impl Serialize for FormatAnswer {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let empty_paths: &[String] = &[];
+        let empty_skipped: &[Skipped] = &[];
+        let (clean, changed_paths, skipped, succeeded, written): (
+            bool,
+            &[String],
+            &[Skipped],
+            bool,
+            bool,
+        ) = match &self.outcome {
+            FormatOutcome::CheckedClean => (true, empty_paths, empty_skipped, true, false),
+            FormatOutcome::CheckedNeedsFormat {
+                changed_paths,
+                skipped,
+            } => (
+                false,
+                changed_paths.as_slice(),
+                skipped.as_slice(),
+                false,
+                false,
+            ),
+            FormatOutcome::Written { changed_paths } => (
+                changed_paths.is_empty(),
+                changed_paths.as_slice(),
+                empty_skipped,
+                true,
+                true,
+            ),
+            FormatOutcome::WriteSkipped {
+                changed_paths,
+                skipped,
+            } => (
+                false,
+                changed_paths.as_slice(),
+                skipped.as_slice(),
+                false,
+                true,
+            ),
+        };
+        let mut state = serializer.serialize_struct("FormatAnswer", 6)?;
+        state.serialize_field("markdown_count", &self.markdown_count)?;
+        state.serialize_field("clean", &clean)?;
+        state.serialize_field("changed_paths", changed_paths)?;
+        state.serialize_field("skipped", skipped)?;
+        state.serialize_field("succeeded", &succeeded)?;
+        state.serialize_field("written", &written)?;
+        state.end()
     }
 }
 
 impl From<FormatReport> for FormatAnswer {
     fn from(report: FormatReport) -> Self {
+        let outcome = match (
+            report.written,
+            report.changed_paths.is_empty(),
+            report.skipped.is_empty(),
+        ) {
+            (false, true, true) => FormatOutcome::CheckedClean,
+            (false, ..) => FormatOutcome::CheckedNeedsFormat {
+                changed_paths: report.changed_paths,
+                skipped: report.skipped,
+            },
+            (true, _, true) => FormatOutcome::Written {
+                changed_paths: report.changed_paths,
+            },
+            (true, _, false) => FormatOutcome::WriteSkipped {
+                changed_paths: report.changed_paths,
+                skipped: report.skipped,
+            },
+        };
         Self {
-            clean: report.clean(),
-            succeeded: report.succeeded(),
             markdown_count: report.markdown_count,
-            changed_paths: report.changed_paths,
-            skipped: report.skipped,
-            written: report.written,
+            outcome,
         }
     }
 }
@@ -497,9 +856,17 @@ pub fn format(
     format_tree(path, exclude, write).map(FormatAnswer::from)
 }
 
-/// `okf-parser import`: plan, and with `write` perform, one import.
-pub fn import(request: &ImportRequest<'_>) -> Result<ImportReport, ImportError> {
-    import_source(request)
+/// `okf-parser import`: plan, and with `write` perform, one typed import.
+pub fn import(request: &TypedImportRequest<'_>) -> Result<ImportOutcome, ImportError> {
+    import_typed(request)
+}
+
+/// Whether an import outcome is blocked by duplicate ids or conflicts.
+pub const fn import_blocked(outcome: &ImportOutcome) -> bool {
+    matches!(
+        outcome,
+        ImportOutcome::BlockedDuplicates { .. } | ImportOutcome::BlockedConflicts { .. }
+    )
 }
 
 /// What `okf-parser schema` renders.
@@ -513,11 +880,87 @@ pub enum SchemaFormat {
     Graphql,
 }
 
-/// A rendered schema: JSON Schema is a document, the rest are source text.
+/// Validated target of a `schema` invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemaRequestTarget {
+    Contracts,
+    Json,
+    Zod { zod_import: ZodImport },
+    Pydantic,
+    Graphql,
+}
+
+impl SchemaRequestTarget {
+    pub fn from_parts(
+        format: SchemaFormat,
+        zod_import: Option<ZodImport>,
+        options: &SchemaOptions,
+    ) -> Result<Self, SchemaFailure> {
+        if options.refs == RefsMode::Embed && options.relational_schema.is_none() {
+            return Err(SchemaFailure::Schema(SchemaError::Export(
+                "--refs=embed needs a relational schema to know what to embed".to_owned(),
+            )));
+        }
+        if format == SchemaFormat::Graphql {
+            if options.relational_schema.is_some() {
+                return Err(SchemaFailure::Schema(SchemaError::Export(
+                    "GraphQL schema export does not accept --relational-schema".to_owned(),
+                )));
+            }
+            if options.refs == RefsMode::Embed {
+                return Err(SchemaFailure::Schema(SchemaError::Export(
+                    "GraphQL schema export does not accept --refs=embed".to_owned(),
+                )));
+            }
+        }
+        if format != SchemaFormat::Zod && zod_import.is_some() {
+            return Err(SchemaFailure::Schema(SchemaError::Export(
+                "--zod-import is only valid for Zod schema output".to_owned(),
+            )));
+        }
+        Ok(match format {
+            SchemaFormat::Json => Self::Json,
+            SchemaFormat::Zod => Self::Zod {
+                zod_import: zod_import.unwrap_or_default(),
+            },
+            SchemaFormat::Pydantic => Self::Pydantic,
+            SchemaFormat::Graphql => Self::Graphql,
+        })
+    }
+
+    pub fn validate_options(self, options: &SchemaOptions) -> Result<(), SchemaFailure> {
+        if options.refs == RefsMode::Embed && options.relational_schema.is_none() {
+            return Err(SchemaFailure::Schema(SchemaError::Export(
+                "--refs=embed needs a relational schema to know what to embed".to_owned(),
+            )));
+        }
+        if matches!(self, Self::Graphql) {
+            if options.relational_schema.is_some() {
+                return Err(SchemaFailure::Schema(SchemaError::Export(
+                    "GraphQL schema export does not accept --relational-schema".to_owned(),
+                )));
+            }
+            if options.refs == RefsMode::Embed {
+                return Err(SchemaFailure::Schema(SchemaError::Export(
+                    "GraphQL schema export does not accept --refs=embed".to_owned(),
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A rendered schema across all schema targets.
 #[derive(Debug)]
 pub enum SchemaAnswer {
+    Contracts(Vec<Contract>),
     Json(Value),
-    Text(String),
+    Zod(String),
+    Pydantic(String),
+    Graphql {
+        sdl: GraphqlSdl,
+        contracts: Vec<Contract>,
+    },
 }
 
 /// Why no schema was rendered.
@@ -546,29 +989,18 @@ impl std::error::Error for SchemaFailure {
     }
 }
 
-/// `okf-parser schema`: the bundle's contracts in one format. GraphQL keeps
-/// its own shape, so it reads no relational schema.
-pub fn schema(
+/// `okf-parser schema`: the bundle's contracts in one validated target.
+pub fn schema_target(
     path: &Path,
-    format: SchemaFormat,
+    target: SchemaRequestTarget,
     options: &SchemaOptions,
-    zod_import: ZodImport,
 ) -> Result<SchemaAnswer, SchemaFailure> {
+    target.validate_options(options)?;
     let failed = SchemaFailure::Schema;
-    let graphql_options;
-    let options = if format == SchemaFormat::Graphql {
-        graphql_options = SchemaOptions {
-            relational_schema: None,
-            refs: RefsMode::Key,
-            ..options.clone()
-        };
-        &graphql_options
-    } else {
-        options
-    };
     let contracts = build_contracts(path, options).map_err(failed)?;
-    Ok(match format {
-        SchemaFormat::Json => {
+    Ok(match target {
+        SchemaRequestTarget::Contracts => SchemaAnswer::Contracts(contracts),
+        SchemaRequestTarget::Json => {
             let root = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
             SchemaAnswer::Json(render_json_schema(
                 &root.display().to_string(),
@@ -577,20 +1009,32 @@ pub fn schema(
                 &options.casts,
             ))
         }
-        SchemaFormat::Zod => {
-            SchemaAnswer::Text(render_zod(&contracts, zod_import).map_err(failed)?)
+        SchemaRequestTarget::Zod { zod_import } => {
+            SchemaAnswer::Zod(render_zod(&contracts, zod_import).map_err(failed)?)
         }
-        SchemaFormat::Graphql => {
-            SchemaAnswer::Text(render_graphql(&contracts).map_err(failed)?.sdl)
+        SchemaRequestTarget::Graphql => {
+            let sdl = render_graphql(&contracts).map_err(failed)?;
+            SchemaAnswer::Graphql { sdl, contracts }
         }
-        SchemaFormat::Pydantic => {
+        SchemaRequestTarget::Pydantic => {
             let contracts = serde_json::to_value(&contracts)
                 .map_err(|error| SchemaFailure::Python(io::Error::other(error.to_string())))?;
-            SchemaAnswer::Text(
+            SchemaAnswer::Pydantic(
                 crate::python::render_pydantic(&contracts).map_err(SchemaFailure::Python)?,
             )
         }
     })
+}
+
+/// `okf-parser schema`: convenience wrapper accepting a `SchemaFormat`.
+pub fn schema(
+    path: &Path,
+    format: SchemaFormat,
+    options: &SchemaOptions,
+    zod_import: Option<ZodImport>,
+) -> Result<SchemaAnswer, SchemaFailure> {
+    let target = SchemaRequestTarget::from_parts(format, zod_import, options)?;
+    schema_target(path, target, options)
 }
 
 /// Why `search` found nothing to answer.
@@ -638,6 +1082,31 @@ pub fn render(report: &impl Serialize) -> serde_json::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "okf-commands-{name}-{}-{unique}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn rendering_sorts_keys_at_every_level() {
@@ -646,5 +1115,186 @@ mod tests {
             render(&report).unwrap(),
             "{\n  \"a\": \"é\",\n  \"b\": [\n    {\n      \"a\": 2,\n      \"z\": 1\n    }\n  ]\n}\n"
         );
+    }
+
+    #[test]
+    fn init_write_infer_schema_with_collision_writes_zero_files() {
+        let dir = TempDir::new("init-collision");
+        std::fs::write(
+            dir.0.join("a.md"),
+            "---\ntype: Revisao Ciencia\ncount: \"1\"\n---\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.0.join("b.md"),
+            "---\ntype: Revisão Ciência\ncount: \"2\"\n---\n",
+        )
+        .unwrap();
+        std::fs::write(dir.0.join("c.md"), "---\ntype: Note\ncount: \"3\"\n---\n").unwrap();
+
+        let outcome = init(&dir.0, &[], "docs/{slug}.md", true, true).unwrap();
+        assert!(outcome.collided());
+        let (specs, schemas) = outcome.parts();
+        let schemas = schemas.expect("infer_schema=true produces schemas scaffold");
+        assert!(!specs.collisions.is_empty());
+        assert!(!schemas.collisions.is_empty());
+        assert!(specs.created.is_empty());
+        assert!(schemas.created.is_empty());
+        assert!(!specs.written);
+        assert!(!schemas.written);
+        assert!(
+            !dir.0.join("docs").exists(),
+            "collision must leave zero scaffold files or directories on disk"
+        );
+    }
+
+    #[test]
+    fn check_rejects_normative_spec_without_require_spec() {
+        let dir = TempDir::new("check-normative");
+        let err = check(
+            &dir.0,
+            &[],
+            CheckOptions {
+                normative_spec: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, CheckFailure::NormativeRequiresSpec));
+    }
+
+    #[test]
+    fn apply_spec_and_write_mode_reject_invalid_combinations() {
+        let both = ApplySpec::from_parts(
+            Some("UPDATE Note SET status = 'done'".into()),
+            Some("Note".into()),
+            None,
+            None,
+            None,
+        );
+        assert!(matches!(both, Err(ApplyFailure::Request(_))));
+
+        let partial =
+            ApplySpec::from_parts(None, Some("Note".into()), None, None, Some("done".into()));
+        assert!(matches!(partial, Err(ApplyFailure::Request(_))));
+
+        let empty = ApplySpec::from_parts(None, None, None, None, None);
+        assert!(matches!(empty, Err(ApplyFailure::Request(_))));
+
+        let blank_sql = ApplySpec::from_parts(Some("   ".into()), None, None, None, None);
+        assert!(matches!(blank_sql, Err(ApplyFailure::Request(_))));
+
+        let blank_type = ApplySpec::from_parts(
+            None,
+            Some("".into()),
+            Some("status".into()),
+            Some("a".into()),
+            Some("b".into()),
+        );
+        assert!(matches!(blank_type, Err(ApplyFailure::Request(_))));
+
+        let token_without_write = WriteMode::from_parts(false, Some("tok".into()));
+        assert!(matches!(token_without_write, Err(ApplyFailure::Request(_))));
+    }
+
+    #[test]
+    fn schema_rejects_invalid_target_option_combinations() {
+        let dir = TempDir::new("schema-invalid");
+        let graphql_with_rel = SchemaOptions {
+            relational_schema: Some("okf.schema.sql".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            schema(&dir.0, SchemaFormat::Graphql, &graphql_with_rel, None),
+            Err(SchemaFailure::Schema(SchemaError::Export(_)))
+        ));
+
+        let graphql_with_embed = SchemaOptions {
+            refs: RefsMode::Embed,
+            ..Default::default()
+        };
+        assert!(matches!(
+            schema(&dir.0, SchemaFormat::Graphql, &graphql_with_embed, None),
+            Err(SchemaFailure::Schema(SchemaError::Export(_)))
+        ));
+
+        let json_with_astro = SchemaOptions::default();
+        assert!(matches!(
+            schema(
+                &dir.0,
+                SchemaFormat::Json,
+                &json_with_astro,
+                Some(ZodImport::Astro)
+            ),
+            Err(SchemaFailure::Schema(SchemaError::Export(_)))
+        ));
+
+        let embed_without_rel = SchemaOptions {
+            refs: RefsMode::Embed,
+            relational_schema: None,
+            ..Default::default()
+        };
+        assert!(matches!(
+            schema(&dir.0, SchemaFormat::Json, &embed_without_rel, None),
+            Err(SchemaFailure::Schema(SchemaError::Export(_)))
+        ));
+    }
+
+    #[test]
+    fn format_answer_derives_flags_from_outcome() {
+        let clean = serde_json::to_value(FormatAnswer {
+            markdown_count: 2,
+            outcome: FormatOutcome::CheckedClean,
+        })
+        .unwrap();
+        assert_eq!(
+            clean,
+            serde_json::json!({
+                "markdown_count": 2,
+                "clean": true,
+                "changed_paths": [],
+                "skipped": [],
+                "succeeded": true,
+                "written": false
+            })
+        );
+
+        let dirty = serde_json::to_value(FormatAnswer {
+            markdown_count: 1,
+            outcome: FormatOutcome::CheckedNeedsFormat {
+                changed_paths: vec!["a.md".into()],
+                skipped: vec![],
+            },
+        })
+        .unwrap();
+        assert_eq!(dirty["clean"], false);
+        assert_eq!(dirty["succeeded"], false);
+        assert_eq!(dirty["written"], false);
+
+        let written = serde_json::to_value(FormatAnswer {
+            markdown_count: 1,
+            outcome: FormatOutcome::Written {
+                changed_paths: vec!["a.md".into()],
+            },
+        })
+        .unwrap();
+        assert_eq!(written["clean"], false);
+        assert_eq!(written["succeeded"], true);
+        assert_eq!(written["written"], true);
+
+        let write_skipped = serde_json::to_value(FormatAnswer {
+            markdown_count: 1,
+            outcome: FormatOutcome::WriteSkipped {
+                changed_paths: vec![],
+                skipped: vec![Skipped {
+                    path: "bad.md".into(),
+                    reason: "not UTF-8".into(),
+                }],
+            },
+        })
+        .unwrap();
+        assert_eq!(write_skipped["clean"], false);
+        assert_eq!(write_skipped["succeeded"], false);
+        assert_eq!(write_skipped["written"], true);
     }
 }

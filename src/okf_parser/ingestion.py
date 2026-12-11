@@ -77,13 +77,10 @@ def ingest_documents(
         raise TypeError(msg)
 
     requested = frozenset(capabilities) | {IngestionCapability.IDENTITY}
-    needs_text = requested != {IngestionCapability.IDENTITY}
     paths = discover(root, exclude)
 
     for start in range(0, len(paths), _BATCH):
-        yield from _ingest_batch(
-            root, paths[start : start + _BATCH], start, requested, needs_text=needs_text
-        )
+        yield from _ingest_batch(root, paths[start : start + _BATCH], start, requested)
 
 
 class _DiscoverRequest(BaseModel):
@@ -117,15 +114,15 @@ def _ingest_batch(
     paths: Sequence[Path],
     first_ordinal: int,
     requested: frozenset[IngestionCapability],
-    *,
-    needs_text: bool,
 ) -> Iterator[DocumentEnvelope]:
     """Stat, and when needed read and parse, one batch in path order."""
+    needs_text = bool(requested - {IngestionCapability.IDENTITY})
     envelopes: list[DocumentEnvelope | None] = []
     texts: list[tuple[int, int, str]] = []
     for offset, path in enumerate(paths):
         relative = path.relative_to(root).as_posix()
         classification = "reserved" if is_reserved_document(path) else "candidate"
+        size: int | None = None
         try:
             size = path.stat().st_size
             if needs_text:
@@ -136,34 +133,59 @@ def _ingest_batch(
                     DocumentEnvelope(first_ordinal + offset, relative, size, classification)
                 )
         except (OSError, UnicodeDecodeError) as exc:
-            envelopes.append(_invalid(first_ordinal + offset, relative, exc))
+            envelopes.append(_invalid(first_ordinal + offset, relative, exc, size=size))
 
     parsed = parse_texts([text for _, _, text in texts], optional=True)
-    bodies = [item.body for item in parsed if not isinstance(item, DocumentParseError)]
-    facts = iter(
-        markdown_facts_batch(bodies) if IngestionCapability.MARKDOWN_FACTS in requested else ()
-    )
+    valid_offsets: list[int] = []
+    bodies: list[str] = []
+    valid_results: dict[int, tuple[int, ParsedText]] = {}
     for (offset, size, _), result in zip(texts, parsed, strict=True):
+        if isinstance(result, DocumentParseError):
+            path = paths[offset]
+            relative = path.relative_to(root).as_posix()
+            envelopes[offset] = _invalid(first_ordinal + offset, relative, result, size=size)
+            continue
+        valid_offsets.append(offset)
+        bodies.append(result.body)
+        valid_results[offset] = (size, result)
+
+    facts_by_offset = (
+        dict(zip(valid_offsets, markdown_facts_batch(bodies), strict=True))
+        if IngestionCapability.MARKDOWN_FACTS in requested and valid_offsets
+        else {}
+    )
+    for offset in valid_offsets:
+        size, result = valid_results[offset]
         path = paths[offset]
         relative = path.relative_to(root).as_posix()
-        if isinstance(result, DocumentParseError):
-            envelopes[offset] = _invalid(first_ordinal + offset, relative, result)
-            continue
         envelopes[offset] = _envelope(
             first_ordinal + offset,
             path,
             relative,
             size,
             result,
-            next(facts, None),
+            facts_by_offset.get(offset),
             requested,
         )
-    yield from (envelope for envelope in envelopes if envelope is not None)
+
+    resolved: list[DocumentEnvelope] = []
+    for envelope in envelopes:
+        if envelope is None:
+            msg = "ingestion batch left an unpopulated document envelope"
+            raise RuntimeError(msg)
+        resolved.append(envelope)
+    yield from resolved
 
 
-def _invalid(ordinal: int, relative: str, error: Exception) -> DocumentEnvelope:
+def _invalid(
+    ordinal: int,
+    relative: str,
+    error: Exception,
+    *,
+    size: int | None = None,
+) -> DocumentEnvelope:
     return DocumentEnvelope(
-        ordinal=ordinal, path=relative, size=None, classification="invalid", error=str(error)
+        ordinal=ordinal, path=relative, size=size, classification="invalid", error=str(error)
     )
 
 

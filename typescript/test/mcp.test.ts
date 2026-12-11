@@ -101,3 +101,26 @@ test("reports domain failures as tool errors without closing the session", async
 
   await expect(client.listTools()).resolves.toHaveProperty("tools");
 });
+
+test("rejects coupled MCP parameters like normative_spec without require_spec and zod_import with json format", async () => {
+  const client = await connectedClient();
+  const root = await bundle();
+
+  const badCheck = await client.callTool({
+    name: "check",
+    arguments: { path: root, normative_spec: true },
+  });
+  expect(badCheck.isError).toBe(true);
+
+  const badSchemaAstro = await client.callTool({
+    name: "schema",
+    arguments: { path: root, format: "json", zod_import: "astro" },
+  });
+  expect(badSchemaAstro.isError).toBe(true);
+
+  const badSchemaZod = await client.callTool({
+    name: "schema",
+    arguments: { path: root, format: "json", zod_import: "zod" },
+  });
+  expect(badSchemaZod.isError).toBe(true);
+});

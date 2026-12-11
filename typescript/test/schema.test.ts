@@ -5,6 +5,7 @@ import path from "node:path";
 import { expect, test } from "vitest";
 
 import {
+  SchemaCastError,
   SchemaNameCollisionError,
   compileTypeContracts,
   exportJsonSchema,
@@ -126,4 +127,26 @@ test("preserves declared DuckDB identity in TypeContract, JSON Schema, and Zod",
   const zod = await exportZod(root, { declaredTypesByType });
   expect(zod).toContain('"valor": z.string()');
   expect(zod).toContain('"sequencia": z.union([z.number().int(), z.bigint()])');
+});
+
+test("nested objects do not inherit root type/title/description and null-only fields do not mark usedCasts", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "okf-schema-nested-null-ts-"));
+  await writeConcept(root, "one.md", "type: Item\nmeta:\n  type: inner\nempty_field: null\n");
+
+  const report = await exportJsonSchema(root);
+  const metaSchema = (
+    report.schemas.Item as {
+      properties: { meta: { properties: Record<string, Record<string, unknown>> } };
+    }
+  ).properties.meta;
+  expect(metaSchema.properties.type).toEqual({ type: "string", title: "Type" });
+  expect(metaSchema.properties.title).toBeUndefined();
+  expect(metaSchema.properties.description).toBeUndefined();
+
+  await expect(
+    exportJsonSchema(root, { casts: ["empty_field=integer"] }),
+  ).rejects.toBeInstanceOf(SchemaCastError);
+  await expect(
+    exportJsonSchema(root, { casts: ["title=integer"] }),
+  ).rejects.toBeInstanceOf(SchemaCastError);
 });

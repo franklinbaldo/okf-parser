@@ -389,3 +389,143 @@ def test_unsupported_declared_type_keeps_duckdb_identity_without_fake_json_type(
     assert '"dados": z.unknown()' in export_zod_schema(
         str(tmp_path), spec_template="docs/types/{slug}.md"
     )
+
+
+def test_schema_bundle_rejects_unknown_format_and_upfront_embed_without_schema(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from okf_parser.schema_export import SchemaExportError, export_pydantic_source  # noqa: PLC0415
+    from okf_parser.service import schema_bundle  # noqa: PLC0415
+
+    def _forbid_subprocess(*_args: object, **_kwargs: object) -> object:
+        msg = "subprocess.run must not be called on invalid request modes"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr("okf_parser.rust_core.subprocess.run", _forbid_subprocess)
+
+    with pytest.raises(ValueError, match="unsupported schema format: 'yaml'"):
+        schema_bundle(str(tmp_path), "yaml")
+
+    for fmt in ("json", "zod", "pydantic", "graphql"):
+        with pytest.raises(SchemaExportError, match="relational schema"):
+            schema_bundle(str(tmp_path), fmt, refs="embed")
+
+    with pytest.raises(SchemaExportError, match="relational schema"):
+        export_json_schema(str(tmp_path), refs="embed")
+    with pytest.raises(SchemaExportError, match="relational schema"):
+        export_zod_schema(str(tmp_path), refs="embed")
+    with pytest.raises(SchemaExportError, match="relational schema"):
+        export_pydantic_source(str(tmp_path), refs="embed")
+    with pytest.raises(SchemaExportError, match="relational schema"):
+        build_pydantic_models(str(tmp_path), refs="embed")
+
+
+def test_logical_type_recursively_converts_decimal_array_element_and_enforces_invariants(
+    tmp_path: Path,
+) -> None:
+    from okf_parser.duckdb_types import DuckDBLogicalType  # noqa: PLC0415
+    from okf_parser.schema_contract import (  # noqa: PLC0415
+        ListNode,
+        _logical_type,
+        _WireType,
+    )
+    from okf_parser.schema_export import build_schema_contracts  # noqa: PLC0415
+
+    _write_concept(tmp_path / "one.md", "type: Financeiro\nvalores: ['12.34']\n")
+    spec = tmp_path / "docs" / "types" / "financeiro.schema.sql"
+    spec.parent.mkdir(parents=True)
+    spec.write_text(
+        'CREATE TABLE "Financeiro" (valores DECIMAL(18, 4)[]);',
+        encoding="utf-8",
+    )
+
+    [contract] = build_schema_contracts(str(tmp_path), spec_template="docs/types/{slug}.md")
+    [field] = [item for item in contract.root.fields if item.name == "valores"]
+    assert isinstance(field.value, ListNode)
+    assert field.value.declared_type is not None
+    assert field.value.declared_type.family == "list"
+    assert field.value.declared_type.element is not None
+    assert field.value.declared_type.element.family == "decimal"
+    assert (
+        field.value.declared_type.element.precision,
+        field.value.declared_type.element.scale,
+    ) == (18, 4)
+
+    wire_converted = _logical_type(
+        _WireType(
+            sql="DECIMAL[]",
+            family="list",
+            element=_WireType(
+                sql="DECIMAL",
+                family="decimal",
+                precision=12,
+                scale=3,
+            ),
+        )
+    )
+    assert wire_converted.family == "list"
+    assert wire_converted.element is not None
+    assert (wire_converted.element.precision, wire_converted.element.scale) == (12, 3)
+
+    with pytest.raises(ValueError, match="requires an element type"):
+        DuckDBLogicalType("INTEGER[]", "list")
+    with pytest.raises(ValueError, match="must not carry an element type"):
+        DuckDBLogicalType("INTEGER", "integer", element=DuckDBLogicalType("VARCHAR", "string"))
+    with pytest.raises(ValueError, match="must not carry precision or scale"):
+        DuckDBLogicalType("INTEGER", "integer", precision=10)
+    with pytest.raises(ValueError, match="must not carry precision or scale"):
+        DuckDBLogicalType("INTEGER", "integer", scale=2)
+
+
+def test_export_duckdb_validates_union_responses(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from pydantic import ValidationError  # noqa: PLC0415
+
+    from okf_parser.service import BundleExportError, export_duckdb  # noqa: PLC0415
+
+    _write_concept(tmp_path / "one.md", "type: Note\nx: 1\n")
+    db = str(tmp_path / "bundle.duckdb")
+
+    report = export_duckdb(str(tmp_path), db)
+    assert report["schema"] == "okf"
+    assert report["concept_count"] == 1
+
+    with pytest.raises(BundleExportError) as caught:
+        export_duckdb(str(tmp_path), db)
+    assert caught.value.schema_name == "okf"
+    assert caught.value.tables == ("concepts", "links", "reserved", "diagnostics")
+
+    monkeypatch.setattr(
+        "okf_parser.service.native_result",
+        lambda *_args, **_kwargs: {
+            "database": db,
+            "schema": "okf",
+            "root": str(tmp_path),
+            "conformant": True,
+            "markdown_count": 1,
+            "concept_count": 1,
+            "link_count": 0,
+            "diagnostic_count": 0,
+            "typed_schema": "okf_types",
+        },
+    )
+    with pytest.raises(ValidationError):
+        export_duckdb(str(tmp_path), db)
+
+    monkeypatch.setattr(
+        "okf_parser.service.native_result",
+        lambda *_args, **_kwargs: {
+            "database": db,
+            "schema": "okf",
+            "root": str(tmp_path),
+            "conformant": True,
+            "markdown_count": 1,
+            "concept_count": 1,
+            "link_count": 0,
+            "diagnostic_count": 0,
+            "existing_tables": ["concepts"],
+        },
+    )
+    with pytest.raises(ValidationError):
+        export_duckdb(str(tmp_path), db)

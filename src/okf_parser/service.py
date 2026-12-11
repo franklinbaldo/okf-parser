@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, overload
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 from okf_parser.apply import apply_bundle as _apply_bundle
 from okf_parser.bundle import check_report
@@ -18,6 +18,7 @@ from okf_parser.graphql_adapter import export_graphql_sdl
 from okf_parser.rust_core import native_result
 from okf_parser.schema_export import (
     RefsMode,
+    SchemaExportError,
     export_json_schema,
     export_pydantic_source,
     export_zod_schema,
@@ -26,10 +27,13 @@ from okf_parser.type_specs import SpecTemplateError
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from typing import Self
 
     from pydantic import JsonValue
 
     from okf_parser.schema_contract import ZodImport
+
+type SchemaFormat = Literal["json", "zod", "pydantic", "graphql"]
 
 
 class _InitRequest(BaseModel):
@@ -116,9 +120,54 @@ def check_bundle(
     return report.model_dump(mode="json", exclude_none=True)
 
 
+@overload
+def schema_bundle(
+    path: str,
+    fmt: Literal["json"] = "json",
+    exclude: Sequence[str] = (),
+    *,
+    infer_types: bool = False,
+    casts: Sequence[str] = (),
+    zod_import: ZodImport = "zod",
+    spec_template: str | None = None,
+    relational_schema: str | None = None,
+    refs: RefsMode = "key",
+) -> dict[str, object]: ...
+
+
+@overload
+def schema_bundle(
+    path: str,
+    fmt: Literal["zod", "pydantic", "graphql"],
+    exclude: Sequence[str] = (),
+    *,
+    infer_types: bool = False,
+    casts: Sequence[str] = (),
+    zod_import: ZodImport = "zod",
+    spec_template: str | None = None,
+    relational_schema: str | None = None,
+    refs: RefsMode = "key",
+) -> str: ...
+
+
+@overload
+def schema_bundle(
+    path: str,
+    fmt: str,
+    exclude: Sequence[str] = (),
+    *,
+    infer_types: bool = False,
+    casts: Sequence[str] = (),
+    zod_import: ZodImport = "zod",
+    spec_template: str | None = None,
+    relational_schema: str | None = None,
+    refs: RefsMode = "key",
+) -> dict[str, object] | str: ...
+
+
 def schema_bundle(  # service mirrors the independent public schema flags.
     path: str,
-    fmt: str = "json",
+    fmt: SchemaFormat | str = "json",
     exclude: Sequence[str] = (),
     *,
     infer_types: bool = False,
@@ -134,44 +183,52 @@ def schema_bundle(  # service mirrors the independent public schema flags.
     field participating in a declared foreign key exports as a reference.
     GraphQL keeps its own shape and ignores the flag for now.
     """
-    if fmt == "graphql":
-        return export_graphql_sdl(
-            path,
-            exclude,
-            infer_types=infer_types,
-            casts=casts,
-            spec_template=spec_template,
-        )
-    if fmt == "zod":
-        return export_zod_schema(
-            path,
-            exclude,
-            relational_schema=relational_schema,
-            refs=refs,
-            infer_types=infer_types,
-            casts=casts,
-            zod_import=zod_import,
-            spec_template=spec_template,
-        )
-    if fmt == "pydantic":
-        return export_pydantic_source(
-            path,
-            exclude,
-            relational_schema=relational_schema,
-            refs=refs,
-            infer_types=infer_types,
-            casts=casts,
-            spec_template=spec_template,
-        )
-    return export_json_schema(
-        path,
-        exclude,
-        relational_schema=relational_schema,
-        refs=refs,
-        infer_types=infer_types,
-        casts=casts,
-        spec_template=spec_template,
-    )
+    if refs == "embed" and relational_schema is None:
+        msg = "refs='embed' requires a relational schema"
+        raise SchemaExportError(msg)
+    match fmt:
+        case "graphql":
+            return export_graphql_sdl(
+                path,
+                exclude,
+                infer_types=infer_types,
+                casts=casts,
+                spec_template=spec_template,
+            )
+        case "zod":
+            return export_zod_schema(
+                path,
+                exclude,
+                relational_schema=relational_schema,
+                refs=refs,
+                infer_types=infer_types,
+                casts=casts,
+                zod_import=zod_import,
+                spec_template=spec_template,
+            )
+        case "pydantic":
+            return export_pydantic_source(
+                path,
+                exclude,
+                relational_schema=relational_schema,
+                refs=refs,
+                infer_types=infer_types,
+                casts=casts,
+                spec_template=spec_template,
+            )
+        case "json":
+            return export_json_schema(
+                path,
+                exclude,
+                relational_schema=relational_schema,
+                refs=refs,
+                infer_types=infer_types,
+                casts=casts,
+                spec_template=spec_template,
+            )
+        case _:
+            msg = f"unsupported schema format: {fmt!r}"
+            raise ValueError(msg)
 
 
 def check_format(path: str, exclude: Sequence[str] = ()) -> dict[str, object]:
@@ -257,10 +314,49 @@ class _ExportRequest(BaseModel):
     spec_template: str | None
 
 
+class _ExportSuccess(BaseModel):
+    """The ``ExportReport`` emitted by ``okf-db/src/export.rs``."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    database: str
+    schema_name: str = Field(alias="schema")
+    root: str
+    conformant: bool
+    markdown_count: int
+    concept_count: int
+    link_count: int
+    diagnostic_count: int
+    typed_schema: str | None = None
+    typed_table_count: int | None = None
+    typed_tables: tuple[str, ...] | None = None
+    unrecognized_type_tables: tuple[str, ...] | None = None
+
+    @model_validator(mode="after")
+    def _validate_typed_summary(self) -> Self:
+        typed_fields = (
+            self.typed_schema is not None,
+            self.typed_table_count is not None,
+            self.typed_tables is not None,
+            self.unrecognized_type_tables is not None,
+        )
+        if any(typed_fields) and not all(typed_fields):
+            msg = "partial typed export summary in __export-duckdb response"
+            raise ValueError(msg)
+        return self
+
+
 class _ExportRefusal(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
     error: str
     schema_name: str = Field(alias="schema")
     existing_tables: tuple[str, ...]
+
+
+_EXPORT_ANSWER_ADAPTER: TypeAdapter[_ExportSuccess | _ExportRefusal] = TypeAdapter(
+    _ExportSuccess | _ExportRefusal
+)
 
 
 def export_duckdb(
@@ -291,7 +387,8 @@ def export_duckdb(
         ),
         {"spec_template": SpecTemplateError, "declared_schema": DeclaredSchemaError},
     )
-    if "existing_tables" in result:
-        refusal = _ExportRefusal.model_validate(result)
-        raise BundleExportError(refusal.error, refusal.schema_name, refusal.existing_tables)
-    return result
+    match _EXPORT_ANSWER_ADAPTER.validate_python(result):
+        case _ExportRefusal() as refusal:
+            raise BundleExportError(refusal.error, refusal.schema_name, refusal.existing_tables)
+        case _ExportSuccess():
+            return result

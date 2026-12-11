@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+import pytest
+
 from okf_parser import IngestionCapability, ingest_documents
 
 
@@ -50,3 +52,63 @@ def test_digest_capability_reuses_one_content_read_and_exposes_exact_source(tmp_
     assert item.parsed_digest is not None
     assert item.body is None
     assert item.frontmatter is None
+
+
+def test_mixed_batch_aligns_markdown_facts_and_preserves_known_sizes(tmp_path: Path) -> None:
+    first = tmp_path / "01-good.md"
+    bad_yaml = tmp_path / "02-bad-yaml.md"
+    bad_utf8 = tmp_path / "03-bad-utf8.md"
+    last = tmp_path / "04-good.md"
+
+    first.write_text("---\ntype: Note\n---\n# First\n\n[A](a.md)\n", encoding="utf-8")
+    bad_yaml.write_text("---\nunterminated\n", encoding="utf-8")
+    bad_utf8.write_bytes(b"\xff\xfe")
+    last.write_text("---\ntype: Note\n---\n# Last\n\n[B](b.md)\n", encoding="utf-8")
+
+    envelopes = list(
+        ingest_documents(
+            tmp_path,
+            (IngestionCapability.FRONTMATTER, IngestionCapability.MARKDOWN_FACTS),
+        )
+    )
+
+    assert [item.path for item in envelopes] == [
+        "01-good.md",
+        "02-bad-yaml.md",
+        "03-bad-utf8.md",
+        "04-good.md",
+    ]
+    assert envelopes[0].facts is not None
+    assert envelopes[0].facts.links == ("a.md",)
+    assert envelopes[0].facts.headings == ((1, "First"),)
+
+    assert envelopes[1].classification == "invalid"
+    assert envelopes[1].size == bad_yaml.stat().st_size
+    assert envelopes[1].facts is None
+    assert envelopes[1].error is not None
+
+    assert envelopes[2].classification == "invalid"
+    assert envelopes[2].size == bad_utf8.stat().st_size
+    assert envelopes[2].facts is None
+    assert envelopes[2].error is not None
+
+    assert envelopes[3].facts is not None
+    assert envelopes[3].facts.links == ("b.md",)
+    assert envelopes[3].facts.headings == ((1, "Last"),)
+
+
+def test_facts_cardinality_mismatch_raises_instead_of_misaligning(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from okf_parser.models import MarkdownFacts  # noqa: PLC0415
+
+    (tmp_path / "a.md").write_text("---\ntype: Note\n---\n# A\n", encoding="utf-8")
+    (tmp_path / "b.md").write_text("---\ntype: Note\n---\n# B\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        "okf_parser.ingestion.markdown_facts_batch",
+        lambda _bodies: (MarkdownFacts(links=(), headings=()),),
+    )
+
+    with pytest.raises(ValueError, match="zip"):
+        list(ingest_documents(tmp_path, (IngestionCapability.MARKDOWN_FACTS,)))

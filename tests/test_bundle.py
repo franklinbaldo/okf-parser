@@ -6,6 +6,8 @@ import json
 import shutil
 from typing import TYPE_CHECKING
 
+import pytest
+
 from okf_parser import Severity, load_bundle, validate_path
 
 if TYPE_CHECKING:
@@ -304,3 +306,57 @@ def test_path_functions_accept_text_paths(tmp_path: Path) -> None:
 
     assert load_bundle(str(tmp_path)).concepts == load_bundle(tmp_path).concepts
     assert validate_path(str(tmp_path)).concept_count == 1
+
+
+def test_check_report_requires_require_spec_when_normative_spec_is_set(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from okf_parser.bundle import check_report  # noqa: PLC0415
+
+    def _forbid_native(*_args: object, **_kwargs: object) -> object:
+        msg = "native_result must not be called without require_spec"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr("okf_parser.bundle.native_result", _forbid_native)
+
+    with pytest.raises(ValueError, match="normative_spec=True requires require_spec"):
+        check_report(tmp_path, normative_spec=True)
+
+
+def test_check_report_and_link_record_enforce_model_invariants(tmp_path: Path) -> None:
+    from pydantic import ValidationError  # noqa: PLC0415
+
+    from okf_parser.bundle import CheckReport  # noqa: PLC0415
+    from okf_parser.models import LinkRecord, Violation  # noqa: PLC0415
+
+    error = Violation(code="OKF001", severity=Severity.ERROR, path="a.md", message="bad")
+    warning = Violation(code="OKF101", severity=Severity.WARNING, path="a.md", message="warn")
+
+    with pytest.raises(ValidationError, match="contradicts diagnostics"):
+        CheckReport(
+            root=tmp_path,
+            conformant=True,
+            markdown_count=1,
+            concept_count=0,
+            reserved_count=0,
+            diagnostics=(error,),
+        )
+
+    with pytest.raises(ValidationError, match="contradicts diagnostics"):
+        CheckReport(
+            root=tmp_path,
+            conformant=False,
+            markdown_count=1,
+            concept_count=1,
+            reserved_count=0,
+            diagnostics=(warning,),
+        )
+
+    with pytest.raises(ValidationError, match="target_id=None"):
+        LinkRecord(
+            source_id="a",
+            raw_target="b.md",
+            target_id="b",
+            exists=False,
+            origin="body",
+        )

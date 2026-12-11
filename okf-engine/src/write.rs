@@ -9,7 +9,7 @@
 //! under an exclusive lock on the bundle's `.okf-write.lock`, so two
 //! cooperating writers cannot both pass the recheck and overwrite each other.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -24,9 +24,9 @@ use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
 use crate::engine::{
-    BundlePath, BundlePathError, Code, ExclusionError, LoadError, Severity, concept_identity,
-    exclusions, ignored_directory, load_bundle, markdown, normalized_newlines, reserved,
-    split_source,
+    BundleData, BundlePath, BundlePathError, Code, ExclusionError, FrontmatterSplit, LoadError,
+    Severity, concept_identity, exclusions, ignored_directory, load_bundle, markdown,
+    normalized_newlines, reserved, split_source,
 };
 use crate::frontmatter::edit_frontmatter;
 
@@ -135,82 +135,123 @@ impl From<BundlePathError> for WriteError {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineEnding {
+    Lf,
+    CrLf,
+}
+
+impl LineEnding {
+    fn apply(self, text: String) -> String {
+        match self {
+            Self::Lf => text,
+            Self::CrLf => text.replace('\n', "\r\n"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DocumentBody {
+    /// The body's original bytes while unchanged, so a frontmatter-only write
+    /// never normalizes a bare `\r` in the body.
+    Unmodified { normalized: String, raw: String },
+    /// Replacement body text, stored newline-normalized.
+    Replaced { normalized: String },
+}
+
+impl DocumentBody {
+    fn normalized(&self) -> &str {
+        match self {
+            Self::Unmodified { normalized, .. } | Self::Replaced { normalized } => normalized,
+        }
+    }
+}
+
 /// A document's bytes split so it can be rebuilt with its physical style.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RawDocument {
     bom: bool,
-    crlf: bool,
+    line_ending: LineEnding,
     frontmatter: String,
-    body: String,
-    /// The body's original bytes while `body` is unchanged, so a
-    /// frontmatter-only write never normalizes a bare `\r` in the body.
-    raw_body: Option<String>,
+    body: DocumentBody,
 }
 
 impl RawDocument {
     pub fn parse(data: &[u8]) -> Option<Self> {
         let text = std::str::from_utf8(data).ok()?;
         let normalized = normalized_newlines(text);
-        let (frontmatter, body) = split_source(&normalized)?;
+        let FrontmatterSplit::Present { frontmatter, body } = split_source(&normalized) else {
+            return None;
+        };
         Some(Self::from_split(text, frontmatter, body))
     }
 
     /// Keep the physical style of `text`, whose normalized source split into
     /// `frontmatter` and `body`.
     fn from_split(text: &str, frontmatter: &str, body: &str) -> Self {
+        let line_ending = if text
+            .split_inclusive('\n')
+            .next()
+            .is_some_and(|line| line.ends_with("\r\n"))
+        {
+            LineEnding::CrLf
+        } else {
+            LineEnding::Lf
+        };
         Self {
             bom: text.starts_with('\u{feff}'),
             // The opening delimiter's line ending is the frontmatter's style;
             // a `\r\n` that occurs only in the body says nothing about it.
-            crlf: text
-                .split_inclusive('\n')
-                .next()
-                .is_some_and(|line| line.ends_with("\r\n")),
+            line_ending,
             frontmatter: frontmatter.to_owned(),
-            body: body.to_owned(),
-            raw_body: Some(raw_tail(text, body.len()).to_owned()),
+            body: DocumentBody::Unmodified {
+                normalized: body.to_owned(),
+                raw: raw_tail(text, body.len()).to_owned(),
+            },
         }
     }
 
     /// The exact bytes a write commits, keeping the BOM and line endings.
     pub fn render(&self) -> Vec<u8> {
-        let mut text = format!("---\n{}", self.frontmatter);
-        if !text.ends_with('\n') {
-            text.push('\n');
+        let mut head = format!("---\n{}", self.frontmatter);
+        if !head.ends_with('\n') {
+            head.push('\n');
         }
-        text.push_str("---\n");
-        match &self.raw_body {
-            Some(raw) => {
-                text = self.line_endings(text);
-                text.push_str(raw);
+        head.push_str("---\n");
+        let text = match &self.body {
+            DocumentBody::Unmodified { raw, .. } => {
+                let mut out = self.line_ending.apply(head);
+                out.push_str(raw);
+                out
             }
-            None => {
-                text.push_str(&self.body);
-                text = self.line_endings(text);
+            DocumentBody::Replaced { normalized } => {
+                head.push_str(normalized);
+                self.line_ending.apply(head)
             }
-        }
+        };
         let mut bytes = if self.bom { BOM.to_vec() } else { Vec::new() };
         bytes.extend_from_slice(text.as_bytes());
         bytes
     }
 
-    fn line_endings(&self, text: String) -> String {
-        if self.crlf {
-            text.replace('\n', "\r\n")
-        } else {
-            text
-        }
-    }
-
     pub fn with_body(&self, body: String) -> Self {
+        let normalized = if body.as_bytes().contains(&b'\r') {
+            normalized_newlines(&body).into_owned()
+        } else {
+            body
+        };
         Self {
-            body,
-            raw_body: None,
+            body: DocumentBody::Replaced { normalized },
             ..self.clone()
         }
     }
 
     pub fn with_frontmatter(&self, frontmatter: String) -> Self {
+        let frontmatter = if frontmatter.as_bytes().contains(&b'\r') {
+            normalized_newlines(&frontmatter).into_owned()
+        } else {
+            frontmatter
+        };
         Self {
             frontmatter,
             ..self.clone()
@@ -224,7 +265,7 @@ impl RawDocument {
 
     /// The body after the closing delimiter, newlines normalized.
     pub fn body(&self) -> &str {
-        &self.body
+        self.body.normalized()
     }
 }
 
@@ -325,7 +366,9 @@ fn exclusion_rules(root: &Path, exclude: &[String]) -> Result<Gitignore, WriteEr
 fn snapshot_concept(relative: &str, path: &Path, data: &[u8]) -> Option<ConceptSnapshot> {
     let text = std::str::from_utf8(data).ok()?;
     let normalized = normalized_newlines(text);
-    let (frontmatter, body) = split_source(&normalized)?;
+    let FrontmatterSplit::Present { frontmatter, body } = split_source(&normalized) else {
+        return None;
+    };
     let identity = concept_identity(relative, text, frontmatter, body)?;
     Some(ConceptSnapshot {
         path: path.to_owned(),
@@ -420,6 +463,38 @@ fn stage_sibling(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
     Ok(staged)
 }
 
+/// A staged sibling file that unlinks itself on drop unless disarmed by a
+/// successful rename.
+struct StagedFile(PathBuf);
+
+impl StagedFile {
+    fn stage(target: &Path, bytes: &[u8]) -> io::Result<Self> {
+        stage_sibling(target, bytes).map(Self)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn commit(
+        mut self,
+        target: &Path,
+        rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        rename(&self.0, target)?;
+        self.0 = PathBuf::new();
+        Ok(())
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+}
+
 /// Create `path` with `bytes` unless it already exists; never replaces a file.
 ///
 /// Returns whether this call created it. The content is staged in a sibling
@@ -428,10 +503,8 @@ fn stage_sibling(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
 /// complete or not at all. A filesystem without hard links falls back to an
 /// exclusive `create_new`.
 pub fn create_exclusive(path: &Path, bytes: &[u8]) -> io::Result<bool> {
-    let staged = stage_sibling(path, bytes)?;
-    let linked = fs::hard_link(&staged, path);
-    let _ = fs::remove_file(&staged);
-    match linked {
+    let staged = StagedFile::stage(path, bytes)?;
+    match fs::hard_link(staged.path(), path) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
         Err(_) => create_new(path, bytes),
@@ -457,10 +530,83 @@ pub(crate) fn create_new(path: &Path, bytes: &[u8]) -> io::Result<bool> {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let staged = stage_sibling(path, bytes)?;
-    fs::rename(&staged, path).inspect_err(|_| {
-        let _ = fs::remove_file(&staged);
-    })
+    StagedFile::stage(path, bytes)?.commit(path, |from, to| fs::rename(from, to))
+}
+
+struct PreparedEntry<'a> {
+    target: &'a Path,
+    original: Vec<u8>,
+    staged: StagedFile,
+}
+
+struct CommittedEntry<'a> {
+    target: &'a Path,
+    original: Vec<u8>,
+}
+
+/// Why an atomic multi-file replacement failed, distinguishing clean rollback
+/// from partial filesystem corruption.
+#[derive(Debug)]
+pub(crate) enum CommitError {
+    /// Reading originals or staging sibling files failed before any target changed.
+    Prepare(io::Error),
+    /// A rename failed, and all previously replaced targets were restored.
+    RolledBack { source: io::Error, restored: usize },
+    /// A rename failed, and restoring one or more targets also failed.
+    PartialRollback {
+        source: io::Error,
+        unrestored: Vec<PathBuf>,
+    },
+}
+
+impl fmt::Display for CommitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Prepare(error) => error.fmt(f),
+            Self::RolledBack { source, restored } => {
+                write!(f, "{source}; rolled back {restored} replaced file(s)")
+            }
+            Self::PartialRollback { source, unrestored } => {
+                let paths: Vec<String> = unrestored
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect();
+                write!(f, "{source}; could not restore: {}", paths.join(", "))
+            }
+        }
+    }
+}
+
+impl std::error::Error for CommitError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Prepare(source)
+            | Self::RolledBack { source, .. }
+            | Self::PartialRollback { source, .. } => Some(source),
+        }
+    }
+}
+
+impl From<CommitError> for io::Error {
+    fn from(error: CommitError) -> Self {
+        match error {
+            CommitError::Prepare(source) => source,
+            other @ (CommitError::RolledBack { .. } | CommitError::PartialRollback { .. }) => {
+                let kind = match &other {
+                    CommitError::RolledBack { source, .. }
+                    | CommitError::PartialRollback { source, .. } => source.kind(),
+                    CommitError::Prepare(_) => unreachable!(),
+                };
+                io::Error::new(kind, other)
+            }
+        }
+    }
+}
+
+impl From<CommitError> for WriteError {
+    fn from(error: CommitError) -> Self {
+        Self::Io(error.into())
+    }
 }
 
 /// Replace every file in `replacements`, or leave all of them as they were.
@@ -471,41 +617,38 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 pub(crate) fn commit_all(
     replacements: &[(PathBuf, Vec<u8>)],
     rename: impl Fn(&Path, &Path) -> io::Result<()>,
-) -> io::Result<()> {
-    let originals = replacements
-        .iter()
-        .map(|(path, _)| fs::read(path))
-        .collect::<io::Result<Vec<_>>>()?;
-    let mut staged = Vec::with_capacity(replacements.len());
+) -> Result<(), CommitError> {
+    let mut prepared = VecDeque::with_capacity(replacements.len());
     for (path, bytes) in replacements {
-        match stage_sibling(path, bytes) {
-            Ok(file) => staged.push(file),
-            Err(error) => {
-                for file in &staged {
-                    let _ = fs::remove_file(file);
-                }
-                return Err(error);
-            }
-        }
+        let original = fs::read(path).map_err(CommitError::Prepare)?;
+        let staged = StagedFile::stage(path, bytes).map_err(CommitError::Prepare)?;
+        prepared.push_back(PreparedEntry {
+            target: path,
+            original,
+            staged,
+        });
     }
-    for (index, ((path, _), file)) in replacements.iter().zip(&staged).enumerate() {
-        if let Err(error) = rename(file, path) {
-            for file in &staged[index..] {
-                let _ = fs::remove_file(file);
+    let mut committed: Vec<CommittedEntry<'_>> = Vec::with_capacity(prepared.len());
+    while let Some(entry) = prepared.pop_front() {
+        if let Err(source) = entry.staged.commit(entry.target, &rename) {
+            drop(prepared);
+            let restored = committed.len();
+            let mut unrestored = Vec::new();
+            for prev in committed {
+                if atomic_write(prev.target, &prev.original).is_err() {
+                    unrestored.push(prev.target.to_path_buf());
+                }
             }
-            let unrestored: Vec<String> = replacements[..index]
-                .iter()
-                .zip(&originals)
-                .filter(|((path, _), original)| atomic_write(path, original).is_err())
-                .map(|((path, _), _)| path.display().to_string())
-                .collect();
-            let detail = if unrestored.is_empty() {
-                format!("rolled back {index} replaced file(s)")
+            return Err(if unrestored.is_empty() {
+                CommitError::RolledBack { source, restored }
             } else {
-                format!("could not restore: {}", unrestored.join(", "))
-            };
-            return Err(io::Error::new(error.kind(), format!("{error}; {detail}")));
+                CommitError::PartialRollback { source, unrestored }
+            });
         }
+        committed.push(CommittedEntry {
+            target: entry.target,
+            original: entry.original,
+        });
     }
     Ok(())
 }
@@ -611,24 +754,12 @@ fn lock_bundle(root: &Path) -> io::Result<fs::File> {
     Ok(lock)
 }
 
-/// Stage the candidates, validate, recheck freshness, then replace the files.
-pub fn stage_validate_write(
+fn detect_conflicts(
     root: &Path,
     exclude: &[String],
-    candidates: &BTreeMap<String, Candidate>,
-    baseline_errors: &BTreeSet<DiagnosticKey>,
     baseline_manifest: &BTreeMap<String, Signature>,
-) -> Result<WriteOutcome, WriteError> {
-    let staging = StagingDir::new("okf-write-")?;
-    let candidate_root = staging.0.join("bundle");
-    fs::create_dir(&candidate_root)?;
-    build_candidate_tree(root, &candidate_root, candidates, exclude)?;
-    let invalid = new_errors(&error_keys(&candidate_root, exclude)?, baseline_errors);
-    if !invalid.is_empty() {
-        return Ok(WriteOutcome::Invalid(invalid));
-    }
-
-    let _lock = lock_bundle(root)?;
+    candidates: &BTreeMap<String, Candidate>,
+) -> Result<Vec<String>, WriteError> {
     let current = snapshot_manifest(root, exclude)?;
     let baseline_paths: BTreeSet<&String> = baseline_manifest.keys().collect();
     let current_paths: BTreeSet<&String> = current.keys().collect();
@@ -647,16 +778,142 @@ pub fn stage_validate_write(
             conflicts.insert(relative.clone());
         }
     }
-    if !conflicts.is_empty() {
-        return Ok(WriteOutcome::Conflict(conflicts.into_iter().collect()));
+    Ok(conflicts.into_iter().collect())
+}
+
+/// Unstaged write transaction carrying the baseline snapshot and candidate set.
+struct WriteTransaction<'a> {
+    root: &'a Path,
+    exclude: &'a [String],
+    candidates: &'a BTreeMap<String, Candidate>,
+    baseline_errors: &'a BTreeSet<DiagnosticKey>,
+    baseline_manifest: &'a BTreeMap<String, Signature>,
+}
+
+/// A staged candidate bundle that passed normative validation against the baseline.
+struct ValidatedWrite<'a> {
+    tx: WriteTransaction<'a>,
+    staged_bundle: BundleData,
+}
+
+enum StageResult<'a> {
+    Validated(ValidatedWrite<'a>),
+    Invalid {
+        items: Vec<ValidationItem>,
+        staged_bundle: BundleData,
+    },
+    Conflict {
+        paths: Vec<String>,
+        staged_bundle: Option<BundleData>,
+    },
+}
+
+impl<'a> WriteTransaction<'a> {
+    fn new(
+        root: &'a Path,
+        exclude: &'a [String],
+        candidates: &'a BTreeMap<String, Candidate>,
+        baseline_errors: &'a BTreeSet<DiagnosticKey>,
+        baseline_manifest: &'a BTreeMap<String, Signature>,
+    ) -> Self {
+        Self {
+            root,
+            exclude,
+            candidates,
+            baseline_errors,
+            baseline_manifest,
+        }
     }
 
-    let replacements: Vec<(PathBuf, Vec<u8>)> = candidates
-        .values()
-        .map(|candidate| (candidate.live_path.clone(), candidate.raw.render()))
-        .collect();
-    commit_all(&replacements, |from, to| fs::rename(from, to))?;
-    Ok(WriteOutcome::Written)
+    fn stage_and_validate(self) -> Result<StageResult<'a>, WriteError> {
+        let staging = StagingDir::new("okf-write-")?;
+        let candidate_root = staging.0.join("bundle");
+        fs::create_dir(&candidate_root)?;
+        build_candidate_tree(self.root, &candidate_root, self.candidates, self.exclude)?;
+        let staged_bundle = load_bundle(&candidate_root, self.exclude, READ_CONCURRENCY)
+            .map_err(WriteError::Load)?;
+        drop(staging);
+
+        let candidate_errors: BTreeSet<DiagnosticKey> = staged_bundle
+            .diagnostics
+            .iter()
+            .filter(|item| item.severity == Severity::Error)
+            .map(|item| (item.code, item.path.clone(), item.message.clone()))
+            .collect();
+        let invalid = new_errors(&candidate_errors, self.baseline_errors);
+        if !invalid.is_empty() {
+            let conflicts = detect_conflicts(
+                self.root,
+                self.exclude,
+                self.baseline_manifest,
+                self.candidates,
+            )?;
+            if !conflicts.is_empty() {
+                return Ok(StageResult::Conflict {
+                    paths: conflicts,
+                    staged_bundle: Some(staged_bundle),
+                });
+            }
+            return Ok(StageResult::Invalid {
+                items: invalid,
+                staged_bundle,
+            });
+        }
+        Ok(StageResult::Validated(ValidatedWrite {
+            tx: self,
+            staged_bundle,
+        }))
+    }
+}
+
+impl ValidatedWrite<'_> {
+    fn staged_bundle(&self) -> &BundleData {
+        &self.staged_bundle
+    }
+
+    fn lock_and_commit(self) -> Result<WriteOutcome, WriteError> {
+        let _lock = lock_bundle(self.tx.root)?;
+        let conflicts = detect_conflicts(
+            self.tx.root,
+            self.tx.exclude,
+            self.tx.baseline_manifest,
+            self.tx.candidates,
+        )?;
+        if !conflicts.is_empty() {
+            return Ok(WriteOutcome::Conflict(conflicts));
+        }
+
+        let replacements: Vec<(PathBuf, Vec<u8>)> = self
+            .tx
+            .candidates
+            .values()
+            .map(|candidate| (candidate.live_path.clone(), candidate.raw.render()))
+            .collect();
+        commit_all(&replacements, |from, to| fs::rename(from, to))?;
+        Ok(WriteOutcome::Written)
+    }
+}
+
+/// Stage the candidates, validate, recheck freshness, then replace the files.
+pub fn stage_validate_write(
+    root: &Path,
+    exclude: &[String],
+    candidates: &BTreeMap<String, Candidate>,
+    baseline_errors: &BTreeSet<DiagnosticKey>,
+    baseline_manifest: &BTreeMap<String, Signature>,
+) -> Result<WriteOutcome, WriteError> {
+    let tx = WriteTransaction::new(
+        root,
+        exclude,
+        candidates,
+        baseline_errors,
+        baseline_manifest,
+    );
+    match tx.stage_and_validate()? {
+        StageResult::Validated(validated) => validated.lock_and_commit(),
+        StageResult::Invalid { items, .. } => Ok(WriteOutcome::Invalid(items)),
+        StageResult::Conflict { paths, .. } => Ok(WriteOutcome::Conflict(paths)),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -708,6 +965,20 @@ pub struct EditReport {
     pub outcome: EditOutcome,
 }
 
+fn concept_digests(staged: &BundleData, concept_id: &str) -> Option<Digests> {
+    let mut matches = staged
+        .concepts
+        .iter()
+        .filter(|record| record.concept_id == concept_id);
+    let (Some(record), None) = (matches.next(), matches.next()) else {
+        return None;
+    };
+    Some(Digests {
+        source: record.source_digest.clone(),
+        parsed: record.parsed_digest.clone(),
+    })
+}
+
 /// Replace one concept's Markdown body, previewing or committing it.
 pub fn edit_concept(request: &EditRequest) -> Result<EditReport, WriteError> {
     let root = request
@@ -741,7 +1012,7 @@ pub fn edit_concept(request: &EditRequest) -> Result<EditReport, WriteError> {
         return Ok(report(live, EditOutcome::Stale));
     }
     let body = normalized_newlines(&request.body).into_owned();
-    if body == concept.raw.body {
+    if body == concept.raw.body() {
         return Ok(report(live, EditOutcome::Unchanged));
     }
 
@@ -755,52 +1026,66 @@ pub fn edit_concept(request: &EditRequest) -> Result<EditReport, WriteError> {
         },
     )]);
 
-    // Preview on the same staged tree a commit would validate; loading it
-    // yields the exact digests a successful commit produces.
-    let staging = StagingDir::new("okf-edit-")?;
-    let candidate_root = staging.0.join("bundle");
-    fs::create_dir(&candidate_root)?;
-    build_candidate_tree(&root, &candidate_root, &candidates, &request.exclude)?;
-    let staged = load_bundle(&candidate_root, &request.exclude, READ_CONCURRENCY)
-        .map_err(WriteError::Load)?;
-    drop(staging);
-    let mut staged_matches = staged
-        .concepts
-        .iter()
-        .filter(|record| record.concept_id == request.concept_id);
-    let (Some(record), None) = (staged_matches.next(), staged_matches.next()) else {
-        return Err(WriteError::CandidateLost(request.concept_id.clone()));
-    };
-    let candidate = Digests {
-        source: record.source_digest.clone(),
-        parsed: record.parsed_digest.clone(),
-    };
-    let candidate_errors: BTreeSet<DiagnosticKey> = staged
-        .diagnostics
-        .iter()
-        .filter(|item| item.severity == Severity::Error)
-        .map(|item| (item.code, item.path.clone(), item.message.clone()))
-        .collect();
-
-    let invalid = new_errors(&candidate_errors, &baseline_errors);
-    if !invalid.is_empty() {
-        return Ok(report(candidate, EditOutcome::Invalid(invalid)));
-    }
-    if !request.write {
-        return Ok(report(candidate, EditOutcome::Previewed));
-    }
-    let outcome = match stage_validate_write(
+    // Stage and validate once for both preview and write, holding the single
+    // loaded candidate bundle across validation and lock_and_commit.
+    let tx = WriteTransaction::new(
         &root,
         &request.exclude,
         &candidates,
         &baseline_errors,
         &snapshot.manifest,
-    )? {
-        WriteOutcome::Written => EditOutcome::Written,
-        WriteOutcome::Invalid(items) => EditOutcome::Invalid(items),
-        WriteOutcome::Conflict(paths) => EditOutcome::Conflict(paths),
-    };
-    Ok(report(candidate, outcome))
+    );
+    match tx.stage_and_validate()? {
+        StageResult::Conflict {
+            paths,
+            staged_bundle,
+        } => {
+            let candidate = staged_bundle
+                .as_ref()
+                .and_then(|bundle| concept_digests(bundle, &request.concept_id))
+                .unwrap_or(live);
+            Ok(report(candidate, EditOutcome::Conflict(paths)))
+        }
+        StageResult::Invalid {
+            items,
+            staged_bundle,
+        } => {
+            let candidate = match concept_digests(&staged_bundle, &request.concept_id) {
+                Some(digests) => digests,
+                None => {
+                    let conflicts =
+                        detect_conflicts(&root, &request.exclude, &snapshot.manifest, &candidates)?;
+                    if !conflicts.is_empty() {
+                        return Ok(report(live, EditOutcome::Conflict(conflicts)));
+                    }
+                    return Err(WriteError::CandidateLost(request.concept_id.clone()));
+                }
+            };
+            Ok(report(candidate, EditOutcome::Invalid(items)))
+        }
+        StageResult::Validated(validated) => {
+            let candidate = match concept_digests(validated.staged_bundle(), &request.concept_id) {
+                Some(digests) => digests,
+                None => {
+                    let conflicts =
+                        detect_conflicts(&root, &request.exclude, &snapshot.manifest, &candidates)?;
+                    if !conflicts.is_empty() {
+                        return Ok(report(live, EditOutcome::Conflict(conflicts)));
+                    }
+                    return Err(WriteError::CandidateLost(request.concept_id.clone()));
+                }
+            };
+            if !request.write {
+                return Ok(report(candidate, EditOutcome::Previewed));
+            }
+            let outcome = match validated.lock_and_commit()? {
+                WriteOutcome::Written => EditOutcome::Written,
+                WriteOutcome::Invalid(items) => EditOutcome::Invalid(items),
+                WriteOutcome::Conflict(paths) => EditOutcome::Conflict(paths),
+            };
+            Ok(report(candidate, outcome))
+        }
+    }
 }
 
 /// One concept as `apply` plans against it: the fields its relational
@@ -980,30 +1265,38 @@ pub fn apply_commit(request: &ApplyRequest) -> Result<ApplyReport, WriteError> {
         .iter()
         .map(|concept| (concept.relative.as_str(), concept))
         .collect();
-    let mut candidates = BTreeMap::new();
-    let mut lossy = Vec::new();
+    let mut candidates: BTreeMap<String, Candidate> = BTreeMap::new();
+    let mut lossy = BTreeSet::new();
     for change in &request.changes {
         let concept = by_path
             .get(change.path.as_str())
             .ok_or_else(|| WriteError::UnknownConcept(change.path.clone()))?;
-        match edit_frontmatter(concept.raw.frontmatter(), &change.fields) {
+        if lossy.contains(&concept.relative) {
+            continue;
+        }
+        let base_raw = candidates
+            .get(&concept.relative)
+            .map_or(&concept.raw, |existing| &existing.raw);
+        match edit_frontmatter(base_raw.frontmatter(), &change.fields) {
             Ok(frontmatter) => {
                 candidates.insert(
                     concept.relative.clone(),
                     Candidate {
-                        raw: concept.raw.with_frontmatter(frontmatter),
+                        raw: base_raw.with_frontmatter(frontmatter),
                         live_path: concept.path.clone(),
                         expected_hash: concept.content_hash.clone(),
                     },
                 );
             }
-            Err(_) => lossy.push(concept.relative.clone()),
+            Err(_) => {
+                candidates.remove(&concept.relative);
+                lossy.insert(concept.relative.clone());
+            }
         }
     }
     if !lossy.is_empty() {
-        lossy.sort();
         return Ok(ApplyReport {
-            outcome: ApplyOutcome::Lossy(lossy),
+            outcome: ApplyOutcome::Lossy(lossy.into_iter().collect()),
             preview_token: None,
         });
     }
@@ -1079,14 +1372,14 @@ mod tests {
         let source = b"\xef\xbb\xbf---\r\ntype: Note\r\n---\r\n# A\r\n";
         let raw = RawDocument::parse(source).unwrap();
         assert_eq!(raw.render(), source);
-        assert_eq!(raw.body, "# A\n");
+        assert_eq!(raw.body(), "# A\n");
     }
 
     #[test]
     fn frontmatter_edits_keep_body_bytes_with_bare_cr() {
         let source = "---\ntype: Note\n---\n$C_{\rm raw}$\r\nnext\n";
         let raw = RawDocument::parse(source.as_bytes()).unwrap();
-        assert_eq!(raw.body, "$C_{\nm raw}$\nnext\n");
+        assert_eq!(raw.body(), "$C_{\nm raw}$\nnext\n");
         let edited = raw.with_frontmatter("type: Note\nstatus: final".into());
         assert_eq!(
             edited.render(),
@@ -1471,5 +1764,174 @@ mod tests {
         request.changes[0].path = "missing.md".into();
         let error = apply_commit(&request).unwrap_err();
         assert!(matches!(error, WriteError::UnknownConcept(ref path) if path == "missing.md"));
+    }
+
+    #[test]
+    fn with_body_normalizes_crlf_and_bare_cr_without_double_cr() {
+        let raw = RawDocument::parse(b"---\r\ntype: Note\r\n---\r\n# A\r\n").unwrap();
+        let updated = raw.with_body("# B\r\nline\rnext\r\n".into());
+        assert_eq!(updated.body(), "# B\nline\nnext\n");
+        assert_eq!(
+            updated.render(),
+            b"---\r\ntype: Note\r\n---\r\n# B\r\nline\r\nnext\r\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commit_all_reports_partial_rollback_when_restore_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreDir<'a>(&'a Path);
+        impl Drop for RestoreDir<'_> {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let dir = bundle(&[("sub/a.md", "old a"), ("b.md", "old b")]);
+        let sub_dir = dir.0.join("sub");
+        let _restore = RestoreDir(&sub_dir);
+        let replacements = vec![
+            (sub_dir.join("a.md"), b"new a".to_vec()),
+            (dir.0.join("b.md"), b"new b".to_vec()),
+        ];
+
+        let calls = std::cell::Cell::new(0);
+        let error = commit_all(&replacements, |from, to| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                fs::set_permissions(&sub_dir, fs::Permissions::from_mode(0o555)).unwrap();
+                return Err(io::Error::other("injected failure"));
+            }
+            fs::rename(from, to)
+        })
+        .unwrap_err();
+
+        match &error {
+            CommitError::PartialRollback { unrestored, .. } => {
+                assert_eq!(unrestored, &[sub_dir.join("a.md")]);
+            }
+            other => panic!("expected PartialRollback, got {other:?}"),
+        }
+        assert!(error.to_string().contains("could not restore:"), "{error}");
+    }
+
+    #[test]
+    fn write_transaction_classifies_concurrent_breakage_as_conflict_not_invalid() {
+        let dir = bundle(&[
+            ("a.md", "---\ntype: Note\n---\n# A\n"),
+            ("b.md", "---\ntype: Note\n---\n# B\n"),
+        ]);
+        let snapshot = snapshot_bundle(&dir.0, &[]).unwrap();
+        let baseline_errors = error_keys(&dir.0, &[]).unwrap();
+        let concept = snapshot
+            .concepts
+            .iter()
+            .find(|c| c.concept_id == "a")
+            .unwrap();
+        let candidates = BTreeMap::from([(
+            concept.relative.clone(),
+            Candidate {
+                raw: concept.raw.with_body("# Updated A\n".into()),
+                live_path: concept.path.clone(),
+                expected_hash: concept.content_hash.clone(),
+            },
+        )]);
+
+        // Externally break b.md before staging so candidate bundle gains a new error.
+        fs::write(dir.0.join("b.md"), "---\n# missing type\n").unwrap();
+
+        let tx = WriteTransaction::new(
+            &dir.0,
+            &[],
+            &candidates,
+            &baseline_errors,
+            &snapshot.manifest,
+        );
+        match tx.stage_and_validate().unwrap() {
+            StageResult::Conflict { paths, .. } => assert_eq!(paths, ["b.md"]),
+            StageResult::Invalid { items, .. } => {
+                panic!("external breakage misclassified as Invalid: {items:?}")
+            }
+            StageResult::Validated(_) => panic!("expected conflict after external breakage"),
+        }
+    }
+
+    #[test]
+    fn write_transaction_commits_valid_candidate_and_edit_concept_writes_once() {
+        let dir = bundle(&[("a.md", "---\ntype: Note\n---\n# A\n")]);
+        let snapshot = snapshot_bundle(&dir.0, &[]).unwrap();
+        let baseline_errors = error_keys(&dir.0, &[]).unwrap();
+        let concept = &snapshot.concepts[0];
+        let candidates = BTreeMap::from([(
+            concept.relative.clone(),
+            Candidate {
+                raw: concept.raw.with_body("# Staged\n".into()),
+                live_path: concept.path.clone(),
+                expected_hash: concept.content_hash.clone(),
+            },
+        )]);
+
+        let tx = WriteTransaction::new(
+            &dir.0,
+            &[],
+            &candidates,
+            &baseline_errors,
+            &snapshot.manifest,
+        );
+        let validated = match tx.stage_and_validate().unwrap() {
+            StageResult::Validated(v) => v,
+            other => panic!(
+                "expected Validated, got {}",
+                match other {
+                    StageResult::Conflict { .. } => "Conflict",
+                    StageResult::Invalid { .. } => "Invalid",
+                    StageResult::Validated(_) => unreachable!(),
+                }
+            ),
+        };
+        assert_eq!(
+            concept_digests(validated.staged_bundle(), "a")
+                .unwrap()
+                .parsed,
+            crate::parsed_digest("---\ntype: Note\n---\n# Staged\n").unwrap()
+        );
+        assert_eq!(validated.lock_and_commit().unwrap(), WriteOutcome::Written);
+
+        let current_digest = digest(&dir.0, "a");
+        let report = edit_concept(&request(&dir.0, "# Final\n", current_digest, true)).unwrap();
+        assert_eq!(report.outcome, EditOutcome::Written);
+        assert_eq!(
+            fs::read_to_string(dir.0.join("a.md")).unwrap(),
+            "---\ntype: Note\n---\n# Final\n"
+        );
+    }
+
+    #[test]
+    fn apply_commit_accumulates_multiple_changes_for_the_same_path() {
+        let dir = bundle(&[("a.md", APPLY_SOURCE)]);
+        let planned = planning_snapshot(&dir.0, &[]).unwrap();
+        let mut req = apply_request(&dir.0, planned.digest, true);
+        req.changes = vec![
+            ConceptChanges {
+                path: "a.md".into(),
+                fields: vec![("status".into(), Some(Value::String("final".into())))],
+            },
+            ConceptChanges {
+                path: "a.md".into(),
+                fields: vec![
+                    ("old".into(), None),
+                    ("reviewed".into(), Some(Value::String("yes".into()))),
+                ],
+            },
+        ];
+
+        let report = apply_commit(&req).unwrap();
+        assert_eq!(report.outcome, ApplyOutcome::Written(vec!["a.md".into()]));
+        assert_eq!(
+            fs::read_to_string(dir.0.join("a.md")).unwrap(),
+            "---\r\ntype: Note # kept\r\nstatus: final\r\nreviewed: 'yes'\r\n---\r\n# A\r\n"
+        );
     }
 }

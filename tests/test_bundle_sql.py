@@ -137,3 +137,29 @@ def test_decoding_follows_nested_types() -> None:
     assert decode_value("infinity", "DATE") == "infinity"
     assert decode_value([[[1], 2]], "MAP(INTEGER[], INTEGER)") == [([1], 2)]
     assert decode_value("NaN", "DOUBLE") != decode_value("NaN", "DOUBLE")
+
+
+def test_split_top_level_handles_doubled_quotes_and_rejects_unbalanced_types() -> None:
+    from okf_parser.sql import _split_top_level  # noqa: PLC0415
+
+    assert _split_top_level("\"a\"\"b, c\" DECIMAL(10, 2), 'x''y, z' VARCHAR[]") == [
+        '"a""b, c" DECIMAL(10, 2)',
+        "'x''y, z' VARCHAR[]",
+    ]
+    assert decode_value(
+        {'a"b, c': "1.25", "d": [1]}, 'STRUCT("a""b, c" DECIMAL(4,2), d INT[])'
+    ) == {
+        'a"b, c': Decimal("1.25"),
+        "d": [1],
+    }
+
+    for malformed in (
+        "a), b",
+        "a(b], c",
+        "DECIMAL(10, 2",
+        "VARCHAR[",
+        '"unclosed""quote',
+        "'unclosed",
+    ):
+        with pytest.raises(ValueError, match=r"unbalanced|unclosed"):
+            _split_top_level(malformed)

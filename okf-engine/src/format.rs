@@ -21,7 +21,7 @@ use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd};
 use serde::Serialize;
 
 use crate::LoadError;
-use crate::engine::{discover, normalized_newlines, split_source};
+use crate::engine::{FrontmatterSplit, discover, normalized_newlines, split_source};
 
 /// The Markdown dialect the canonical form is defined over.
 const DIALECT: Options = Options::ENABLE_TABLES
@@ -164,7 +164,7 @@ pub fn format_tree(
     }
     if write && !replacements.is_empty() {
         crate::write::commit_all(&replacements, |from, to| fs::rename(from, to))
-            .map_err(FormatTreeError::Write)?;
+            .map_err(|error| FormatTreeError::Write(error.into()))?;
     }
     Ok(FormatReport {
         markdown_count: paths.len(),
@@ -178,8 +178,8 @@ pub fn format_tree(
 pub fn format_markdown(text: &str) -> Result<String, FormatError> {
     let text = normalized_newlines(text);
     let (frontmatter, body) = match split_source(&text) {
-        Some((block, body)) if text.starts_with("---") => (Some(block), body),
-        _ => (None, text.as_ref()),
+        FrontmatterSplit::Present { frontmatter, body } => (Some(frontmatter), body),
+        FrontmatterSplit::Absent | FrontmatterSplit::Unclosed => (None, text.as_ref()),
     };
     let body = format_body(body)?;
     let Some(block) = frontmatter else {
@@ -254,10 +254,45 @@ enum Marker {
     Ordered(char),
 }
 
-struct ListState {
-    marker: Marker,
-    start: u64,
-    items: u64,
+enum ListState {
+    Bullet {
+        marker: char,
+    },
+    Ordered {
+        delimiter: char,
+        start: u64,
+        items: u64,
+    },
+}
+
+impl ListState {
+    fn marker(&self) -> Marker {
+        match *self {
+            Self::Bullet { marker } => Marker::Bullet(marker),
+            Self::Ordered { delimiter, .. } => Marker::Ordered(delimiter),
+        }
+    }
+}
+
+/// Per container depth: the marker of the list that just closed there, if
+/// the last block at that depth was a list.
+#[derive(Default)]
+struct ContainerFrame {
+    previous_list: Option<Marker>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TopLevelSpacing {
+    BeforeFirstBlock,
+    AfterBlock,
+}
+
+enum TableState {
+    Outside,
+    InTable {
+        alignments: Vec<Alignment>,
+        row_cells: Vec<Range<usize>>,
+    },
 }
 
 /// Walks the parsed document and records the rewrites of one tier.
@@ -266,13 +301,10 @@ struct Collector<'a> {
     tier: Tier,
     edits: Vec<Edit>,
     lists: Vec<ListState>,
-    /// Per container depth: the marker of the list that just closed there, if
-    /// the last block at that depth was a list.
-    previous: Vec<Option<Marker>>,
-    /// Container depth: the document, block quotes and list items.
-    depth: usize,
-    /// Where the last top-level block ended, for blank-line spacing.
-    top_level_end: Option<usize>,
+    root: ContainerFrame,
+    nested: Vec<ContainerFrame>,
+    top_level: TopLevelSpacing,
+    table: TableState,
 }
 
 fn edits(source: &str, tier: Tier) -> Vec<Edit> {
@@ -281,11 +313,11 @@ fn edits(source: &str, tier: Tier) -> Vec<Edit> {
         tier,
         edits: Vec::new(),
         lists: Vec::new(),
-        previous: vec![None],
-        depth: 0,
-        top_level_end: None,
+        root: ContainerFrame::default(),
+        nested: Vec::new(),
+        top_level: TopLevelSpacing::BeforeFirstBlock,
+        table: TableState::Outside,
     };
-    let mut table: Option<(Vec<Alignment>, Vec<Range<usize>>)> = None;
     for (event, range) in Parser::new_ext(source, DIALECT).into_offset_iter() {
         match event {
             Event::Start(tag) => {
@@ -299,12 +331,8 @@ fn edits(source: &str, tier: Tier) -> Vec<Edit> {
                     Tag::Emphasis => collector.emphasis(&range, 1),
                     Tag::Strong => collector.emphasis(&range, 2),
                     Tag::Heading { level, .. } => collector.heading(&range, level as usize),
-                    Tag::Table(alignments) => table = Some((alignments, Vec::new())),
-                    Tag::TableCell => {
-                        if let Some((_, cells)) = table.as_mut() {
-                            cells.push(range.clone());
-                        }
-                    }
+                    Tag::Table(alignments) => collector.table_start(alignments),
+                    Tag::TableCell => collector.table_cell(range),
                     _ => {}
                 }
             }
@@ -312,26 +340,17 @@ fn edits(source: &str, tier: Tier) -> Vec<Edit> {
                 match end {
                     TagEnd::List(_) => collector.list_end(),
                     TagEnd::Item | TagEnd::BlockQuote(_) => collector.leave(),
-                    TagEnd::TableHead | TagEnd::TableRow => {
-                        if let Some((alignments, cells)) = table.as_mut() {
-                            let head = matches!(end, TagEnd::TableHead);
-                            collector.table_row(&range, std::mem::take(cells), head, alignments);
-                        }
-                    }
-                    TagEnd::Table => table = None,
+                    TagEnd::TableHead => collector.table_row_end(&range, true),
+                    TagEnd::TableRow => collector.table_row_end(&range, false),
+                    TagEnd::Table => collector.table_end(),
                     _ => {}
                 }
-                if is_block_end(end) && collector.depth == 0 {
-                    collector.top_level_end = Some(range.end);
+                if is_block_end(end) && collector.is_top_level() {
+                    collector.top_level = TopLevelSpacing::AfterBlock;
                 }
             }
             Event::HardBreak => collector.hard_break(&range),
-            Event::Rule => {
-                collector.block_start(&Tag::Paragraph, &range);
-                if collector.depth == 0 {
-                    collector.top_level_end = Some(range.end);
-                }
-            }
+            Event::Rule => collector.rule(&range),
             _ => {}
         }
     }
@@ -390,25 +409,33 @@ impl Collector<'_> {
         });
     }
 
+    fn is_top_level(&self) -> bool {
+        self.nested.is_empty()
+    }
+
+    fn current_frame(&self) -> &ContainerFrame {
+        self.nested.last().unwrap_or(&self.root)
+    }
+
+    fn current_frame_mut(&mut self) -> &mut ContainerFrame {
+        self.nested.last_mut().unwrap_or(&mut self.root)
+    }
+
     fn enter(&mut self) {
-        self.depth += 1;
-        self.previous.push(None);
+        self.nested.push(ContainerFrame::default());
     }
 
     fn leave(&mut self) {
-        self.depth -= 1;
-        self.previous.pop();
+        self.nested.pop();
     }
 
-    /// A block begins: forget any adjacent list and, at the top level, make
-    /// sure a blank line separates it from the block before.
-    fn block_start(&mut self, tag: &Tag<'_>, range: &Range<usize>) {
-        if !matches!(tag, Tag::List(_)) {
-            self.previous[self.depth] = None;
-        }
-        if self.tier == Tier::Full && self.depth == 0 {
+    fn separate_top_level_block(&mut self, range: &Range<usize>) {
+        if self.tier == Tier::Full
+            && self.is_top_level()
+            && self.top_level == TopLevelSpacing::AfterBlock
+        {
             let start = line_start(self.source, range.start);
-            if self.top_level_end.is_some() && start > 0 {
+            if start > 0 {
                 let before = line_start(self.source, start - 1);
                 if !self.source[before..start - 1].trim().is_empty() {
                     self.push(start..start, "\n");
@@ -417,59 +444,79 @@ impl Collector<'_> {
         }
     }
 
+    /// A block begins: forget any adjacent list and, at the top level, make
+    /// sure a blank line separates it from the block before.
+    fn block_start(&mut self, tag: &Tag<'_>, range: &Range<usize>) {
+        if !matches!(tag, Tag::List(_)) {
+            self.current_frame_mut().previous_list = None;
+        }
+        self.separate_top_level_block(range);
+    }
+
+    fn rule(&mut self, range: &Range<usize>) {
+        self.current_frame_mut().previous_list = None;
+        self.separate_top_level_block(range);
+        if self.is_top_level() {
+            self.top_level = TopLevelSpacing::AfterBlock;
+        }
+    }
+
     fn list_start(&mut self, start: Option<u64>) {
-        let adjacent = self.previous[self.depth];
-        let marker = match start {
-            None => Marker::Bullet(if adjacent == Some(Marker::Bullet('-')) {
-                '*'
-            } else {
-                '-'
-            }),
-            Some(_) => Marker::Ordered(if adjacent == Some(Marker::Ordered('.')) {
-                ')'
-            } else {
-                '.'
-            }),
+        let adjacent = self.current_frame().previous_list;
+        let state = match start {
+            None => ListState::Bullet {
+                marker: if adjacent == Some(Marker::Bullet('-')) {
+                    '*'
+                } else {
+                    '-'
+                },
+            },
+            Some(start) => ListState::Ordered {
+                delimiter: if adjacent == Some(Marker::Ordered('.')) {
+                    ')'
+                } else {
+                    '.'
+                },
+                start,
+                items: 0,
+            },
         };
-        self.lists.push(ListState {
-            marker,
-            start: start.unwrap_or(1),
-            items: 0,
-        });
+        self.lists.push(state);
     }
 
     fn list_end(&mut self) {
         if let Some(list) = self.lists.pop() {
-            self.previous[self.depth] = Some(list.marker);
+            self.current_frame_mut().previous_list = Some(list.marker());
         }
     }
 
     fn item_start(&mut self, range: &Range<usize>) {
-        let source = self.source;
-        let Some(list) = self.lists.last_mut() else {
-            return;
-        };
-        let index = list.items;
-        list.items += 1;
-        let marker = list.marker;
-        let start = list.start;
-        let item = token_start(source, range.start)..range.end;
-        let (old_marker_end, new) = match marker {
-            Marker::Bullet(bullet) => (item.start + 1, bullet.to_string()),
-            Marker::Ordered(delimiter) => {
-                let digits = source[item.start..]
-                    .bytes()
-                    .take_while(u8::is_ascii_digit)
-                    .count();
-                // Past the marker limit the item would stop being a list item.
-                let new = match start + index {
-                    number if number <= MAX_MARKER => format!("{number}{delimiter}"),
-                    _ => format!("{}{delimiter}", &source[item.start..item.start + digits]),
-                };
-                (item.start + digits + 1, new)
-            }
-        };
-        self.remark(&item, old_marker_end, &new);
+        if let Some(list) = self.lists.last_mut() {
+            let source = self.source;
+            let item = token_start(source, range.start)..range.end;
+            let (old_marker_end, new) = match list {
+                ListState::Bullet { marker } => (item.start + 1, marker.to_string()),
+                ListState::Ordered {
+                    delimiter,
+                    start,
+                    items,
+                } => {
+                    let index = *items;
+                    *items += 1;
+                    let digits = source[item.start..]
+                        .bytes()
+                        .take_while(u8::is_ascii_digit)
+                        .count();
+                    // Past the marker limit the item would stop being a list item.
+                    let new = match *start + index {
+                        number if number <= MAX_MARKER => format!("{number}{delimiter}"),
+                        _ => format!("{}{delimiter}", &source[item.start..item.start + digits]),
+                    };
+                    (item.start + digits + 1, new)
+                }
+            };
+            self.remark(&item, old_marker_end, &new);
+        }
         self.enter();
     }
 
@@ -576,25 +623,47 @@ impl Collector<'_> {
         );
     }
 
-    fn table_row(
-        &mut self,
-        range: &Range<usize>,
-        cells: Vec<Range<usize>>,
-        head: bool,
-        alignments: &[Alignment],
-    ) {
+    fn table_start(&mut self, alignments: Vec<Alignment>) {
+        self.table = TableState::InTable {
+            alignments,
+            row_cells: Vec::new(),
+        };
+    }
+
+    fn table_cell(&mut self, range: Range<usize>) {
+        if let TableState::InTable { row_cells, .. } = &mut self.table {
+            row_cells.push(range);
+        }
+    }
+
+    fn table_end(&mut self) {
+        self.table = TableState::Outside;
+    }
+
+    fn table_row_end(&mut self, range: &Range<usize>, head: bool) {
+        let TableState::InTable {
+            alignments,
+            row_cells,
+        } = &mut self.table
+        else {
+            return;
+        };
+        let cells = std::mem::take(row_cells);
         if self.tier != Tier::Full || cells.is_empty() {
             return;
         }
         let source = self.source;
-        let cells: Vec<&str> = cells
+        let cell_texts: Vec<&str> = cells
             .iter()
             .map(|cell| source[cell.clone()].trim())
             .collect();
-        let row = format!("| {} |", cells.join(" | "));
+        let row = format!("| {} |", cell_texts.join(" | "));
         let start = token_start(source, range.start);
         let end = line_end(source, start);
-        self.push(start..end, row);
+        self.edits.push(Edit {
+            range: start..end,
+            text: row,
+        });
         if head {
             let delimiter_start = end + 1;
             if delimiter_start >= source.len() {
@@ -604,7 +673,7 @@ impl Collector<'_> {
             let line = &source[delimiter_start..delimiter_end];
             let column = start - line_start(source, start);
             let prefix = column.min(line.find(['|', '-', ':']).unwrap_or(line.len()));
-            let cells: Vec<&str> = alignments
+            let delimiter_cells: Vec<&str> = alignments
                 .iter()
                 .map(|alignment| match alignment {
                     Alignment::None => "---",
@@ -613,10 +682,10 @@ impl Collector<'_> {
                     Alignment::Center => ":-:",
                 })
                 .collect();
-            self.push(
-                delimiter_start + prefix..delimiter_end,
-                format!("| {} |", cells.join(" | ")),
-            );
+            self.edits.push(Edit {
+                range: delimiter_start + prefix..delimiter_end,
+                text: format!("| {} |", delimiter_cells.join(" | ")),
+            });
         }
     }
 
@@ -632,6 +701,13 @@ impl Collector<'_> {
 /// Strip trailing whitespace, collapse blank-line runs and end with exactly
 /// one newline, leaving code and HTML blocks untouched.
 fn tidy_lines(text: &str) -> String {
+    #[derive(Clone, Copy)]
+    enum LineState {
+        Start,
+        Content,
+        PendingBlank,
+    }
+
     let mut protected: Vec<Range<usize>> = Vec::new();
     for (event, range) in Parser::new_ext(text, DIALECT).into_offset_iter() {
         if matches!(
@@ -645,38 +721,37 @@ fn tidy_lines(text: &str) -> String {
         }
     }
     let mut out = String::with_capacity(text.len());
-    let mut blank_run = true; // Drops leading blank lines.
+    let mut state = LineState::Start;
     let mut cursor = 0;
     for line in text.split_inclusive('\n') {
         let span = cursor..cursor + line.len();
         cursor = span.end;
         let content = line.strip_suffix('\n').unwrap_or(line);
-        if protected
+        let is_protected = protected
             .iter()
-            .any(|range| range.start < span.end && span.start < range.end)
-        {
+            .any(|range| range.start < span.end && span.start < range.end);
+        if is_protected {
+            if matches!(state, LineState::PendingBlank) {
+                out.push('\n');
+            }
             out.push_str(content);
             out.push('\n');
-            blank_run = false;
+            state = LineState::Content;
             continue;
         }
         let trimmed = content.trim_end_matches([' ', '\t']);
         if trimmed.is_empty() {
-            if !blank_run {
+            if matches!(state, LineState::Content) {
+                state = LineState::PendingBlank;
+            }
+        } else {
+            if matches!(state, LineState::PendingBlank) {
                 out.push('\n');
             }
-            blank_run = true;
-        } else {
             out.push_str(trimmed);
             out.push('\n');
-            blank_run = false;
+            state = LineState::Content;
         }
-    }
-    while out.ends_with("\n\n") {
-        out.pop();
-    }
-    if out.trim().is_empty() {
-        out.clear();
     }
     out
 }
@@ -835,5 +910,44 @@ mod tests {
             written.written && !written.succeeded(),
             "b.md stays skipped"
         );
+    }
+
+    #[test]
+    fn bom_prefixed_frontmatter_is_formatted_cleanly() {
+        let input = "\u{feff}---\nb: 2\ntype: Note\n---\n# H\n";
+        let formatted = format_markdown(input).unwrap();
+        assert_eq!(formatted, "---\ntype: Note\nb: 2\n---\n\n# H\n");
+        assert_eq!(format(&formatted), formatted);
+    }
+
+    #[test]
+    fn nested_lists_tables_and_rules_preserve_boundaries() {
+        let input = "---\ntype: Note\n---\n1. first\n   *   nested\n   3) sub\n1. second\n\n---\n\n|  A |B|\n|:---|---:|\n| 1 | 2 |\n";
+        assert_eq!(
+            format(input),
+            "---\ntype: Note\n---\n\n1. first\n   - nested\n   3. sub\n2. second\n\n---\n\n| A | B |\n| :-- | --: |\n| 1 | 2 |\n"
+        );
+    }
+
+    #[test]
+    fn collector_item_start_with_empty_lists_does_not_underflow() {
+        let mut collector = Collector {
+            source: "- item\n",
+            tier: Tier::Core,
+            edits: Vec::new(),
+            lists: Vec::new(),
+            root: ContainerFrame::default(),
+            nested: Vec::new(),
+            top_level: TopLevelSpacing::BeforeFirstBlock,
+            table: TableState::Outside,
+        };
+        collector.item_start(&(0..2));
+        collector.leave();
+    }
+
+    #[test]
+    fn tidy_lines_collapses_blank_runs_and_trims_trailing_blanks() {
+        let input = "\n\nalpha\n\n\n\nbeta\n\n```md\na\n\n\nb\n```\n\n\n";
+        assert_eq!(tidy_lines(input), "alpha\n\nbeta\n\n```md\na\n\n\nb\n```\n");
     }
 }

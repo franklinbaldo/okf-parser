@@ -19,7 +19,10 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import os
+import shutil
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -35,8 +38,7 @@ def _record_line(name: str, payload: bytes) -> str:
     return f"{name},sha256={digest},{len(payload)}"
 
 
-def ship(wheel: Path, library: Path) -> str:
-    """Add `library` beside the wheel's executable and return its member name."""
+def _stage_wheel(wheel: Path, library_name: str, payload: bytes) -> tuple[str, Path]:
     with zipfile.ZipFile(wheel) as source:
         entries = [(info, source.read(info.filename)) for info in source.infolist()]
     names = [info.filename for info, _ in entries]
@@ -44,7 +46,7 @@ def ship(wheel: Path, library: Path) -> str:
     if len(executables) != 1:
         msg = f"{wheel.name}: expected one okf-parser executable, found {executables}"
         raise ShipError(msg)
-    member = executables[0].rsplit("/", 1)[0] + "/" + library.name
+    member = executables[0].rsplit("/", 1)[0] + "/" + library_name
     if member in names:
         msg = f"{wheel.name}: already ships {member}"
         raise ShipError(msg)
@@ -52,26 +54,41 @@ def ship(wheel: Path, library: Path) -> str:
     if len(records) != 1:
         msg = f"{wheel.name}: expected one RECORD, found {records}"
         raise ShipError(msg)
-    payload = library.read_bytes()
-    temporary = wheel.with_suffix(".tmp")
+    fd, tmp_name = tempfile.mkstemp(dir=wheel.parent, prefix=f".{wheel.name}.", suffix=".tmp")
+    os.close(fd)
+    temporary = Path(tmp_name)
     library_info = zipfile.ZipInfo(member, date_time=(1980, 1, 1, 0, 0, 0))
     library_info.external_attr = 0o100755 << 16
     library_info.compress_type = zipfile.ZIP_DEFLATED
     shipped = False
-    with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED) as target:
-        for info, data in entries:
-            # The library goes in before the .dist-info files, which stay last.
-            if not shipped and ".dist-info/" in info.filename:
-                target.writestr(library_info, payload)
-                shipped = True
-            if info.filename != records[0]:
-                target.writestr(info, data)
-                continue
-            lines = data.decode("utf-8").splitlines()
-            rest = [line for line in lines if not line.startswith(records[0] + ",")]
-            rest.extend((_record_line(member, payload), f"{records[0]},,"))
-            target.writestr(info, ("\n".join(rest) + "\n").encode("utf-8"))
-    temporary.replace(wheel)
+    try:
+        with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED) as target:
+            for info, data in entries:
+                # The library goes in before the .dist-info files, which stay last.
+                if not shipped and ".dist-info/" in info.filename:
+                    target.writestr(library_info, payload)
+                    shipped = True
+                if info.filename != records[0]:
+                    target.writestr(info, data)
+                    continue
+                lines = data.decode("utf-8").splitlines()
+                rest = [line for line in lines if not line.startswith(records[0] + ",")]
+                rest.extend((_record_line(member, payload), f"{records[0]},,"))
+                target.writestr(info, ("\n".join(rest) + "\n").encode("utf-8"))
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
+    return member, temporary
+
+
+def ship(wheel: Path, library: Path) -> str:
+    """Add `library` beside the wheel's executable and return its member name."""
+    payload = library.read_bytes()
+    member, temporary = _stage_wheel(wheel, library.name, payload)
+    try:
+        temporary.replace(wheel)
+    finally:
+        temporary.unlink(missing_ok=True)
     return member
 
 
@@ -81,13 +98,35 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--library", type=Path, required=True)
     parser.add_argument("wheels", nargs="+", type=Path)
     arguments = parser.parse_args(argv)
+    staged: list[tuple[Path, str, Path]] = []
+    backups: list[tuple[Path, Path]] = []
     try:
+        payload = arguments.library.read_bytes()
         for wheel in arguments.wheels:
-            member = ship(wheel, arguments.library)
+            member, temporary = _stage_wheel(wheel, arguments.library.name, payload)
+            staged.append((wheel, member, temporary))
+        for wheel, _member, temporary in staged:
+            fd, bak_name = tempfile.mkstemp(
+                dir=wheel.parent, prefix=f".{wheel.name}.", suffix=".bak"
+            )
+            os.close(fd)
+            backup = Path(bak_name)
+            shutil.copy2(wheel, backup)
+            backups.append((wheel, backup))
+            temporary.replace(wheel)
+        for wheel, member, _temporary in staged:
             sys.stdout.write(f"{wheel.name}: ships {member}\n")
     except (ShipError, OSError, zipfile.BadZipFile) as exc:
+        for wheel, backup in reversed(backups):
+            if backup.exists():
+                backup.replace(wheel)
         sys.stderr.write(f"ship_libduckdb: {exc}\n")
         return 1
+    finally:
+        for _wheel, _member, temporary in staged:
+            temporary.unlink(missing_ok=True)
+        for _wheel, backup in backups:
+            backup.unlink(missing_ok=True)
     return 0
 
 

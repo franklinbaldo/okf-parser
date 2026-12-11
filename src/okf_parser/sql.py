@@ -71,25 +71,50 @@ class SqlResult:
         return len(self.rows)
 
 
+_MATCHING_CLOSERS: dict[str, str] = {"(": ")", "[": "]"}
+
+
+def _scan_quoted(text: str, start: int, quote: str) -> int:
+    """Return the index right after a SQL quoted span, handling doubled quotes."""
+    index = start + 1
+    length = len(text)
+    while index < length:
+        if text[index] == quote:
+            if index + 1 < length and text[index + 1] == quote:
+                index += 2
+                continue
+            return index + 1
+        index += 1
+    msg = f"unclosed quote {quote!r} in SQL type fragment: {text!r}"
+    raise ValueError(msg)
+
+
 def _split_top_level(text: str) -> list[str]:
     """Split ``text`` at commas outside parentheses, brackets and quotes."""
     parts: list[str] = []
-    depth = 0
-    quote: str | None = None
+    stack: list[str] = []
     start = 0
-    for index, character in enumerate(text):
-        if quote is not None:
-            if character == quote:
-                quote = None
-        elif character in "\"'":
-            quote = character
-        elif character in "([":
-            depth += 1
-        elif character in ")]":
-            depth -= 1
-        elif character == "," and depth == 0:
+    index = 0
+    length = len(text)
+    while index < length:
+        character = text[index]
+        if character in ('"', "'"):
+            index = _scan_quoted(text, index, character)
+            continue
+        if character in _MATCHING_CLOSERS:
+            stack.append(_MATCHING_CLOSERS[character])
+        elif character in (")", "]"):
+            if not stack or stack[-1] != character:
+                msg = f"unbalanced delimiter {character!r} in SQL type fragment: {text!r}"
+                raise ValueError(msg)
+            stack.pop()
+        elif character == "," and not stack:
             parts.append(text[start:index].strip())
             start = index + 1
+        index += 1
+    if stack:
+        msg = f"unclosed delimiter(s) in SQL type fragment: {text!r}"
+        raise ValueError(msg)
     parts.append(text[start:].strip())
     return [part for part in parts if part]
 
