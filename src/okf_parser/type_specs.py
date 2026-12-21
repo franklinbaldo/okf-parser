@@ -1,8 +1,8 @@
 """Derive the specification-document path of a producer-defined type.
 
 The ``OKF010``/``OKF011`` rules that use this path run natively
-(``okf-engine/src/specs.rs``); the slug is kept here only for the Python
-writers that still name files by type until RFC 0024 phase 4 moves them.
+(``okf-engine/src/specs.rs``); this helper remains for Python callers such
+as ``declared_schema_relative_path`` that derive type-scoped filenames.
 Both implementations are pinned by ``conformance/type-spec-slugs.json``.
 
 The path is *derived* rather than declared. A ``spec:`` frontmatter field would

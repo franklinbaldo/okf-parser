@@ -112,3 +112,48 @@ def test_format_surfaces_invalid_and_rejects_protocol_mismatch(
     with pytest.raises(GitCommitMessageError) as protocol_err:
         validate_git_commit_message("Subject")
     assert protocol_err.value.code == "GIT_MESSAGE_PROTOCOL"
+
+
+def test_format_rejects_invalid_messages_via_native_protocol() -> None:
+    from types import MappingProxyType  # noqa: PLC0415
+
+    from okf_parser.git_commit import GitCommitMessage  # noqa: PLC0415
+
+    multiline = GitCommitMessage(
+        subject="First\nSecond",
+        authored_metadata=MappingProxyType({}),
+        effective_frontmatter=MappingProxyType({"type": "Commit", "title": "First\nSecond"}),
+        body="",
+        has_envelope=False,
+        source_digest="src",
+        parsed_digest="parsed",
+    )
+    with pytest.raises(GitCommitMessageError) as multiline_err:
+        format_git_commit_message(multiline)
+    assert multiline_err.value.code == "GIT_MESSAGE_SUBJECT_MULTILINE"
+
+    reserved = GitCommitMessage(
+        subject="Subject",
+        authored_metadata=MappingProxyType({"title": "Shadow"}),
+        effective_frontmatter=MappingProxyType({"type": "Commit", "title": "Subject"}),
+        body="",
+        has_envelope=True,
+        source_digest="src",
+        parsed_digest="parsed",
+    )
+    with pytest.raises(GitCommitMessageError) as reserved_err:
+        format_git_commit_message(reserved)
+    assert reserved_err.value.code == "GIT_MESSAGE_RESERVED_KEY"
+
+    duplicate = GitCommitMessage(
+        subject="Subject",
+        authored_metadata=MappingProxyType({"type": "Change"}),
+        effective_frontmatter=MappingProxyType({"type": "Change", "title": "Subject"}),
+        body="--- okf\ntype: Other\n---",
+        has_envelope=True,
+        source_digest="src",
+        parsed_digest="parsed",
+    )
+    with pytest.raises(GitCommitMessageError) as duplicate_err:
+        format_git_commit_message(duplicate)
+    assert duplicate_err.value.code == "GIT_MESSAGE_DUPLICATE_ENVELOPE"

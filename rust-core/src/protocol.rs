@@ -16,7 +16,6 @@ use okf_db::export::ExportOptions;
 use okf_db::import::{ConflictPolicy, ImportReport, TypedImportRequest};
 use okf_db::query::{QueryError, QueryOptions, QueryResult, query_bundle};
 use okf_db::relational::{RelationalSchema, RelationalSchemaError, parse_relational_schema};
-use okf_db::source::SourceRows;
 use okf_db::typed::TypedTableError;
 use okf_engine::check::{CheckError, CheckReport};
 use okf_engine::format::FormatTreeError;
@@ -753,16 +752,74 @@ pub fn apply(request: &str) -> Result<Response<ApplyAnswer>, serde_json::Error> 
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReadSourceRequest {
-    source: String,
+struct InventoryRequest {
+    path: PathBuf,
+    #[serde(default)]
+    exclude: Vec<String>,
+    #[serde(default)]
+    digests: bool,
 }
 
-/// `__read-source`: every row of a DuckDB-readable source, for `import`.
-pub fn read_source(request: &str) -> Result<Response<SourceRows>, serde_json::Error> {
-    let request: ReadSourceRequest = serde_json::from_str(request)?;
-    Ok(okf_db::source::read_source(&request.source)
-        .map_err(|error| ProtocolError::request(&error))
+/// `__inventory`: concepts counted by type and optionally per-concept digests.
+pub fn inventory(
+    request: &str,
+) -> Result<Response<okf_engine::check::Inventory>, serde_json::Error> {
+    let request: InventoryRequest = serde_json::from_str(request)?;
+    Ok(
+        crate::commands::inventory(&request.path, &request.exclude, request.digests)
+            .map_err(|error| ProtocolError::from_load(&error))
+            .into(),
+    )
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphRequest {
+    path: PathBuf,
+    #[serde(default)]
+    exclude: Vec<String>,
+}
+
+/// `__graph`: the resolved concept graph summary for a bundle.
+pub fn graph(request: &str) -> Result<Response<crate::commands::GraphReport>, serde_json::Error> {
+    let request: GraphRequest = serde_json::from_str(request)?;
+    Ok(crate::commands::graph(&request.path, &request.exclude)
+        .map_err(|error| ProtocolError::from_load(&error))
         .into())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FormatTextRequest {
+    documents: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum FormatTextOutcome {
+    Formatted { text: String },
+    Skipped { error: String },
+}
+
+#[derive(Debug, Serialize)]
+pub struct FormatTextAnswer {
+    documents: Vec<FormatTextOutcome>,
+}
+
+/// `__format-text`: format Markdown strings without touching the filesystem.
+pub fn format_text(request: &str) -> Result<Response<FormatTextAnswer>, serde_json::Error> {
+    let request: FormatTextRequest = serde_json::from_str(request)?;
+    let documents = request
+        .documents
+        .iter()
+        .map(|text| match okf_engine::format::format_markdown(text) {
+            Ok(formatted) => FormatTextOutcome::Formatted { text: formatted },
+            Err(error) => FormatTextOutcome::Skipped {
+                error: error.to_string(),
+            },
+        })
+        .collect();
+    Ok(Ok(FormatTextAnswer { documents }).into())
 }
 
 #[derive(Debug, Deserialize)]
@@ -1235,6 +1292,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(value["error"]["kind"], "request");
     }
+
+    #[test]
+    fn inventory_and_graph_protocol_commands_return_reports() {
+        let root = bundle(
+            "inv-graph",
+            &[
+                ("a.md", "---\ntype: Note\ntitle: A\n---\nSee [B](b.md).\n"),
+                ("b.md", "---\ntype: Note\ntitle: B\n---\nBody.\n"),
+            ],
+        );
+        let inv_req = serde_json::json!({"path": root, "digests": true}).to_string();
+        let inv = serde_json::to_value(inventory(&inv_req).unwrap()).unwrap();
+        assert_eq!(inv["protocol"], PROTOCOL_VERSION);
+        assert_eq!(inv["result"]["types"][0]["concept_type"], "Note");
+        assert_eq!(inv["result"]["types"][0]["concept_count"], 2);
+        assert_eq!(inv["result"]["digests"].as_array().unwrap().len(), 2);
+
+        let graph_req = serde_json::json!({"path": root}).to_string();
+        let gr = serde_json::to_value(graph(&graph_req).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(gr["protocol"], PROTOCOL_VERSION);
+        assert_eq!(gr["result"]["nodes"], 2);
+        assert_eq!(gr["result"]["edges"], 1);
+    }
+
+    #[test]
+    fn format_text_and_parse_emit_expected_shapes() {
+        let fmt_req =
+            serde_json::json!({"documents": ["---\nb: 2\na: 1\n---\n*hi*\n"]}).to_string();
+        let fmt = serde_json::to_value(format_text(&fmt_req).unwrap()).unwrap();
+        assert_eq!(fmt["protocol"], PROTOCOL_VERSION);
+        assert_eq!(
+            fmt["result"]["documents"][0]["text"],
+            "---\na: 1\nb: 2\n---\n\n*hi*\n"
+        );
+
+        let parse_req = serde_json::json!({
+            "documents": [
+                {"text": "---\nb: 2\na: 1\n---\nBody\n"},
+                {"text": "Plain\n", "optional": true}
+            ]
+        })
+        .to_string();
+        let parsed = serde_json::to_value(parse(&parse_req).unwrap()).unwrap();
+        assert_eq!(
+            parsed["result"]["documents"][0]["frontmatter_json"],
+            r#"{"a":"1","b":"2"}"#
+        );
+        assert!(parsed["result"]["documents"][1]["frontmatter_json"].is_null());
+    }
+
+    #[test]
+    fn git_commit_format_returns_invalid_for_bad_authored_message() {
+        let req = serde_json::json!({
+            "format": {
+                "subject": "Line 1\nLine 2",
+                "authored_metadata": {},
+                "body": "",
+                "has_envelope": false
+            }
+        })
+        .to_string();
+        let value = serde_json::to_value(git_commit(&req).unwrap()).unwrap();
+        assert_eq!(value["protocol"], PROTOCOL_VERSION);
+        assert_eq!(
+            value["result"]["invalid"]["code"],
+            "GIT_MESSAGE_SUBJECT_MULTILINE"
+        );
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1304,7 +1430,7 @@ pub enum GitCommitAnswer {
 
 /// `__git-commit`: parse and validate a commit message, or format one.
 pub fn git_commit(request: &str) -> Result<Response<GitCommitAnswer>, serde_json::Error> {
-    use okf_engine::git_commit::{format, validate};
+    use okf_engine::git_commit::{try_format, validate};
     let answer = match serde_json::from_str(request)? {
         GitCommitRequest::Parse {
             source,
@@ -1313,7 +1439,10 @@ pub fn git_commit(request: &str) -> Result<Response<GitCommitAnswer>, serde_json
             Ok(message) => GitCommitAnswer::Message(message),
             Err(error) => GitCommitAnswer::Invalid(error),
         },
-        GitCommitRequest::Format(authored) => GitCommitAnswer::Text(format(&authored)),
+        GitCommitRequest::Format(authored) => match try_format(&authored) {
+            Ok(text) => GitCommitAnswer::Text(text),
+            Err(error) => GitCommitAnswer::Invalid(error),
+        },
     };
     Ok(Ok(answer).into())
 }

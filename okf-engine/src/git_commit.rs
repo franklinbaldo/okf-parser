@@ -327,10 +327,49 @@ impl<'a> CommitEnvelope<'a> {
     }
 }
 
-/// Validate and format a message idempotently, rejecting inconsistent
-/// `has_envelope: false` with non-empty `authored_metadata`.
+/// Validate and format a message idempotently, rejecting invalid subjects,
+/// reserved or invalid metadata, duplicate envelopes, plain bodies opening
+/// with `--- okf`, and inconsistent `has_envelope: false` with metadata.
 pub fn try_format(message: &Authored) -> Result<String, CommitMessageError> {
+    if message.subject.trim().is_empty() {
+        return Err(CommitMessageError::new(
+            "GIT_MESSAGE_EMPTY_SUBJECT",
+            "commit subject must be non-empty",
+            Some(1),
+        ));
+    }
+    if message.subject.contains('\n') || message.subject.contains('\r') {
+        return Err(CommitMessageError::new(
+            "GIT_MESSAGE_SUBJECT_MULTILINE",
+            "commit subject must be a single line",
+            Some(1),
+        ));
+    }
     let envelope = CommitEnvelope::validate(message)?;
+    match envelope {
+        CommitEnvelope::Present(authored) => {
+            effective_type(authored, 3)?;
+            if message.body.lines().any(|line| line == ENVELOPE) {
+                return Err(CommitMessageError::new(
+                    "GIT_MESSAGE_DUPLICATE_ENVELOPE",
+                    "commit message contains more than one OKF envelope",
+                    None,
+                ));
+            }
+        }
+        CommitEnvelope::Plain => {
+            if message.body == ENVELOPE
+                || message.body.starts_with("--- okf\n")
+                || message.body.starts_with("--- okf\r\n")
+            {
+                return Err(CommitMessageError::new(
+                    "GIT_MESSAGE_ENVELOPE",
+                    "plain commit body must not open with '--- okf'",
+                    None,
+                ));
+            }
+        }
+    }
     Ok(envelope.render(&message.subject, &message.body))
 }
 
@@ -465,6 +504,84 @@ mod tests {
         assert_eq!(
             parsed.authored_metadata["note"].as_str(),
             Some("line1\n--- \nline2\n")
+        );
+    }
+
+    #[test]
+    fn try_format_enforces_subject_metadata_and_body_invariants() {
+        let base =
+            |subject: &str, meta: Map<String, Value>, body: &str, has_envelope: bool| Authored {
+                subject: subject.into(),
+                authored_metadata: meta,
+                body: body.into(),
+                has_envelope,
+            };
+
+        assert_eq!(
+            try_format(&base("   ", Map::new(), "", false))
+                .unwrap_err()
+                .code,
+            "GIT_MESSAGE_EMPTY_SUBJECT"
+        );
+        assert_eq!(
+            try_format(&base("Line 1\nLine 2", Map::new(), "", false))
+                .unwrap_err()
+                .code,
+            "GIT_MESSAGE_SUBJECT_MULTILINE"
+        );
+        assert_eq!(
+            try_format(&base("Line 1\rLine 2", Map::new(), "", false))
+                .unwrap_err()
+                .code,
+            "GIT_MESSAGE_SUBJECT_MULTILINE"
+        );
+
+        let mut reserved = Map::new();
+        reserved.insert("title".into(), Value::String("Shadow".into()));
+        assert_eq!(
+            try_format(&base("Subject", reserved, "", true))
+                .unwrap_err()
+                .code,
+            "GIT_MESSAGE_RESERVED_KEY"
+        );
+
+        let mut bad_type = Map::new();
+        bad_type.insert("type".into(), Value::String("   ".into()));
+        assert_eq!(
+            try_format(&base("Subject", bad_type, "", true))
+                .unwrap_err()
+                .code,
+            "GIT_MESSAGE_TYPE"
+        );
+
+        assert_eq!(
+            try_format(&base(
+                "Subject",
+                Map::new(),
+                "text\n--- okf\ntype: Change",
+                true
+            ))
+            .unwrap_err()
+            .code,
+            "GIT_MESSAGE_DUPLICATE_ENVELOPE"
+        );
+
+        assert_eq!(
+            try_format(&base(
+                "Subject",
+                Map::new(),
+                "--- okf\ntype: Change\n---",
+                false
+            ))
+            .unwrap_err()
+            .code,
+            "GIT_MESSAGE_ENVELOPE"
+        );
+        assert_eq!(
+            try_format(&base("Subject", Map::new(), "--- okf", false))
+                .unwrap_err()
+                .code,
+            "GIT_MESSAGE_ENVELOPE"
         );
     }
 }

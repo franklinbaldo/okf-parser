@@ -9,8 +9,6 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, model_validator
 
-from okf_parser.digests import canonical_json
-
 type YamlValue = str | None | list[YamlValue] | dict[str, YamlValue]
 """OKF frontmatter with mapping/list structure and scalar spelling preserved."""
 
@@ -115,6 +113,7 @@ class ParsedDocument(BaseModel):
 
     path: Path
     frontmatter: dict[str, YamlValue]
+    frontmatter_json: str
     body: str
     source_digest: str
     parsed_digest: str
@@ -134,15 +133,6 @@ class ParsedDocument(BaseModel):
     def description(self) -> str | None:
         """The optional human-readable description."""
         return self._string_field("description")
-
-    @property
-    def frontmatter_json(self) -> str:
-        """The frontmatter's one public JSON spelling: compact, UTF-16 key order.
-
-        The same JCS bytes the parsed digest is taken over, and what the binary
-        emits for ``ConceptRecord.frontmatter_json``.
-        """
-        return canonical_json(self.frontmatter)
 
     def _string_field(self, field: str) -> str | None:
         value = self.frontmatter.get(field)

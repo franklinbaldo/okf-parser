@@ -684,6 +684,8 @@ fn digests(text: &str, mapping: &Map<String, Value>, body: &str) -> (String, Str
 pub struct ParsedText {
     /// `None` only for an optional-frontmatter document without one.
     pub frontmatter: Option<Map<String, Value>>,
+    /// Compact UTF-16-ordered JCS JSON of `frontmatter`; absent exactly when `frontmatter` is.
+    pub frontmatter_json: Option<String>,
     pub body: String,
     pub source_digest: String,
     /// Absent exactly when `frontmatter` is.
@@ -694,6 +696,7 @@ impl ParsedText {
     pub fn without_frontmatter(body: String, source_digest: String) -> Self {
         Self {
             frontmatter: None,
+            frontmatter_json: None,
             body,
             source_digest,
             parsed_digest: None,
@@ -706,8 +709,10 @@ impl ParsedText {
         source_digest: String,
         parsed_digest: String,
     ) -> Self {
+        let frontmatter_json = Some(sorted_json(&frontmatter));
         Self {
             frontmatter: Some(frontmatter),
+            frontmatter_json,
             body,
             source_digest,
             parsed_digest: Some(parsed_digest),
@@ -1476,5 +1481,33 @@ mod tests {
         assert_eq!(concept.typed_name(), Some("Note"));
         concept.concept_type = "   ".into();
         assert_eq!(concept.typed_name(), None);
+    }
+
+    #[test]
+    fn parse_text_matches_content_digest_vectors() {
+        let corpus: Value =
+            serde_json::from_str(include_str!("../../conformance/content-digests.json")).unwrap();
+        for case in corpus["cases"].as_array().unwrap() {
+            let source = case["source"].as_str().unwrap();
+            let parsed = parse_text(source, false).unwrap();
+            assert_eq!(
+                parsed.source_digest,
+                case["source_digest"].as_str().unwrap()
+            );
+            assert_eq!(
+                parsed.parsed_digest.as_deref(),
+                Some(case["parsed_digest"].as_str().unwrap())
+            );
+            let canonical = format!(
+                "[{},{}]",
+                parsed.frontmatter_json.unwrap(),
+                serde_json::to_string(&parsed.body).unwrap()
+            );
+            assert_eq!(canonical, case["parsed_canonical"].as_str().unwrap());
+        }
+        let optional = parse_text("# No frontmatter\n", true).unwrap();
+        assert!(optional.frontmatter.is_none());
+        assert!(optional.frontmatter_json.is_none());
+        assert!(optional.parsed_digest.is_none());
     }
 }

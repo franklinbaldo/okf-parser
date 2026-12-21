@@ -69,14 +69,23 @@ class ParsedText(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     frontmatter: dict[str, YamlValue] | None
+    frontmatter_json: str | None
     body: str
     source_digest: str
     parsed_digest: str | None
 
     @model_validator(mode="after")
     def _validate_frontmatter_and_digest(self) -> Self:
-        if (self.frontmatter is None) != (self.parsed_digest is None):
-            msg = "ParsedText frontmatter and parsed_digest must both be present or both be None"
+        present = (
+            self.frontmatter is not None,
+            self.frontmatter_json is not None,
+            self.parsed_digest is not None,
+        )
+        if any(present) and not all(present):
+            msg = (
+                "ParsedText frontmatter, frontmatter_json, and parsed_digest "
+                "must all be present or all be None"
+            )
             raise ValueError(msg)
         return self
 
@@ -137,12 +146,20 @@ def parse_document_text(path: Path, text: str) -> ParsedDocument:
     [parsed] = parse_texts((text,))
     if isinstance(parsed, DocumentParseError):
         raise parsed
-    if parsed.frontmatter is None or parsed.parsed_digest is None:
-        msg = "okf-parser __parse answered non-optional document without frontmatter or digest"
+    if (
+        parsed.frontmatter is None
+        or parsed.frontmatter_json is None
+        or parsed.parsed_digest is None
+    ):
+        msg = (
+            "okf-parser __parse answered non-optional document without "
+            "frontmatter, frontmatter_json, or digest"
+        )
         raise RustCoreError(msg)
     return ParsedDocument(
         path=path,
         frontmatter=parsed.frontmatter,
+        frontmatter_json=parsed.frontmatter_json,
         body=parsed.body,
         source_digest=parsed.source_digest,
         parsed_digest=parsed.parsed_digest,
