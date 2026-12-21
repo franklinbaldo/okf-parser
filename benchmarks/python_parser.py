@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 from okf_parser.bundle import load_bundle
 from okf_parser.ingestion import discover
 from okf_parser.parser import markdown_facts_batch, parse_texts
+from okf_parser.rust_core import native_binary
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -169,6 +170,14 @@ def main() -> None:
     parser.add_argument("--rust-core", type=Path)
     args = parser.parse_args()
     sizes = [int(value) for value in args.sizes.split(",") if value]
+    if not sizes or any(value < 1 for value in sizes):
+        parser.error("--sizes must contain positive integers")
+    if args.body_paragraphs < 0:
+        parser.error("--body-paragraphs must be non-negative")
+    if args.rounds < 1:
+        parser.error("--rounds must be at least 1")
+    if args.rust_core is not None and not args.rust_core.is_file():
+        parser.error(f"--rust-core path does not exist: {args.rust_core}")
     read_concurrencies = [int(value) for value in args.read_concurrencies.split(",") if value]
     if not read_concurrencies or any(value < 1 for value in read_concurrencies):
         parser.error("--read-concurrencies must contain positive integers")
@@ -176,6 +185,7 @@ def main() -> None:
     report = {
         "runtime": "python",
         "runtime_version": platform.python_version(),
+        "native_binary": str(native_binary()),
         "rounds": args.rounds,
         "body_paragraphs": args.body_paragraphs,
         "read_concurrencies": read_concurrencies,

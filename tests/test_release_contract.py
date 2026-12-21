@@ -557,3 +557,44 @@ def test_verify_contents_rejects_npm_native_without_libduckdb(tmp_path: Path) ->
     build_manifest(tmp_path, release, BUILD_CONTEXT)
     with pytest.raises(ContractError, match=r"missing bin/libduckdb\.so"):
         verify_contents(tmp_path, release / "manifest.json")
+
+
+def test_verify_local_rejects_stray_files_and_subdirectories(tmp_path: Path) -> None:
+    _write_source(tmp_path)
+    release = tmp_path / "release"
+    _write_artifacts(release)
+    build_manifest(tmp_path, release, BUILD_CONTEXT)
+
+    stray = release / "python" / "extra.whl"
+    stray.write_bytes(b"stray")
+    with pytest.raises(ContractError, match="unexpected release artifacts"):
+        verify_local(tmp_path, release / "manifest.json")
+    stray.unlink()
+
+    nested = release / "python" / "subdir"
+    nested.mkdir()
+    with pytest.raises(ContractError, match="unexpected release artifacts"):
+        verify_local(tmp_path, release / "manifest.json")
+
+
+def test_verify_contents_rejects_duplicate_and_symlink_wheel_members(tmp_path: Path) -> None:
+    _write_source(tmp_path)
+    release = tmp_path / "release"
+    _write_artifacts(release)
+    wheel = next((release / "python").glob("*.whl"))
+    with zipfile.ZipFile(wheel, mode="a") as archive:
+        archive.writestr("okf_parser/__init__.py", "duplicate")
+    build_manifest(tmp_path, release, BUILD_CONTEXT)
+    with pytest.raises(ContractError, match="duplicate member"):
+        verify_contents(tmp_path, release / "manifest.json")
+
+    release_symlink = tmp_path / "release-symlink"
+    _write_artifacts(release_symlink)
+    wheel = next((release_symlink / "python").glob("*.whl"))
+    with zipfile.ZipFile(wheel, mode="a") as archive:
+        info = zipfile.ZipInfo("okf_parser/link.py")
+        info.external_attr = 0o120777 << 16
+        archive.writestr(info, "target.py")
+    build_manifest(tmp_path, release_symlink, BUILD_CONTEXT)
+    with pytest.raises(ContractError, match="non-regular member"):
+        verify_contents(tmp_path, release_symlink / "manifest.json")

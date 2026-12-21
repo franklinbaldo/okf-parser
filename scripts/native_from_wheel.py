@@ -89,6 +89,9 @@ def npm_payload(tarball: Path) -> tuple[bytes, bytes]:
                 member = archive.getmember(name)
                 if not member.isfile():
                     raise ArtifactError.npm_member(tarball, name)
+                if name == _NPM_MEMBER and not (member.mode & 0o111):
+                    msg = f"{tarball}: {name} is not executable"
+                    raise ArtifactError(msg)
                 file_object = archive.extractfile(member)
                 if file_object is None:
                     raise ArtifactError.npm_member(tarball, name)
@@ -103,25 +106,80 @@ def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _stage_targets(
+    parent: Path,
+    targets: tuple[tuple[Path, bytes], ...],
+    mode: int,
+    staged: list[tuple[Path, Path]],
+) -> None:
+    for path, payload in targets:
+        fd, tmp_name = tempfile.mkstemp(dir=parent, prefix=f".{path.name}.tmp-")
+        os.close(fd)
+        temporary = Path(tmp_name)
+        staged.append((temporary, path))
+        temporary.write_bytes(payload)
+        temporary.chmod(mode)
+
+
+def _backup_targets(
+    parent: Path,
+    staged: list[tuple[Path, Path]],
+    backups: list[tuple[Path, Path | None, bool]],
+) -> None:
+    for _temporary, path in staged:
+        if path.exists():
+            fd, bak_name = tempfile.mkstemp(dir=parent, prefix=f".{path.name}.bak-")
+            os.close(fd)
+            backup = Path(bak_name)
+            backups.append((path, backup, False))
+            backup.write_bytes(path.read_bytes())
+            backup.chmod(stat.S_IMODE(path.stat().st_mode))
+        else:
+            backups.append((path, None, False))
+
+
+def _rollback_targets(
+    backups: list[tuple[Path, Path | None, bool]], rollback_failed: set[Path]
+) -> None:
+    for path, backup, replaced in reversed(backups):
+        if not replaced:
+            continue
+        try:
+            if backup is not None and backup.exists():
+                backup.replace(path)
+            else:
+                path.unlink(missing_ok=True)
+        except OSError:
+            if backup is not None:
+                rollback_failed.add(backup)
+
+
 def extract(wheel: Path, destination: Path) -> str:
     """Write the wheel executable and its libduckdb verbatim into the npm staging dir."""
     executable, library = wheel_payload(wheel)
-    destination.parent.mkdir(parents=True, exist_ok=True)
     mode = stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH
     staged: list[tuple[Path, Path]] = []
+    backups: list[tuple[Path, Path | None, bool]] = []
+    rollback_failed: set[Path] = set()
     try:
-        for path, payload in ((destination, executable), (destination.parent / _LIBRARY, library)):
-            fd, tmp_name = tempfile.mkstemp(dir=destination.parent, prefix=f".{path.name}.tmp-")
-            os.close(fd)
-            temporary = Path(tmp_name)
-            staged.append((temporary, path))
-            temporary.write_bytes(payload)
-            temporary.chmod(mode)
-        for temporary, path in staged:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        targets = ((destination, executable), (destination.parent / _LIBRARY, library))
+        _stage_targets(destination.parent, targets, mode, staged)
+        _backup_targets(destination.parent, staged, backups)
+        for index, (temporary, path) in enumerate(staged):
             temporary.replace(path)
+            _p, backup, _replaced = backups[index]
+            backups[index] = (path, backup, True)
+    except OSError as exc:
+        _rollback_targets(backups, rollback_failed)
+        msg = f"cannot extract native artifacts into {destination.parent}: {exc}"
+        raise ArtifactError(msg) from exc
     finally:
         for temporary, _path in staged:
             temporary.unlink(missing_ok=True)
+        for _path, backup, _replaced in backups:
+            if backup is not None and backup not in rollback_failed:
+                backup.unlink(missing_ok=True)
     return digest(executable)
 
 
@@ -157,7 +215,7 @@ def main(argv: list[str] | None = None) -> int:
             sha256 = extract(arguments.wheel, arguments.destination)
         else:
             sha256 = verify(arguments.wheel, arguments.tarball)
-    except ArtifactError as exc:
+    except (ArtifactError, OSError) as exc:
         sys.stderr.write(f"native artifact error: {exc}\n")
         return 1
     sys.stdout.write(f"native executable sha256={sha256}\n")

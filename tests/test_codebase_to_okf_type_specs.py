@@ -143,3 +143,39 @@ def test_finalizer_recovers_from_unauthored_stubs_and_handles_codeimportresoluti
     assert after_resolve.returncode == 0, after_resolve.stderr
     assert "docs/types/codeimportresolution.md" in json.loads(after_resolve.stdout)["created_specs"]
     assert validate_path(output, require_spec=SPEC_TEMPLATE, normative_spec=True).is_conformant
+
+
+def test_stub_detection_ignores_reserved_multiline_yaml_and_fenced_todo(tmp_path: Path) -> None:
+    import importlib.util  # noqa: PLC0415
+
+    contract_path = SKILL_ROOT / "scripts" / "codebase_okf_contract.py"
+    if str(contract_path.parent) not in sys.path:
+        sys.path.insert(0, str(contract_path.parent))
+    spec = importlib.util.spec_from_file_location("codebase_okf_contract", contract_path)
+    assert spec is not None
+    assert spec.loader is not None
+    contract = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = contract
+    spec.loader.exec_module(contract)
+
+    idx = tmp_path / "index.md"
+    idx.write_text("# Type Index\n", encoding="utf-8")
+    assert contract.is_unauthored_spec_stub(idx) is False
+
+    authored = tmp_path / "custom.md"
+    authored.write_text(
+        "---\ntype: Spec\ntitle: Custom\ndescription: >\n  Multi-line description.\n---\n\n"
+        "# Custom\n\n```text\nTODO: example inside fence\n```\n",
+        encoding="utf-8",
+    )
+    assert contract.is_unauthored_spec_stub(authored) is False
+
+    unknown_bundle = tmp_path / "unknown"
+    unknown_bundle.mkdir()
+    (unknown_bundle / "item.md").write_text(
+        "---\ntype: UnknownKind\ntitle: X\n---\n\n# X\n", encoding="utf-8"
+    )
+    before = _snapshot(unknown_bundle)
+    result = _run(FINALIZER, unknown_bundle)
+    assert result.returncode == 2
+    assert _snapshot(unknown_bundle) == before

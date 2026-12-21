@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from enum import StrEnum
 from pathlib import Path
 
 from codebase_okf_contract import SPEC_TEMPLATE
@@ -111,6 +112,24 @@ def _cleanup_empty_parents(created_parents: list[Path]) -> None:
             break
 
 
+class PromotionState(StrEnum):
+    """Explicit state machine for promoting staging_dir into output_root."""
+
+    STAGING = "staging"
+    BACKED_UP = "backed_up"
+    PROMOTED = "promoted"
+    ROLLED_BACK = "rolled_back"
+    ROLLBACK_FAILED = "rollback_failed"
+
+
+def _is_under(path: Path, parent: Path) -> bool:
+    try:
+        path.relative_to(parent)
+    except ValueError:
+        return False
+    return True
+
+
 def _promote_staging(staging_dir: Path, output_root: Path, *, force: bool) -> None:
     """Atomically promote a validated staging bundle into output_root on the same filesystem."""
     if not output_root.exists():
@@ -118,10 +137,7 @@ def _promote_staging(staging_dir: Path, output_root: Path, *, force: bool) -> No
         return
     if not output_root.is_dir():
         raise OutputBoundaryError.not_directory(output_root)
-    if not any(output_root.iterdir()):
-        staging_dir.rename(output_root)
-        return
-    if not force:
+    if any(output_root.iterdir()) and not force:
         raise OutputBoundaryError.non_empty()
 
     backup_holder = Path(
@@ -131,16 +147,27 @@ def _promote_staging(staging_dir: Path, output_root: Path, *, force: bool) -> No
         )
     )
     backup_path = backup_holder / "previous"
+    state = PromotionState.STAGING
     try:
         output_root.rename(backup_path)
-        try:
-            staging_dir.rename(output_root)
-        except OSError:
-            if not output_root.exists() and backup_path.exists():
+        state = PromotionState.BACKED_UP
+        staging_dir.rename(output_root)
+        state = PromotionState.PROMOTED
+    except OSError:
+        if state == PromotionState.BACKED_UP and backup_path.exists():
+            try:
                 backup_path.rename(output_root)
-            raise
+                state = PromotionState.ROLLED_BACK
+            except OSError:
+                state = PromotionState.ROLLBACK_FAILED
+        raise
     finally:
-        shutil.rmtree(backup_holder, ignore_errors=True)
+        if state in {
+            PromotionState.STAGING,
+            PromotionState.PROMOTED,
+            PromotionState.ROLLED_BACK,
+        }:
+            shutil.rmtree(backup_holder, ignore_errors=True)
 
 
 def _run(script: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
@@ -218,33 +245,57 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _build_generation_args(
+    source_root: Path, staging_dir: Path, output_root: Path, exclude_dirs: list[str]
+) -> list[str]:
+    generation_args = [str(source_root), str(staging_dir)]
+    if _is_under(output_root, source_root):
+        generation_args.extend(["--exclude-path", str(output_root)])
+    for name in exclude_dirs:
+        generation_args.extend(["--exclude-dir", name])
+    return generation_args
+
+
+def _validate_staged_bundle(staging_dir: Path, finalization: dict[str, object]) -> bool:
+    if finalization.get("conformant") is not True:
+        print("error: type finalization did not report conformant=true", file=sys.stderr)
+        return False
+    report = validate_path(staging_dir, require_spec=SPEC_TEMPLATE, normative_spec=True)
+    if not report.is_conformant:
+        for violation in report.violations:
+            if violation.severity.value == "error":
+                print(
+                    f"{violation.path}: {violation.code}: {violation.message}",
+                    file=sys.stderr,
+                )
+        return False
+    return True
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run source, manifest, and normative finalization as one agent-facing transaction."""
     args = build_parser().parse_args(argv)
     source_root = args.source.resolve()
     output_root = args.output.resolve()
 
-    try:
-        _validate_boundaries(source_root, output_root, force=args.force)
-    except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
-
-    created_parents = _missing_parents(output_root.parent)
-    output_root.parent.mkdir(parents=True, exist_ok=True)
-    staging_holder = Path(
-        tempfile.mkdtemp(
-            prefix=f".{output_root.name[:40]}.okf-stage-",
-            dir=output_root.parent,
-        )
-    )
-    staging_dir = staging_holder / "bundle"
-    generation_args = [str(source_root), str(staging_dir)]
-    for name in args.exclude_dir:
-        generation_args.extend(["--exclude-dir", name])
-
+    created_parents: list[Path] = []
+    staging_holder: Path | None = None
     promoted = False
     try:
+        _validate_boundaries(source_root, output_root, force=args.force)
+        created_parents = _missing_parents(output_root.parent)
+        output_root.parent.mkdir(parents=True, exist_ok=True)
+        staging_holder = Path(
+            tempfile.mkdtemp(
+                prefix=f".{output_root.name[:40]}.okf-stage-",
+                dir=output_root.parent,
+            )
+        )
+        staging_dir = staging_holder / "bundle"
+        generation_args = _build_generation_args(
+            source_root, staging_dir, output_root, args.exclude_dir
+        )
+
         generation = _require_step(GENERATOR, generation_args, "generation")
         metadata = _require_step(
             PROJECT_METADATA,
@@ -252,17 +303,7 @@ def main(argv: list[str] | None = None) -> int:
             "project metadata projection",
         )
         finalization = _require_step(FINALIZER, [str(staging_dir)], "type finalization")
-        if finalization.get("conformant") is not True:
-            print("error: type finalization did not report conformant=true", file=sys.stderr)
-            return 1
-        report = validate_path(staging_dir, require_spec=SPEC_TEMPLATE, normative_spec=True)
-        if not report.is_conformant:
-            for violation in report.violations:
-                if violation.severity.value == "error":
-                    print(
-                        f"{violation.path}: {violation.code}: {violation.message}",
-                        file=sys.stderr,
-                    )
+        if not _validate_staged_bundle(staging_dir, finalization):
             return 1
         _promote_staging(staging_dir, output_root, force=args.force)
         promoted = True
@@ -272,7 +313,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     finally:
-        shutil.rmtree(staging_holder, ignore_errors=True)
+        if staging_holder is not None:
+            shutil.rmtree(staging_holder, ignore_errors=True)
         if not promoted:
             _cleanup_empty_parents(created_parents)
 

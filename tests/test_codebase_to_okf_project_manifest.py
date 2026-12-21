@@ -172,3 +172,28 @@ def _load_script(path: Path) -> ModuleType:
     sys.modules[path.stem] = module
     spec.loader.exec_module(module)
     return module
+
+
+def test_duplicate_dependencies_deduplicated_and_non_owned_concept_preserved(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    output = tmp_path / "bundle"
+    _write_fixture(source)
+    (source / "pyproject.toml").write_text(
+        '[project]\nname = "dup-app"\ndependencies = ["httpx>=0.28", "httpx>=0.28"]\n',
+        encoding="utf-8",
+    )
+    first = _run(ONE_SHOT, source, output)
+    assert first.returncode == 0, first.stderr
+    payload = json.loads(first.stdout)
+    assert payload["dependencies"] == 1
+    assert len(list((output / "dependencies").glob("*.md"))) == 1
+
+    # Replace generated project doc with user-authored doc; rerun must refuse to overwrite.
+    project_doc = next((output / "project").glob("*.md"))
+    user_text = "---\ntype: Note\ntitle: User\n---\n\n# User authored\n"
+    project_doc.write_text(user_text, encoding="utf-8")
+    blocked = _run(MANIFEST_SCRIPT, source, output)
+    assert blocked.returncode == 2
+    assert project_doc.read_text(encoding="utf-8") == user_text

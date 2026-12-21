@@ -37,7 +37,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-dry-run-${{ github.workflow }}-${{ github.ref }}
+  group: release-dry-run-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -408,6 +408,11 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
 
+      - name: Record checked-out commit
+        id: source
+        shell: bash
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
       - name: Install uv
         uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
         with:
@@ -625,7 +630,7 @@ jobs:
       - name: Upload tested release set
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: release-dry-run-${{ github.sha }}
+          name: release-dry-run-${{ steps.source.outputs.sha }}
           path: release/
           if-no-files-found: error
           retention-days: 14

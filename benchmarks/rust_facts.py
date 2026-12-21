@@ -9,7 +9,7 @@
 # [tool.uv.sources]
 # okf-parser = { path = "..", editable = true }
 # ///
-"""Compare native Python Markdown facts with the experimental Rust batch core."""
+"""Compare single-call vs batch Rust Markdown facts extraction."""
 
 from __future__ import annotations
 
@@ -20,7 +20,6 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from okf_parser.parser import markdown_facts
 from okf_parser.rust_core import rust_markdown_facts_batch
 
 if TYPE_CHECKING:
@@ -35,12 +34,18 @@ def elapsed_ns(operation: Callable[[], object]) -> int:
 
 
 def main() -> None:
-    """Run native and Rust batch facts extraction over one matching corpus."""
+    """Measure per-document subprocess calls vs a single batched Rust facts call."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--documents", type=int, default=10_000)
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--rust-core", type=Path, required=True)
     args = parser.parse_args()
+    if args.documents < 1:
+        parser.error("--documents must be at least 1")
+    if args.rounds < 1:
+        parser.error("--rounds must be at least 1")
+    if not args.rust_core.is_file():
+        parser.error(f"--rust-core path does not exist: {args.rust_core}")
     bodies = [
         f"# Concept {index}\n\n"
         + "\n\n".join(
@@ -51,29 +56,34 @@ def main() -> None:
         for index in range(args.documents)
     ]
 
-    native = [markdown_facts(body) for body in bodies]
-    rust = rust_markdown_facts_batch(bodies, args.rust_core)
-    if native != list(rust):
-        msg = "native and Rust facts differ"
+    single = [rust_markdown_facts_batch((body,), args.rust_core)[0] for body in bodies]
+    batch = rust_markdown_facts_batch(bodies, args.rust_core)
+    if single != list(batch):
+        msg = "single-call and batch Rust facts differ"
         raise SystemExit(msg)
 
-    native_ns = statistics.median(
-        elapsed_ns(lambda: [markdown_facts(body) for body in bodies]) for _ in range(args.rounds)
+    single_ns = statistics.median(
+        elapsed_ns(
+            lambda: [rust_markdown_facts_batch((body,), args.rust_core)[0] for body in bodies]
+        )
+        for _ in range(args.rounds)
     )
-    rust_ns = statistics.median(
+    batch_ns = statistics.median(
         elapsed_ns(lambda: rust_markdown_facts_batch(bodies, args.rust_core))
         for _ in range(args.rounds)
     )
     print(  # noqa: T201
         json.dumps(
             {
+                "mode": "single_call_vs_batch",
+                "rust_core": str(args.rust_core),
                 "documents": args.documents,
                 "rounds": args.rounds,
-                "native_ms": native_ns // 1_000_000,
-                "rust_batch_ms": rust_ns // 1_000_000,
-                "native_ns_per_document": native_ns // args.documents,
-                "rust_batch_ns_per_document": rust_ns // args.documents,
-                "speedup": native_ns / rust_ns,
+                "single_call_ms": single_ns // 1_000_000,
+                "rust_batch_ms": batch_ns // 1_000_000,
+                "single_call_ns_per_document": single_ns // args.documents,
+                "rust_batch_ns_per_document": batch_ns // args.documents,
+                "batch_speedup": single_ns / batch_ns,
             },
             indent=2,
         )

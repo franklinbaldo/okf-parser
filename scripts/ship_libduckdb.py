@@ -24,9 +24,32 @@ import shutil
 import sys
 import tempfile
 import zipfile
+from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 
 _EXECUTABLES = (".data/scripts/okf-parser", ".data/scripts/okf-parser.exe")
+
+
+class _WheelTxState(StrEnum):
+    """Per-wheel atomic replacement state."""
+
+    STAGED = "staged"
+    BACKED_UP = "backed_up"
+    COMMITTED = "committed"
+    RESTORED = "restored"
+    RESTORE_FAILED = "restore_failed"
+
+
+@dataclass
+class _WheelTx:
+    """Mutable transaction record for one wheel being patched."""
+
+    wheel: Path
+    member: str
+    temp: Path
+    backup: Path | None = None
+    state: _WheelTxState = _WheelTxState.STAGED
 
 
 class ShipError(ValueError):
@@ -92,41 +115,68 @@ def ship(wheel: Path, library: Path) -> str:
     return member
 
 
+def _validate_unique_wheels(wheels: list[Path]) -> None:
+    seen_wheels: set[Path] = set()
+    for wheel in wheels:
+        resolved = wheel.resolve()
+        if resolved in seen_wheels:
+            msg = f"duplicate wheel argument: {wheel}"
+            raise ShipError(msg)
+        seen_wheels.add(resolved)
+
+
+def _rollback_txs(txs: list[_WheelTx]) -> None:
+    for tx in reversed(txs):
+        if (
+            tx.state in {_WheelTxState.BACKED_UP, _WheelTxState.COMMITTED}
+            and tx.backup is not None
+            and tx.backup.exists()
+        ):
+            try:
+                tx.backup.replace(tx.wheel)
+                tx.state = _WheelTxState.RESTORED
+            except OSError as rollback_exc:
+                tx.state = _WheelTxState.RESTORE_FAILED
+                sys.stderr.write(
+                    f"ship_libduckdb: rollback failed for {tx.wheel} "
+                    f"(backup kept at {tx.backup}): {rollback_exc}\n"
+                )
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point: ship the library into every given wheel."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", type=Path, required=True)
     parser.add_argument("wheels", nargs="+", type=Path)
     arguments = parser.parse_args(argv)
-    staged: list[tuple[Path, str, Path]] = []
-    backups: list[tuple[Path, Path]] = []
+    txs: list[_WheelTx] = []
     try:
+        _validate_unique_wheels(arguments.wheels)
         payload = arguments.library.read_bytes()
         for wheel in arguments.wheels:
             member, temporary = _stage_wheel(wheel, arguments.library.name, payload)
-            staged.append((wheel, member, temporary))
-        for wheel, _member, temporary in staged:
+            txs.append(_WheelTx(wheel=wheel, member=member, temp=temporary))
+        for tx in txs:
             fd, bak_name = tempfile.mkstemp(
-                dir=wheel.parent, prefix=f".{wheel.name}.", suffix=".bak"
+                dir=tx.wheel.parent, prefix=f".{tx.wheel.name}.", suffix=".bak"
             )
             os.close(fd)
-            backup = Path(bak_name)
-            shutil.copy2(wheel, backup)
-            backups.append((wheel, backup))
-            temporary.replace(wheel)
-        for wheel, member, _temporary in staged:
-            sys.stdout.write(f"{wheel.name}: ships {member}\n")
-    except (ShipError, OSError, zipfile.BadZipFile) as exc:
-        for wheel, backup in reversed(backups):
-            if backup.exists():
-                backup.replace(wheel)
+            tx.backup = Path(bak_name)
+            shutil.copy2(tx.wheel, tx.backup)
+            tx.state = _WheelTxState.BACKED_UP
+            tx.temp.replace(tx.wheel)
+            tx.state = _WheelTxState.COMMITTED
+        for tx in txs:
+            sys.stdout.write(f"{tx.wheel.name}: ships {tx.member}\n")
+    except (ShipError, OSError, UnicodeDecodeError, zipfile.BadZipFile) as exc:
+        _rollback_txs(txs)
         sys.stderr.write(f"ship_libduckdb: {exc}\n")
         return 1
     finally:
-        for _wheel, _member, temporary in staged:
-            temporary.unlink(missing_ok=True)
-        for _wheel, backup in backups:
-            backup.unlink(missing_ok=True)
+        for tx in txs:
+            tx.temp.unlink(missing_ok=True)
+            if tx.backup is not None and tx.state != _WheelTxState.RESTORE_FAILED:
+                tx.backup.unlink(missing_ok=True)
     return 0
 
 

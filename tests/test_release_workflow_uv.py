@@ -261,7 +261,7 @@ def test_version_gate_uses_the_workspace_reader_and_generated_version_check() ->
     assert "read_version()" not in gate
     assert "package_version=" not in gate
     assert '[[ "$base_version" != "$head_version" ]]' in gate
-    assert 'git diff --name-only "origin/$BASE...HEAD"' in gate
+    assert 'git diff --name-only --diff-filter=ACMR "origin/$BASE...HEAD"' in gate
 
 
 def _git(path: Path, *arguments: str) -> None:
@@ -302,6 +302,7 @@ def _workspace(path: Path, version: str) -> None:
         ("1.2.3", "1.2.3", "1.3.0", "new", "não supera a última publicada"),
         ("1.3.0", "1.2.3", "1.2.2", "new", "regride em relação"),
         ("1.2.3", "1.2.3", "1.2.2", "inherited", "não contribui nenhum fragmento"),
+        ("1.2.3", "1.2.3", "1.2.2", "deleted", "não contribui nenhum fragmento"),
         ("1.2.3", "1.2.3", "1.2.2", "absent", "precisa de ao menos um fragmento"),
     ],
 )
@@ -323,9 +324,12 @@ def test_version_gate_policy_runs_against_git_history(  # noqa: PLR0913
         _workspace(tmp_path, base)
     (tmp_path / "pyproject.toml").write_text(f'[project]\nversion = "{base}"\n', encoding="utf-8")
     note = tmp_path / "changelog" / head / "change.md"
-    if fragment == "inherited":
+    if fragment in {"inherited", "deleted"}:
         note.parent.mkdir(parents=True)
         note.write_text("A change already on the base.\n", encoding="utf-8")
+        if fragment == "deleted":
+            extra = tmp_path / "changelog" / head / "other.md"
+            extra.write_text("Another existing note on the base.\n", encoding="utf-8")
     _commit(tmp_path)
     _git(tmp_path, "tag", f"v{published}")
     _git(tmp_path, "checkout", "-qb", "feature")
@@ -334,6 +338,8 @@ def test_version_gate_policy_runs_against_git_history(  # noqa: PLR0913
     if fragment == "new":
         note.parent.mkdir(parents=True)
         note.write_text("The current PR contributes this change.\n", encoding="utf-8")
+    elif fragment == "deleted":
+        note.unlink()
     _commit(tmp_path)
 
     scripts = tmp_path / "scripts"
@@ -451,3 +457,32 @@ def test_build_observability_isolates_libduckdb_from_cold_target_wipe() -> None:
     assert "CARGO_TARGET_DIR: ${{ github.workspace }}/target-libduckdb" in fetch_step
     assert "scripts/fetch_libduckdb.py --github-env --runtime" in fetch_step
     assert 'rm -rf "$CARGO_TARGET_DIR"' in cold_step
+    assert "--copy-timings-to build-metrics/timings/" in cold_step
+    assert "path: build-metrics/" in measure
+
+
+def test_wave6_workflow_state_machine_invariants() -> None:
+    publish = _workflow_text(ROOT / ".github/workflows/publish.yml")
+    conformance = _job(publish, "conformance")
+    assert "MATURIN_PEP517_ARGS: --no-default-features --features full" in conformance
+    assert conformance.index("fetch_libduckdb.py --github-env --runtime") < conformance.index(
+        "uv sync --frozen"
+    )
+    assert "resume_run_id:" in publish
+    assert "resume_missing)" in _job(publish, "publish")
+    assert "install -m 600 /dev/null" in _job(publish, "publish-npm")
+    assert "--wait-complete-seconds 300 --poll-interval 10" in _job(publish, "finalize")
+
+    ci = _workflow_text(ROOT / ".github/workflows/ci.yml")
+    assert '--diff-filter=ACMR "origin/$BASE...HEAD"' in ci
+
+    dispatch = _workflow_text(ROOT / ".github/workflows/release-dispatch.yml")
+    assert "group: release-dispatch\n" in dispatch
+    assert 'git checkout --quiet --detach "$tag"' in dispatch
+
+    dry_run = _workflow_text(ROOT / ".github/workflows/release-dry-run.yml")
+    assert "name: release-dry-run-${{ steps.source.outputs.sha }}" in dry_run
+    assert "github.event_name == 'workflow_dispatch' && inputs.ref || github.ref" in dry_run
+
+    for wf in ("build-profiles.yml", "engine-fast.yml", "rust-engine.yml"):
+        assert "if-no-files-found: warn" in _workflow_text(ROOT / ".github/workflows" / wf)

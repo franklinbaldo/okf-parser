@@ -33,6 +33,7 @@ import tempfile
 import urllib.request
 import zipfile
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 
 DUCKDB_VERSION = "1.5.4"
@@ -121,6 +122,18 @@ def crate_duckdb_version(lockfile: Path) -> str:
     return f"{encoded // 10000}.{encoded // 100 % 100}.{encoded % 100}"
 
 
+def _verify_thin_macho(library: bytes, magic: bytes, cpu: int) -> bytes:
+    if len(library) < _FAT_HEADER_BYTES:
+        msg = "thin Mach-O header is truncated"
+        raise FetchError(msg)
+    endian = "<I" if magic in {b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe"} else ">I"
+    (thin_cpu,) = struct.unpack(endian, library[_MACHO_MAGIC_BYTES:_FAT_HEADER_BYTES])
+    if thin_cpu != cpu:
+        msg = f"thin Mach-O CPU type {thin_cpu:#x} does not match expected {cpu:#x}"
+        raise FetchError(msg)
+    return library
+
+
 def thin(library: bytes, cpu: int) -> bytes:
     """The `cpu` slice of a universal (fat) Mach-O library, or a thin Mach-O as is."""
     if len(library) < _MACHO_MAGIC_BYTES:
@@ -128,7 +141,7 @@ def thin(library: bytes, cpu: int) -> bytes:
         raise FetchError(msg)
     magic = library[:_MACHO_MAGIC_BYTES]
     if magic in _THIN_MACHO_MAGICS:
-        return library
+        return _verify_thin_macho(library, magic, cpu)
     if magic not in (_FAT_MAGIC, _FAT_MAGIC_64):
         msg = f"unexpected Mach-O magic {magic!r}"
         raise FetchError(msg)
@@ -163,24 +176,43 @@ def download(url: str) -> bytes:
         return response.read()
 
 
+class _ReplaceState(StrEnum):
+    STAGING = "staging"
+    BACKED_UP = "backed_up"
+    PROMOTED = "promoted"
+    ROLLED_BACK = "rolled_back"
+    ROLLBACK_FAILED = "rollback_failed"
+
+
 def _replace_directory(staging: Path, destination: Path) -> None:
-    backup: Path | None = None
+    backup_holder: Path | None = None
+    backup_path: Path | None = None
+    state = _ReplaceState.STAGING
     try:
         if destination.exists():
-            backup_dir = Path(
+            backup_holder = Path(
                 tempfile.mkdtemp(prefix=f".{destination.name}.bak-", dir=destination.parent)
             )
-            backup_dir.rmdir()
-            destination.replace(backup_dir)
-            backup = backup_dir
+            backup_path = backup_holder / destination.name
+            destination.replace(backup_path)
+            state = _ReplaceState.BACKED_UP
         staging.replace(destination)
+        state = _ReplaceState.PROMOTED
     except Exception:
-        if backup is not None and backup.exists() and not destination.exists():
-            backup.replace(destination)
+        if state == _ReplaceState.BACKED_UP and backup_path is not None:
+            try:
+                backup_path.replace(destination)
+                state = _ReplaceState.ROLLED_BACK
+            except OSError:
+                state = _ReplaceState.ROLLBACK_FAILED
         raise
     finally:
-        if backup is not None and backup.exists():
-            shutil.rmtree(backup, ignore_errors=True)
+        if backup_holder is not None and state in {
+            _ReplaceState.STAGING,
+            _ReplaceState.PROMOTED,
+            _ReplaceState.ROLLED_BACK,
+        }:
+            shutil.rmtree(backup_holder, ignore_errors=True)
 
 
 def fetch(target: str, destination: Path, payload: bytes | None = None) -> Path:
@@ -224,6 +256,12 @@ def _parser() -> argparse.ArgumentParser:
         help="repository root (default: cwd, respecting CARGO_TARGET_DIR)",
     )
     parser.add_argument(
+        "--target-dir",
+        type=Path,
+        default=None,
+        help="explicit Cargo target directory for libduckdb extraction",
+    )
+    parser.add_argument(
         "--github-env",
         action="store_true",
         help="export DUCKDB_LIB_DIR, DUCKDB_INCLUDE_DIR and DUCKDB_LIBRARY to $GITHUB_ENV",
@@ -244,11 +282,17 @@ def check_pins(lockfile: Path) -> None:
         raise FetchError(msg)
 
 
-def _resolve_paths(root_arg: Path | None, target: str) -> tuple[Path, Path]:
+def _resolve_paths(
+    root_arg: Path | None,
+    target: str,
+    target_dir_arg: Path | None = None,
+) -> tuple[Path, Path]:
+    root = (root_arg if root_arg is not None else Path.cwd()).resolve()
+    if target_dir_arg is not None:
+        target_dir = target_dir_arg if target_dir_arg.is_absolute() else root / target_dir_arg
+        return root / "Cargo.lock", target_dir / "libduckdb" / target
     if root_arg is not None:
-        root = root_arg.resolve()
         return root / "Cargo.lock", root / "target" / "libduckdb" / target
-    root = Path.cwd().resolve()
     raw_target_dir = os.environ.get("CARGO_TARGET_DIR")
     if raw_target_dir:
         target_dir = Path(raw_target_dir)
@@ -263,27 +307,38 @@ def main(argv: list[str] | None = None) -> int:
     """Fetch, verify and extract; optionally export the build environment."""
     arguments = _parser().parse_args(argv)
     target = arguments.target or host_target()
-    lockfile, destination = _resolve_paths(arguments.root, target)
+    lockfile, destination = _resolve_paths(arguments.root, target, arguments.target_dir)
     try:
         check_pins(lockfile)
         library = fetch(target, destination)
+        directory = library.parent
+        exports = {
+            "DUCKDB_LIB_DIR": str(directory),
+            "DUCKDB_INCLUDE_DIR": str(directory),
+            "DUCKDB_LIBRARY": str(library),
+        }
+        github_path_entry: str | None = None
+        if arguments.runtime:
+            if target.endswith("pc-windows-msvc"):
+                github_path_entry = str(directory)
+            else:
+                variable = (
+                    "DYLD_LIBRARY_PATH" if target.endswith("apple-darwin") else "LD_LIBRARY_PATH"
+                )
+                previous = os.environ.get(variable)
+                exports[variable] = str(directory) + (os.pathsep + previous if previous else "")
+        if arguments.github_env:
+            with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as handle:
+                handle.writelines(f"{key}={value}\n" for key, value in exports.items())
+            if github_path_entry is not None:
+                with Path(os.environ["GITHUB_PATH"]).open("a", encoding="utf-8") as handle:
+                    handle.write(f"{github_path_entry}\n")
+        if github_path_entry is not None:
+            previous = os.environ.get("PATH")
+            exports["PATH"] = github_path_entry + (os.pathsep + previous if previous else "")
     except (FetchError, OSError, KeyError, zipfile.BadZipFile) as exc:
         sys.stderr.write(f"fetch_libduckdb: {exc}\n")
         return 1
-    directory = library.parent
-    exports = {
-        "DUCKDB_LIB_DIR": str(directory),
-        "DUCKDB_INCLUDE_DIR": str(directory),
-        "DUCKDB_LIBRARY": str(library),
-    }
-    if arguments.runtime:
-        variable = {"apple-darwin": "DYLD_LIBRARY_PATH", "pc-windows-msvc": "PATH"}
-        name = next((v for k, v in variable.items() if target.endswith(k)), "LD_LIBRARY_PATH")
-        previous = os.environ.get(name)
-        exports[name] = str(directory) + (os.pathsep + previous if previous else "")
-    if arguments.github_env:
-        with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as handle:
-            handle.writelines(f"{key}={value}\n" for key, value in exports.items())
     for key, value in exports.items():
         sys.stdout.write(f"{key}={value}\n")
     return 0

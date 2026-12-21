@@ -117,16 +117,31 @@ jobs:
           head_version=$(uv run --script scripts/project_version.py)
 
           published=$(git tag --list 'v*.*.*' | { grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' || true; } | uv run --script scripts/project_version.py --latest-tag --stable-only)
-          if [[ -n "$published" ]] && ! outranks "$head_version" "$published"; then
-            echo "::error file=Cargo.toml::A versão $head_version não supera a última publicada ($published)."
-            exit 1
+          if [[ -n "$published" ]]; then
+            rc=0
+            outranks "$head_version" "$published" || rc=$?
+            if [[ "$rc" -ge 2 ]]; then
+              echo "::error file=Cargo.toml::Falha ao comparar $head_version com $published (exit $rc)."
+              exit "$rc"
+            fi
+            if [[ "$rc" -ne 0 ]]; then
+              echo "::error file=Cargo.toml::A versão $head_version não supera a última publicada ($published)."
+              exit 1
+            fi
           fi
 
           base_version=$(uv run --script scripts/project_version.py --ref "origin/$BASE")
-          if [[ "$base_version" != "$head_version" ]] \
-            && ! outranks "$head_version" "$base_version"; then
-            echo "::error file=Cargo.toml::A versão $head_version regride em relação a $base_version na base."
-            exit 1
+          if [[ "$base_version" != "$head_version" ]]; then
+            rc=0
+            outranks "$head_version" "$base_version" || rc=$?
+            if [[ "$rc" -ge 2 ]]; then
+              echo "::error file=Cargo.toml::Falha ao comparar $head_version com $base_version (exit $rc)."
+              exit "$rc"
+            fi
+            if [[ "$rc" -ne 0 ]]; then
+              echo "::error file=Cargo.toml::A versão $head_version regride em relação a $base_version na base."
+              exit 1
+            fi
           fi
 
           fragments="changelog/$head_version"
@@ -139,7 +154,7 @@ jobs:
           fi
 
           mapfile -t touched < <(
-            git diff --name-only "origin/$BASE...HEAD" -- "$fragments/*.md"
+            git diff --name-only --diff-filter=ACMR "origin/$BASE...HEAD" -- "$fragments/*.md"
           )
           if [[ "${#touched[@]}" -eq 0 ]]; then
             echo "::error file=changelog::Esta PR não contribui nenhum fragmento em $fragments/."

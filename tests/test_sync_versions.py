@@ -176,3 +176,40 @@ def test_missing_lock_pins_are_regenerated(
     assert main(["--root", str(checkout), "--check"]) == 1
     assert main(["--root", str(checkout)]) == 0
     assert json.loads(path.read_text())["packages"][key][section]
+
+
+def test_uv_lock_strips_version_regardless_of_field_order_and_crlf(checkout: Path) -> None:
+    uv_lock = checkout / "uv.lock"
+    text = uv_lock.read_text(encoding="utf-8")
+    stale = text.replace(
+        'name = "okf-parser"\nsource = { editable = "." }',
+        'version = "0.0.1"\r\nname = "okf-parser"\r\nsource = { editable = "." }',
+        1,
+    )
+    assert stale != text
+    uv_lock.write_bytes(stale.encode("utf-8"))
+    assert main(["--root", str(checkout), "--check"]) == 1
+    assert main(["--root", str(checkout)]) == 0
+    uv = tomllib.loads(uv_lock.read_text(encoding="utf-8"))
+    assert "version" not in next(p for p in uv["package"] if p["name"] == "okf-parser")
+
+
+def test_sync_rolls_back_earlier_files_on_replace_failure(
+    checkout: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _bump(checkout)
+    before = _snapshot(checkout)
+    real_replace = Path.replace
+    calls = 0
+
+    def fail_second(self: Path, target: Path) -> Path:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            msg = "simulated replace failure"
+            raise OSError(msg)
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", fail_second)
+    assert main(["--root", str(checkout)]) == 1
+    assert _snapshot(checkout) == before

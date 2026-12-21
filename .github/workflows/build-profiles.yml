@@ -92,9 +92,17 @@ jobs:
           runtime = json.loads(runtime_path.read_text()) if runtime_path.exists() else {}
           for label in ("release", "release-fast", "dev-fast"):
               timing_path = Path(f"build-metrics/profile-{label}.json")
-              if not timing_path.exists() or label not in runtime:
+              if not timing_path.exists():
+                  print(f"| {label} | FAILED (no timing report) | - | - | - | - |")
                   continue
               timing = json.loads(timing_path.read_text())
+              rc = timing.get("returncode")
+              if rc != 0:
+                  print(f"| {label} | {timing['elapsed_seconds']:.3f} (FAILED exit {rc}) | - | - | - | - |")
+                  continue
+              if label not in runtime:
+                  print(f"| {label} | {timing['elapsed_seconds']:.3f} | skipped | - | - | - |")
+                  continue
               result = runtime[label]
               bench = result["benchmarks"]
               print(
@@ -114,4 +122,4 @@ jobs:
           path: |
             build-metrics/*.json
             target-profile-*/cargo-timings/*
-          if-no-files-found: error
+          if-no-files-found: warn
