@@ -1,10 +1,22 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { statSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import type { Bundle, Diagnostic, MarkdownFacts } from "./core.js";
+import type { Bundle, Diagnostic, LinkOrigin, MarkdownFacts } from "./core.js";
+import {
+  RustCoreError,
+  expectArray,
+  expectBoolean,
+  expectNonNegativeInt,
+  expectNullableString,
+  expectObject,
+  expectString,
+  validateGraphSummaryInvariants,
+} from "./wire.js";
+
+export { RustCoreError };
 
 export const NATIVE_PROTOCOL_VERSION = 1 as const;
 
@@ -37,17 +49,6 @@ const PROTOCOL_ERROR_KINDS: ReadonlySet<string> = new Set<ProtocolErrorKind>([
   "schema_export",
 ]);
 
-export type EngineMode = "auto" | "native";
-
-export type EngineSelection =
-  | { readonly kind: "native" }
-  | { readonly kind: "auto"; readonly rustBinary?: string }
-  | { readonly kind: "rust"; readonly rustBinary?: string };
-
-export type ResolvedEngine =
-  | { readonly kind: "native" }
-  | { readonly kind: "rust"; readonly executable: string };
-
 export interface RustProcessSpec {
   readonly executable: string;
   readonly args: readonly string[];
@@ -62,18 +63,24 @@ export type ProcessOutcome =
   | { readonly kind: "spawn_error"; readonly error: unknown; readonly stdout: Buffer; readonly stderr: Buffer }
   | { readonly kind: "aborted"; readonly stdout: Buffer; readonly stderr: Buffer };
 
-export class RustCoreError extends Error {
-  constructor(message: string, options?: ErrorOptions) {
-    super(message, options);
-    this.name = "RustCoreError";
-  }
-}
+type ProcessPhase =
+  | { readonly kind: "running" }
+  | { readonly kind: "aborting"; readonly killTimer: ReturnType<typeof setTimeout> }
+  | { readonly kind: "settled" };
 
 const require = createRequire(import.meta.url);
 const DEFAULT_ABORT_GRACE_MS = 250;
 
 function binaryName(): string {
   return process.platform === "win32" ? "okf-core.exe" : "okf-core";
+}
+
+function isRegularFile(candidate: string): boolean {
+  try {
+    return statSync(candidate).isFile();
+  } catch {
+    return false;
+  }
 }
 
 export function nativePackageNameFor(
@@ -108,7 +115,7 @@ function installedNativePackageCore(): string | undefined {
   try {
     const manifest = require.resolve(`${packageName}/package.json`);
     const candidate = path.join(path.dirname(manifest), "bin", binaryName());
-    return existsSync(candidate) ? candidate : undefined;
+    return isRegularFile(candidate) ? candidate : undefined;
   } catch {
     return undefined;
   }
@@ -116,7 +123,7 @@ function installedNativePackageCore(): string | undefined {
 
 export function packagedRustCore(): string | undefined {
   const local = fileURLToPath(new URL(`../native/${binaryName()}`, import.meta.url));
-  if (existsSync(local)) return local;
+  if (isRegularFile(local)) return local;
   return installedNativePackageCore();
 }
 
@@ -124,7 +131,7 @@ function pathRustCore(environment: NodeJS.ProcessEnv): string | undefined {
   for (const directory of (environment.PATH ?? "").split(path.delimiter)) {
     if (directory === "") continue;
     const candidate = path.join(directory, binaryName());
-    if (existsSync(candidate)) return candidate;
+    if (isRegularFile(candidate)) return candidate;
   }
   return undefined;
 }
@@ -144,59 +151,31 @@ function findAmbientRustBinary(environment: NodeJS.ProcessEnv): string | undefin
   return pathRustCore(environment);
 }
 
-export function engineSelectionFromOptions(
-  options: {
-    readonly engine?: EngineMode;
-    readonly explicit?: string;
-  } = {},
-): EngineSelection {
-  const engine = options.engine ?? "auto";
-  if (engine === "native") return { kind: "native" };
-  if (engine !== "auto") throw new TypeError(`unsupported OKF engine mode: ${String(engine)}`);
-  return options.explicit === undefined
-    ? { kind: "auto" }
-    : { kind: "auto", rustBinary: options.explicit };
-}
-
-export function resolveEngine(
-  selection: EngineSelection,
-  environment: NodeJS.ProcessEnv = process.env,
-): ResolvedEngine {
-  switch (selection.kind) {
-    case "native":
-      return { kind: "native" };
-    case "auto": {
-      if (selection.rustBinary !== undefined) {
-        return { kind: "rust", executable: resolveExplicitBinary(selection.rustBinary) };
-      }
-      const ambient = findAmbientRustBinary(environment);
-      return ambient === undefined ? { kind: "native" } : { kind: "rust", executable: ambient };
-    }
-    case "rust": {
-      if (selection.rustBinary !== undefined) {
-        return { kind: "rust", executable: resolveExplicitBinary(selection.rustBinary) };
-      }
-      const ambient = findAmbientRustBinary(environment);
-      if (ambient === undefined) {
-        throw new RustCoreError("Rust core executable not found");
-      }
-      return { kind: "rust", executable: ambient };
-    }
-  }
-}
-
 export function resolveRustCore(
   options: {
-    readonly engine?: EngineMode;
     readonly explicit?: string;
     readonly environment?: NodeJS.ProcessEnv;
   } = {},
 ): string | undefined {
-  const resolved = resolveEngine(
-    engineSelectionFromOptions(options),
-    options.environment ?? process.env,
-  );
-  return resolved.kind === "rust" ? resolved.executable : undefined;
+  if (options.explicit !== undefined) {
+    return resolveExplicitBinary(options.explicit);
+  }
+  return findAmbientRustBinary(options.environment ?? process.env);
+}
+
+export function requireRustCore(
+  options: {
+    readonly explicit?: string;
+    readonly environment?: NodeJS.ProcessEnv;
+  } = {},
+): string {
+  const executable = resolveRustCore(options);
+  if (executable === undefined) {
+    throw new RustCoreError(
+      "Rust core executable (okf-core) not found; install the platform @franklinbaldo/okf-parser-native-* package or set OKF_CORE",
+    );
+  }
+  return executable;
 }
 
 export async function runRustProcess(spec: RustProcessSpec): Promise<ProcessOutcome> {
@@ -234,8 +213,7 @@ export async function runRustProcess(spec: RustProcessSpec): Promise<ProcessOutc
 
   const stdoutChunks: Buffer[] = [];
   const stderrChunks: Buffer[] = [];
-  let aborted = false;
-  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  let phase: ProcessPhase = { kind: "running" };
 
   const onStdout = (chunk: Buffer): void => {
     stdoutChunks.push(chunk);
@@ -247,80 +225,104 @@ export async function runRustProcess(spec: RustProcessSpec): Promise<ProcessOutc
     // Prevent unhandled EPIPE / ERR_STREAM_DESTROYED when child exits early or fails to spawn.
   };
 
-  const onAbort = (): void => {
-    aborted = true;
-    try {
-      child.kill("SIGTERM");
-    } catch {
-      // Child may already have exited.
-    }
-    if (killTimer === undefined) {
-      killTimer = setTimeout(() => {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // Child may already have exited.
-        }
-      }, spec.abortGraceMs ?? DEFAULT_ABORT_GRACE_MS);
-      killTimer.unref();
-    }
-  };
-
   let onError: ((error: Error) => void) | undefined;
   let onClose: ((code: number | null, signal: NodeJS.Signals | null) => void) | undefined;
 
-  try {
-    return await new Promise<ProcessOutcome>((resolve) => {
-      let settled = false;
-      const finish = (outcome: ProcessOutcome): void => {
-        if (settled) return;
-        settled = true;
-        resolve(outcome);
-      };
-
-      onError = (error: Error): void => {
-        const stdout = Buffer.concat(stdoutChunks);
-        const stderr = Buffer.concat(stderrChunks);
-        finish(
-          aborted
-            ? { kind: "aborted", stdout, stderr }
-            : { kind: "spawn_error", error, stdout, stderr },
-        );
-      };
-
-      onClose = (code: number | null, signal: NodeJS.Signals | null): void => {
-        const stdout = Buffer.concat(stdoutChunks);
-        const stderr = Buffer.concat(stderrChunks);
-        if (aborted) {
-          finish({ kind: "aborted", stdout, stderr });
-        } else if (signal !== null) {
-          finish({ kind: "signaled", signal, stdout, stderr });
-        } else {
-          finish({ kind: "exited", code: code ?? 1, stdout, stderr });
-        }
-      };
-
-      child.stdout?.on("data", onStdout);
-      child.stderr?.on("data", onStderr);
-      child.stdin?.on("error", onStdinError);
-      child.once("error", onError);
-      child.once("close", onClose);
-      spec.signal?.addEventListener("abort", onAbort, { once: true });
-      if (spec.signal?.aborted) onAbort();
-
-      if (spec.stdinData !== undefined && child.stdin !== null) {
-        child.stdin.end(spec.stdinData);
-      }
-    });
-  } finally {
-    if (killTimer !== undefined) clearTimeout(killTimer);
+  const detach = (): void => {
     spec.signal?.removeEventListener("abort", onAbort);
     child.stdout?.off("data", onStdout);
     child.stderr?.off("data", onStderr);
     child.stdin?.off("error", onStdinError);
     if (onError !== undefined) child.off("error", onError);
     if (onClose !== undefined) child.off("close", onClose);
-  }
+  };
+
+  const onAbort = (): void => {
+    if (phase.kind !== "running") return;
+    const killTimer = setTimeout(() => {
+      if (phase.kind !== "aborting") return;
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Child may already have exited.
+      }
+    }, spec.abortGraceMs ?? DEFAULT_ABORT_GRACE_MS);
+    killTimer.unref();
+    phase = { kind: "aborting", killTimer };
+    child.stdin?.destroy();
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // Child may already have exited.
+    }
+  };
+
+  return await new Promise<ProcessOutcome>((resolve) => {
+    const finish = (outcome: ProcessOutcome): void => {
+      if (phase.kind === "settled") return;
+      if (phase.kind === "aborting") {
+        clearTimeout(phase.killTimer);
+      }
+      phase = { kind: "settled" };
+      detach();
+      resolve(outcome);
+    };
+
+    onError = (error: Error): void => {
+      const stdout = Buffer.concat(stdoutChunks);
+      const stderr = Buffer.concat(stderrChunks);
+      finish(
+        phase.kind === "aborting"
+          ? { kind: "aborted", stdout, stderr }
+          : { kind: "spawn_error", error, stdout, stderr },
+      );
+    };
+
+    onClose = (code: number | null, signal: NodeJS.Signals | null): void => {
+      const stdout = Buffer.concat(stdoutChunks);
+      const stderr = Buffer.concat(stderrChunks);
+      if (phase.kind === "aborting") {
+        finish({ kind: "aborted", stdout, stderr });
+      } else if (signal !== null) {
+        finish({ kind: "signaled", signal, stdout, stderr });
+      } else if (code !== null) {
+        finish({ kind: "exited", code, stdout, stderr });
+      } else {
+        finish({
+          kind: "spawn_error",
+          error: new RustCoreError("process closed without exit code or signal"),
+          stdout,
+          stderr,
+        });
+      }
+    };
+
+    child.stdout?.on("data", onStdout);
+    child.stderr?.on("data", onStderr);
+    child.stdin?.on("error", onStdinError);
+    child.once("error", onError);
+    child.once("close", onClose);
+    spec.signal?.addEventListener("abort", onAbort, { once: true });
+    if (spec.signal?.aborted) onAbort();
+
+    if (phase.kind === "running" && spec.stdinData !== undefined && child.stdin !== null) {
+      try {
+        child.stdin.end(spec.stdinData);
+      } catch (error) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Child may already have exited.
+        }
+        finish({
+          kind: "spawn_error",
+          error,
+          stdout: Buffer.concat(stdoutChunks),
+          stderr: Buffer.concat(stderrChunks),
+        });
+      }
+    }
+  });
 }
 
 function unwrapProcessStdout(
@@ -351,52 +353,10 @@ function unwrapProcessStdout(
   }
 }
 
-function expectObject(value: unknown, label: string): Readonly<Record<string, unknown>> {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error(`${label} must be an object`);
-  }
-  return value as Readonly<Record<string, unknown>>;
-}
-
-function expectArray(value: unknown, label: string): readonly unknown[] {
-  if (!Array.isArray(value)) {
-    throw new Error(`${label} must be an array`);
-  }
-  return value;
-}
-
-function expectString(value: unknown, label: string): string {
-  if (typeof value !== "string") {
-    throw new Error(`${label} must be a string`);
-  }
-  return value;
-}
-
-function expectNullableString(value: unknown, label: string): string | null {
-  if (value !== null && typeof value !== "string") {
-    throw new Error(`${label} must be a string or null`);
-  }
-  return value;
-}
-
-function expectBoolean(value: unknown, label: string): boolean {
-  if (typeof value !== "boolean") {
-    throw new Error(`${label} must be a boolean`);
-  }
-  return value;
-}
-
-function expectNonNegativeInt(value: unknown, label: string): number {
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
-    throw new Error(`${label} must be a non-negative integer`);
-  }
-  return value;
-}
-
 function validateBundleResponse(payload: unknown): Bundle {
   const value = expectObject(payload, "response");
-  if ("protocol" in value && value.protocol !== 1) {
-    throw new Error("protocol must be 1");
+  if (value.protocol !== NATIVE_PROTOCOL_VERSION) {
+    throw new RustCoreError(`protocol must be ${NATIVE_PROTOCOL_VERSION}`);
   }
   const root = expectString(value.root, "root");
   const markdownCount = expectNonNegativeInt(value.markdown_count, "markdown_count");
@@ -419,7 +379,7 @@ function validateBundleResponse(payload: unknown): Bundle {
     const item = expectObject(entry, `reserved[${index}]`);
     const filename = expectString(item.filename, `reserved[${index}].filename`);
     if (filename !== "index.md" && filename !== "log.md") {
-      throw new Error(`reserved[${index}].filename must be index.md or log.md`);
+      throw new RustCoreError(`reserved[${index}].filename must be index.md or log.md`);
     }
     return Object.freeze({
       path: expectString(item.path, `reserved[${index}].path`),
@@ -427,19 +387,28 @@ function validateBundleResponse(payload: unknown): Bundle {
       body: expectString(item.body, `reserved[${index}].body`),
     });
   });
+  if (concepts.length + reserved.length > markdownCount) {
+    throw new RustCoreError(
+      `concepts (${concepts.length}) + reserved (${reserved.length}) exceeds markdown_count (${markdownCount})`,
+    );
+  }
   const links = expectArray(value.links, "links").map((entry, index) => {
     const item = expectObject(entry, `links[${index}]`);
     const exists = expectBoolean(item.exists, `links[${index}].exists`);
     const targetId = expectNullableString(item.target_id, `links[${index}].target_id`);
     if (!exists && targetId !== null) {
-      throw new Error(`links[${index}] cannot have target_id when exists is false`);
+      throw new RustCoreError(`links[${index}] cannot have target_id when exists is false`);
+    }
+    const origin = expectString(item.origin, `links[${index}].origin`);
+    if (origin !== "body") {
+      throw new RustCoreError(`links[${index}].origin must be "body", got ${JSON.stringify(origin)}`);
     }
     return Object.freeze({
       sourceId: expectString(item.source_id, `links[${index}].source_id`),
       rawTarget: expectString(item.raw_target, `links[${index}].raw_target`),
       targetId,
       exists,
-      origin: expectString(item.origin, `links[${index}].origin`),
+      origin: origin as LinkOrigin,
     });
   });
   const diagnostics: Diagnostic[] = expectArray(value.diagnostics, "diagnostics").map(
@@ -447,7 +416,7 @@ function validateBundleResponse(payload: unknown): Bundle {
       const item = expectObject(entry, `diagnostics[${index}]`);
       const severity = expectString(item.severity, `diagnostics[${index}].severity`);
       if (severity !== "error" && severity !== "warning") {
-        throw new Error(`diagnostics[${index}].severity must be error or warning`);
+        throw new RustCoreError(`diagnostics[${index}].severity must be error or warning`);
       }
       return Object.freeze({
         code: expectString(item.code, `diagnostics[${index}].code`),
@@ -456,6 +425,38 @@ function validateBundleResponse(payload: unknown): Bundle {
         message: expectString(item.message, `diagnostics[${index}].message`),
       });
     },
+  );
+  if (!Object.hasOwn(value, "graph")) {
+    throw new RustCoreError("response must contain graph summary");
+  }
+  const graph = expectObject(value.graph, "graph");
+  const graphNodes = expectNonNegativeInt(graph.nodes, "graph.nodes");
+  const graphEdges = expectNonNegativeInt(graph.edges, "graph.edges");
+  if (graphNodes > concepts.length) {
+    throw new RustCoreError(
+      `graph.nodes (${graphNodes}) exceeds concepts count (${concepts.length})`,
+    );
+  }
+  if (graphEdges > links.length) {
+    throw new RustCoreError(
+      `graph.edges (${graphEdges}) exceeds links count (${links.length})`,
+    );
+  }
+  validateGraphSummaryInvariants(
+    {
+      nodes: graphNodes,
+      edges: graphEdges,
+      weakly_connected_components: expectNonNegativeInt(
+        graph.weakly_connected_components,
+        "graph.weakly_connected_components",
+      ),
+      strongly_connected_components: expectNonNegativeInt(
+        graph.strongly_connected_components,
+        "graph.strongly_connected_components",
+      ),
+      directed_acyclic: expectBoolean(graph.directed_acyclic, "graph.directed_acyclic"),
+    },
+    "__engine-load.graph",
   );
   return Object.freeze({
     root,
@@ -470,7 +471,7 @@ function validateBundleResponse(payload: unknown): Bundle {
 function validateFactsResponse(payload: unknown, expectedLength: number): readonly MarkdownFacts[] {
   const items = expectArray(payload, "response");
   if (items.length !== expectedLength) {
-    throw new Error("response cardinality does not match request");
+    throw new RustCoreError("response cardinality does not match request");
   }
   return Object.freeze(
     items.map((entry, index) => {
@@ -482,12 +483,12 @@ function validateFactsResponse(payload: unknown, expectedLength: number): readon
         (heading, headingIndex) => {
           const tuple = expectArray(heading, `facts[${index}].headings[${headingIndex}]`);
           if (tuple.length !== 2) {
-            throw new Error(`facts[${index}].headings[${headingIndex}] must be a 2-tuple`);
+            throw new RustCoreError(`facts[${index}].headings[${headingIndex}] must be a 2-tuple`);
           }
           const level = tuple[0];
           const text = tuple[1];
           if (typeof level !== "number" || !Number.isSafeInteger(level) || level < 1 || level > 6) {
-            throw new Error(`facts[${index}].headings[${headingIndex}][0] must be 1..6`);
+            throw new RustCoreError(`facts[${index}].headings[${headingIndex}][0] must be 1..6`);
           }
           return Object.freeze([
             level,
@@ -513,7 +514,7 @@ export async function rustLoadBundle(
   },
 ): Promise<Bundle> {
   const args = ["__engine-load", root, "--read-concurrency", String(options.readConcurrency)];
-  for (const pattern of options.exclude ?? []) args.push("--exclude", pattern);
+  for (const pattern of options.exclude ?? []) args.push(`--exclude=${pattern}`);
   const outcome = await runRustProcess({
     executable,
     args,
@@ -523,6 +524,9 @@ export async function rustLoadBundle(
   try {
     return validateBundleResponse(JSON.parse(stdout.toString("utf8")));
   } catch (error) {
+    if (error instanceof RustCoreError) {
+      throw new RustCoreError(`invalid okf load response: ${error.message}`, { cause: error });
+    }
     throw new RustCoreError(
       `invalid okf load response: ${error instanceof Error ? error.message : String(error)}`,
     );
@@ -544,27 +548,13 @@ export async function rustMarkdownFactsBatch(
   try {
     return validateFactsResponse(JSON.parse(stdout.toString("utf8")), bodies.length);
   } catch (error) {
+    if (error instanceof RustCoreError) {
+      throw new RustCoreError(`invalid okf-core response: ${error.message}`, { cause: error });
+    }
     throw new RustCoreError(
       `invalid okf-core response: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
-}
-
-export function requireRustCore(
-  options: {
-    readonly explicit?: string;
-    readonly environment?: NodeJS.ProcessEnv;
-  } = {},
-): string {
-  const selection: EngineSelection =
-    options.explicit === undefined
-      ? { kind: "rust" }
-      : { kind: "rust", rustBinary: options.explicit };
-  const resolved = resolveEngine(selection, options.environment ?? process.env);
-  if (resolved.kind !== "rust") {
-    throw new RustCoreError("Rust core executable not found");
-  }
-  return resolved.executable;
 }
 
 export async function callRustProtocol(
@@ -579,10 +569,14 @@ export async function callRustProtocol(
   const executable = requireRustCore(
     options.rustCore === undefined ? {} : { explicit: options.rustCore },
   );
+  const stdinData = JSON.stringify(request);
+  if (stdinData === undefined) {
+    throw new RustCoreError(`cannot serialize ${command} request to JSON`);
+  }
   const outcome = await runRustProcess({
     executable,
     args: [command],
-    stdinData: JSON.stringify(request),
+    stdinData,
     ...(options.signal === undefined ? {} : { signal: options.signal }),
   });
   const stdout = unwrapProcessStdout(outcome, command, options.signal);
@@ -625,12 +619,16 @@ export async function callRustProtocol(
     try {
       errorObj = expectObject(envelope.error, "error");
       const errorKeys = Object.keys(errorObj);
-      if (errorKeys.length !== 2 || !Object.hasOwn(errorObj, "kind") || !Object.hasOwn(errorObj, "message")) {
-        throw new Error("error must contain exactly kind and message");
+      if (
+        errorKeys.length !== 2 ||
+        !Object.hasOwn(errorObj, "kind") ||
+        !Object.hasOwn(errorObj, "message")
+      ) {
+        throw new RustCoreError("error must contain exactly kind and message");
       }
       kind = expectString(errorObj.kind, "error.kind");
       if (!PROTOCOL_ERROR_KINDS.has(kind)) {
-        throw new Error(`unknown error kind: ${kind}`);
+        throw new RustCoreError(`unknown error kind: ${kind}`);
       }
       message = expectString(errorObj.message, "error.message");
     } catch (error) {

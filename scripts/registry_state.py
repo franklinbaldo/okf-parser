@@ -158,7 +158,9 @@ _MIN_PYPI_ARTIFACTS: Final = 2  # at least one wheel + the sdist
 
 
 def _is_npm_native_kind(kind: str) -> bool:
-    return kind == "npm-native" or kind.startswith("npm-native-")
+    return kind == "npm-native" or (
+        kind.startswith("npm-native-") and bool(kind.removeprefix("npm-native-").strip())
+    )
 
 
 @dataclass(frozen=True)
@@ -209,11 +211,16 @@ def _parse_npm_specs(
     indexed: dict[str, dict[str, object]], npm_kinds: list[str]
 ) -> dict[str, NpmArtifactSpec]:
     npm_specs: dict[str, NpmArtifactSpec] = {}
+    seen_packages: set[str] = set()
     for kind in npm_kinds:
         item = indexed[kind]
+        package = _string(item, "package", kind)
+        if package in seen_packages:
+            _fail(f"duplicate manifest npm package {package!r}")
+        seen_packages.add(package)
         npm_specs[kind] = NpmArtifactSpec(
             kind=kind,
-            package=_string(item, "package", kind),
+            package=package,
             version=_string(item, "version", kind),
             sri=_string(item, "sri", kind),
         )

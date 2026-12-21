@@ -1,7 +1,7 @@
 ---
 type: Documentation
 title: Native engine selection
-description: How okf-parser installs and discovers its Rust engine, and where TypeScript falls back
+description: How okf-parser installs and discovers its Rust engine in Python and TypeScript
 ---
 
 # Native engine selection
@@ -25,37 +25,43 @@ No application code needs to locate a Rust executable.
 Resolution is deterministic:
 
 1. an explicit `rust_core` / `rustCore` expert override;
-2. a release-matched native engine installed by the Python or npm distribution (`okf-parser` for Python, `okf-core` inside the npm platform package);
+2. a release-matched native engine installed by the Python or npm distribution (`okf-parser` for Python, `okf-core` inside the platform npm companion package);
 3. the `OKF_CORE` environment override;
 4. the distribution-specific executable on `PATH`.
 
-**Python has no fallback.** The binary is the implementation
-([RFC 0024](../rfcs/0024-rust-native-core.md)); if none is found, `load_bundle`
-raises `NativeBinaryMissingError`. Every answer carries a protocol version, and a
-binary that speaks a different one is rejected rather than misread.
+**Neither Python nor TypeScript has a fallback.** The Rust binary is the only
+implementation ([RFC 0024](../rfcs/0024-rust-native-core.md)). If none is found,
+Python raises `NativeBinaryMissingError` and TypeScript throws `RustCoreError`.
+Every protocol response carries `protocol: 1`, and a binary speaking a different
+version is rejected rather than misread.
 
-**TypeScript** falls back to its portable implementation after step 4;
-`engine: "native"` selects that implementation explicitly.
-
-If a selected Rust engine starts and fails, the request fails rather than silently changing engines midway through one load.
+If a selected Rust engine starts and fails, the request fails cleanly.
 
 ## Python packaging
 
-`okf-parser` is the only Python distribution and `okf-parser` is its only installed entry point. The platform wheel uses that executable for the whole CLI: it answers `check`, `inventory`, `graph`, `init`, `duckdb`, the `serve` MCP command and the private Rust-engine operations natively, and passes only the commands still written in Python to the Python CLI; there is no separate `okf-parser-native` PyPI project or runtime dependency. Maturin installs the executable into the active interpreter's scripts directory, which the loader checks directly, so virtual environments work without deployment-specific paths.
+`okf-parser` is the only Python distribution and `okf-parser` is its only installed entry point. The platform wheel uses that executable for the whole CLI: it answers `check`, `inventory`, `graph`, `init`, `search`, `sql`, `apply`, `import`, `format`, `schema`, `duckdb`, `packs`, `add-pack`, the `serve` MCP command, and the private protocol commands natively. There is no separate `okf-parser-native` PyPI project or runtime dependency. Maturin installs the executable into the active interpreter's scripts directory, which the loader checks directly, so virtual environments work without deployment-specific paths.
 
-A source installation builds that same executable as part of building the `okf-parser` wheel, compiling DuckDB in (the default `bundled` feature, about half an hour of C++). Platform wheels instead ship DuckDB's own prebuilt library next to the executable (see [releasing](releasing.md#duckdb-in-the-wheel)). For a quick local build, do what CI does:
+A source installation builds that same executable as part of building the `okf-parser` wheel, compiling DuckDB in (the default `bundled` feature). Platform wheels instead ship DuckDB's own prebuilt library next to the executable (see [releasing](releasing.md)). For a quick local build, do what CI does:
 
 ```bash
 eval "$(uv run --script scripts/fetch_libduckdb.py --runtime | sed 's/^/export /')"
 MATURIN_PEP517_ARGS=--no-default-features --features full uv sync
 ```
 
-Release automation must test both the platform wheel and source distribution as fresh consumers before publication.
+Release automation tests both the platform wheel and source distribution as fresh consumers before publication.
 
 ## npm packaging
 
-`@franklinbaldo/okf-parser` declares platform packages as optional dependencies. The first supported target is `@franklinbaldo/okf-parser-native-linux-x64`, which contains the release-matched executable under `bin/okf-core` and, beside it, the `libduckdb.so` it links. The TypeScript resolver discovers that package directly from `node_modules` before consulting environment overrides.
+`@franklinbaldo/okf-parser` is a zero-dependency ESM shell that declares five platform companion packages as `optionalDependencies`:
 
-Installing with `--omit=optional`, or running on a platform for which no native companion is published, keeps the same `loadBundle()` API and uses the portable TypeScript implementation.
+- `@franklinbaldo/okf-parser-native-linux-x64`
+- `@franklinbaldo/okf-parser-native-linux-arm64`
+- `@franklinbaldo/okf-parser-native-darwin-x64`
+- `@franklinbaldo/okf-parser-native-darwin-arm64`
+- `@franklinbaldo/okf-parser-native-win32-x64`
 
-The npm native companion never compiles Rust during package installation or application startup. Release automation builds the executable once and tests the exact packaged artifact in a fresh consumer environment.
+Each companion contains the release-matched `okf-core` executable (`okf-core.exe` on Windows) and its paired DuckDB shared library (`libduckdb.so`, `libduckdb.dylib`, or `duckdb.dll`) under `bin/`. The TypeScript resolver discovers that package directly from `node_modules` before consulting `OKF_CORE` or `PATH`.
+
+Installing with `--omit=optional` without setting `OKF_CORE` or providing `okf-core` on `PATH` causes API and CLI calls to fail fast with `RustCoreError`.
+
+The npm native companions never compile Rust during package installation or application startup. Release automation reuses the exact bytes from each platform wheel and verifies the packaged tarballs in fresh consumer environments.

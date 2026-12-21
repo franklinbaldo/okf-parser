@@ -1,8 +1,16 @@
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-
 import type { Bundle, JsonValue } from "./core.js";
 import { callRustProtocol, requireRustCore, rustLoadBundle } from "./rust-core.js";
+import {
+  RustCoreError,
+  expectArray,
+  expectBoolean,
+  expectExactKeys,
+  expectNonNegativeInt,
+  expectObject,
+  expectString,
+  expectStringArray,
+  resolveRoot,
+} from "./wire.js";
 
 export class SqlError extends Error {
   constructor(message: string, options?: ErrorOptions) {
@@ -162,54 +170,6 @@ const LOGICAL_TYPE_FAMILIES: ReadonlySet<string> = new Set<LogicalTypeFamily>([
   "unsupported",
 ]);
 
-function expectObject(value: unknown, label: string): Readonly<Record<string, unknown>> {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error(`${label} must be an object`);
-  }
-  return value as Readonly<Record<string, unknown>>;
-}
-
-function expectArray(value: unknown, label: string): readonly unknown[] {
-  if (!Array.isArray(value)) {
-    throw new Error(`${label} must be an array`);
-  }
-  return value;
-}
-
-function expectString(value: unknown, label: string): string {
-  if (typeof value !== "string") {
-    throw new Error(`${label} must be a string`);
-  }
-  return value;
-}
-
-function expectStringArray(value: unknown, label: string): readonly string[] {
-  return Object.freeze(
-    expectArray(value, label).map((item, index) => expectString(item, `${label}[${index}]`)),
-  );
-}
-
-function expectBoolean(value: unknown, label: string): boolean {
-  if (typeof value !== "boolean") {
-    throw new Error(`${label} must be a boolean`);
-  }
-  return value;
-}
-
-function expectNonNegativeInt(value: unknown, label: string): number {
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
-    throw new Error(`${label} must be a non-negative integer`);
-  }
-  return value;
-}
-
-function resolveRoot(rootInput: string | URL): string {
-  if (rootInput instanceof URL) {
-    return fileURLToPath(rootInput);
-  }
-  return path.resolve(rootInput);
-}
-
 function serializeBundleForWire(bundle: Bundle): Record<string, unknown> {
   return {
     root: bundle.root,
@@ -247,7 +207,10 @@ function serializeBundleForWire(bundle: Bundle): Record<string, unknown> {
   };
 }
 
-function validateSqlResult(payload: Readonly<Record<string, unknown>>): SqlResult {
+function validateSqlResult(
+  payload: Readonly<Record<string, unknown>>,
+  limit?: number,
+): SqlResult {
   const columns = Object.freeze(
     expectArray(payload.columns, "columns").map((entry, index) => {
       const item = expectObject(entry, `columns[${index}]`);
@@ -262,16 +225,32 @@ function validateSqlResult(payload: Readonly<Record<string, unknown>>): SqlResul
     expectArray(payload.rows, "rows").map((entry, index) => {
       const row = expectArray(entry, `rows[${index}]`);
       if (row.length !== width) {
-        throw new Error(`rows[${index}] has ${row.length} values, expected ${width}`);
+        throw new RustCoreError(`rows[${index}] has ${row.length} values, expected ${width}`);
       }
       return Object.freeze([...row]) as readonly JsonValue[];
     }),
   );
   const truncated = expectBoolean(payload.truncated, "truncated");
+  if (limit === undefined && truncated) {
+    throw new RustCoreError("unbounded __sql result reported truncated=true");
+  }
+  if (limit !== undefined && rows.length > limit) {
+    throw new RustCoreError(
+      `__sql returned ${rows.length} rows, exceeding requested limit ${limit}`,
+    );
+  }
+  if (limit !== undefined && truncated && rows.length !== limit) {
+    throw new RustCoreError(
+      `__sql reported truncated=true with ${rows.length} rows, expected limit ${limit}`,
+    );
+  }
   return Object.freeze({ columns, rows, truncated });
 }
 
-function validateExportReport(payload: Readonly<Record<string, unknown>>): ExportDuckDbReport {
+function validateExportReport(
+  payload: Readonly<Record<string, unknown>>,
+  hasSpecTemplate: boolean,
+): ExportDuckDbReport {
   const database = expectString(payload.database, "database");
   const schema = expectString(payload.schema, "schema");
   const root = expectString(payload.root, "root");
@@ -281,14 +260,30 @@ function validateExportReport(payload: Readonly<Record<string, unknown>>): Expor
   const linkCount = expectNonNegativeInt(payload.link_count, "link_count");
   const diagnosticCount = expectNonNegativeInt(payload.diagnostic_count, "diagnostic_count");
 
+  if (conceptCount > markdownCount) {
+    throw new RustCoreError(
+      `__export-duckdb concept_count (${conceptCount}) exceeds markdown_count (${markdownCount})`,
+    );
+  }
+  if (!conformant && diagnosticCount === 0) {
+    throw new RustCoreError(
+      "__export-duckdb report conformant=false requires diagnostic_count >= 1",
+    );
+  }
+
   const hasTyped = [
-    payload.typed_schema !== undefined && payload.typed_schema !== null,
-    payload.typed_table_count !== undefined && payload.typed_table_count !== null,
-    payload.typed_tables !== undefined && payload.typed_tables !== null,
-    payload.unrecognized_type_tables !== undefined && payload.unrecognized_type_tables !== null,
+    Object.hasOwn(payload, "typed_schema"),
+    Object.hasOwn(payload, "typed_table_count"),
+    Object.hasOwn(payload, "typed_tables"),
+    Object.hasOwn(payload, "unrecognized_type_tables"),
   ];
   if (hasTyped.some(Boolean) && !hasTyped.every(Boolean)) {
-    throw new Error("partial typed export summary in __export-duckdb response");
+    throw new RustCoreError("partial typed export summary in __export-duckdb response");
+  }
+  if (hasTyped.every(Boolean) !== hasSpecTemplate) {
+    throw new RustCoreError(
+      `__export-duckdb typed summary presence (${hasTyped.every(Boolean)}) does not match specTemplate (${hasSpecTemplate})`,
+    );
   }
 
   if (hasTyped.every(Boolean)) {
@@ -300,7 +295,7 @@ function validateExportReport(payload: Readonly<Record<string, unknown>>): Expor
       "unrecognized_type_tables",
     );
     if (typedTableCount !== typedTables.length) {
-      throw new Error("typed_table_count does not match typed_tables length");
+      throw new RustCoreError("typed_table_count does not match typed_tables length");
     }
     return Object.freeze({
       database,
@@ -335,22 +330,22 @@ function validateLogicalType(value: unknown, label: string): LogicalType {
   const sqlText = expectString(item.sql, `${label}.sql`);
   const family = expectString(item.family, `${label}.family`);
   if (!LOGICAL_TYPE_FAMILIES.has(family)) {
-    throw new Error(`${label}.family is not a valid logical type family: ${family}`);
+    throw new RustCoreError(`${label}.family is not a valid logical type family: ${family}`);
   }
-  const hasPrecision = item.precision !== undefined;
-  const hasScale = item.scale !== undefined;
+  const hasPrecision = Object.hasOwn(item, "precision");
+  const hasScale = Object.hasOwn(item, "scale");
   if (hasPrecision !== hasScale) {
-    throw new Error(`${label} must include both precision and scale or neither`);
+    throw new RustCoreError(`${label} must include both precision and scale or neither`);
   }
-  const hasElement = item.element !== undefined;
+  const hasElement = Object.hasOwn(item, "element");
   if (family === "list" && !hasElement) {
-    throw new Error(`${label} with family "list" must include element`);
+    throw new RustCoreError(`${label} with family "list" must include element`);
   }
   if (family !== "list" && hasElement) {
-    throw new Error(`${label} with family "${family}" must not include element`);
+    throw new RustCoreError(`${label} with family "${family}" must not include element`);
   }
   if (hasPrecision && family !== "decimal") {
-    throw new Error(`${label} with family "${family}" must not include precision/scale`);
+    throw new RustCoreError(`${label} with family "${family}" must not include precision/scale`);
   }
   const base: {
     sql: string;
@@ -363,8 +358,15 @@ function validateLogicalType(value: unknown, label: string): LogicalType {
     family: family as LogicalTypeFamily,
   };
   if (hasPrecision && hasScale) {
-    base.precision = expectNonNegativeInt(item.precision, `${label}.precision`);
-    base.scale = expectNonNegativeInt(item.scale, `${label}.scale`);
+    const precision = expectNonNegativeInt(item.precision, `${label}.precision`);
+    const scale = expectNonNegativeInt(item.scale, `${label}.scale`);
+    if (precision < 1 || scale > precision) {
+      throw new RustCoreError(
+        `${label} decimal precision (${precision}) and scale (${scale}) must satisfy 1 <= precision and scale <= precision`,
+      );
+    }
+    base.precision = precision;
+    base.scale = scale;
   }
   if (hasElement) {
     base.element = validateLogicalType(item.element, `${label}.element`);
@@ -381,7 +383,7 @@ function validateDeclaredSchema(payload: Readonly<Record<string, unknown>>): Dec
         name: expectString(item.name, `columns[${index}].name`),
         logical_type: validateLogicalType(item.logical_type, `columns[${index}].logical_type`),
       };
-      if (item.comment !== undefined) {
+      if (Object.hasOwn(item, "comment")) {
         base.comment = expectString(item.comment, `columns[${index}].comment`);
       }
       return Object.freeze(base);
@@ -395,7 +397,7 @@ function validateDeclaredSchema(payload: Readonly<Record<string, unknown>>): Dec
     table_name: tableName,
     columns,
   };
-  if (payload.table_comment !== undefined) {
+  if (Object.hasOwn(payload, "table_comment")) {
     result.table_comment = expectString(payload.table_comment, "table_comment");
   }
   return Object.freeze(result);
@@ -405,9 +407,13 @@ function validateRelationalSchema(payload: Readonly<Record<string, unknown>>): R
   const keys = Object.freeze(
     expectArray(payload.keys, "keys").map((entry, index) => {
       const item = expectObject(entry, `keys[${index}]`);
+      const columns = expectStringArray(item.columns, `keys[${index}].columns`);
+      if (columns.length === 0) {
+        throw new RustCoreError(`keys[${index}].columns must not be empty`);
+      }
       return Object.freeze({
         table: expectString(item.table, `keys[${index}].table`),
-        columns: expectStringArray(item.columns, `keys[${index}].columns`),
+        columns,
         name: expectString(item.name, `keys[${index}].name`),
         primary: expectBoolean(item.primary, `keys[${index}].primary`),
       });
@@ -416,17 +422,29 @@ function validateRelationalSchema(payload: Readonly<Record<string, unknown>>): R
   const foreignKeys = Object.freeze(
     expectArray(payload.foreign_keys, "foreign_keys").map((entry, index) => {
       const item = expectObject(entry, `foreign_keys[${index}]`);
+      const columns = expectStringArray(item.columns, `foreign_keys[${index}].columns`);
+      const referencedColumns = expectStringArray(
+        item.referenced_columns,
+        `foreign_keys[${index}].referenced_columns`,
+      );
+      if (columns.length === 0 || referencedColumns.length === 0) {
+        throw new RustCoreError(
+          `foreign_keys[${index}] columns and referenced_columns must not be empty`,
+        );
+      }
+      if (columns.length !== referencedColumns.length) {
+        throw new RustCoreError(
+          `foreign_keys[${index}] columns (${columns.length}) must match referenced_columns (${referencedColumns.length})`,
+        );
+      }
       return Object.freeze({
         table: expectString(item.table, `foreign_keys[${index}].table`),
-        columns: expectStringArray(item.columns, `foreign_keys[${index}].columns`),
+        columns,
         referenced_table: expectString(
           item.referenced_table,
           `foreign_keys[${index}].referenced_table`,
         ),
-        referenced_columns: expectStringArray(
-          item.referenced_columns,
-          `foreign_keys[${index}].referenced_columns`,
-        ),
+        referenced_columns: referencedColumns,
         name: expectString(item.name, `foreign_keys[${index}].name`),
       });
     }),
@@ -448,12 +466,13 @@ export async function sql(
     throw new RangeError("limit must be a non-negative integer");
   }
   let bundle: Bundle;
+  let resolvedExecutable = options.rustCore;
   if (typeof bundleOrRoot === "string" || bundleOrRoot instanceof URL) {
     const resolvedRoot = resolveRoot(bundleOrRoot);
-    const executable = requireRustCore(
+    resolvedExecutable = requireRustCore(
       options.rustCore === undefined ? {} : { explicit: options.rustCore },
     );
-    bundle = await rustLoadBundle(resolvedRoot, executable, {
+    bundle = await rustLoadBundle(resolvedRoot, resolvedExecutable, {
       readConcurrency: DEFAULT_READ_CONCURRENCY,
       ...(options.exclude === undefined ? {} : { exclude: options.exclude }),
       ...(options.signal === undefined ? {} : { signal: options.signal }),
@@ -474,7 +493,7 @@ export async function sql(
       limit: options.limit ?? null,
     },
     {
-      ...(options.rustCore === undefined ? {} : { rustCore: options.rustCore }),
+      ...(resolvedExecutable === undefined ? {} : { rustCore: resolvedExecutable }),
       ...(options.signal === undefined ? {} : { signal: options.signal }),
       errors: {
         query: (message) => new SqlError(message),
@@ -483,7 +502,7 @@ export async function sql(
       },
     },
   );
-  return validateSqlResult(result);
+  return validateSqlResult(result, options.limit);
 }
 
 export function sqlResultToObjects(
@@ -496,7 +515,12 @@ export function sqlResultToObjects(
       for (let index = 0; index < names.length; index += 1) {
         const name = names[index];
         if (name !== undefined) {
-          record[name] = row[index] ?? null;
+          Object.defineProperty(record, name, {
+            value: row[index] ?? null,
+            enumerable: true,
+            configurable: true,
+            writable: true,
+          });
         }
       }
       return Object.freeze(record);
@@ -529,17 +553,21 @@ export async function exportDuckDb(
     },
   );
 
-  if ("error" in result) {
+  if (Object.hasOwn(result, "error")) {
+    if (options.overwrite) {
+      throw new RustCoreError("__export-duckdb returned refusal despite overwrite=true");
+    }
+    expectExactKeys(result, ["error", "schema", "existing_tables"], "__export-duckdb");
     const message = expectString(result.error, "error");
     const schema = expectString(result.schema, "schema");
     const existingTables = expectStringArray(result.existing_tables, "existing_tables");
     if (existingTables.length === 0) {
-      throw new Error("__export-duckdb refusal must name at least one existing table");
+      throw new RustCoreError("__export-duckdb refusal must name at least one existing table");
     }
     throw new BundleExportError(message, schema, existingTables);
   }
 
-  return validateExportReport(result);
+  return validateExportReport(result, options.specTemplate !== undefined);
 }
 
 export async function parseDeclaredSchema(

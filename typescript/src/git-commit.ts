@@ -1,36 +1,22 @@
-import { parseFrontmatterBlock } from "./core.js";
 import type { FrontmatterValue } from "./core.js";
-import { canonicalJson, normalizeNewlines, parsedDigest, sourceDigest } from "./digests.js";
-
-const RESERVED_KEYS = new Set([
-  "title",
-  "source_kind",
-  "repository_identity",
-  "object_format",
-  "object_type",
-  "oid",
-  "commit_oid",
-  "tree_oid",
-  "parent_oids",
-  "parents",
-  "author",
-  "committer",
-  "refs",
-  "source_digest",
-  "parsed_digest",
-  "diagnostics",
-  "provenance",
-]);
+import { callRustProtocol } from "./rust-core.js";
+import {
+  expectBoolean,
+  expectExactKeys,
+  expectObject,
+  expectSingleKey,
+  expectString,
+} from "./wire.js";
 
 export class GitCommitMessageError extends Error {
   readonly code: string;
-  readonly line?: number;
+  readonly line: number | null;
 
-  constructor(code: string, message: string, line?: number) {
-    super(message);
+  constructor(code: string, message: string, line: number | null = null, options?: ErrorOptions) {
+    super(message, options);
     this.name = "GitCommitMessageError";
     this.code = code;
-    if (line !== undefined) this.line = line;
+    this.line = line;
   }
 }
 
@@ -42,191 +28,177 @@ export interface GitCommitMessage {
   readonly hasEnvelope: boolean;
   readonly sourceDigest: string;
   readonly parsedDigest: string;
-  readonly conceptType: string;
 }
 
-function parseMetadata(
-  block: string,
-  envelopeStartLine: number,
-): Readonly<Record<string, FrontmatterValue>> {
+export interface GitCommitOptions {
+  readonly requireEnvelope?: boolean;
+  readonly rustCore?: string;
+  readonly signal?: AbortSignal;
+}
+
+const INVALID_KEYS = ["code", "message", "line"] as const;
+const MESSAGE_KEYS = [
+  "subject",
+  "authored_metadata",
+  "effective_frontmatter",
+  "body",
+  "has_envelope",
+  "source_digest",
+  "parsed_digest",
+] as const;
+
+function protocolOptions(options: { readonly rustCore?: string; readonly signal?: AbortSignal }) {
+  return {
+    ...(options.rustCore === undefined ? {} : { rustCore: options.rustCore }),
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  };
+}
+
+function decodeProtocol<T>(operation: string, fn: () => T): T {
   try {
-    return parseFrontmatterBlock(block);
+    return fn();
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new GitCommitMessageError("GIT_MESSAGE_YAML", message, envelopeStartLine);
-  }
-}
-
-function validateMetadata(
-  metadata: Readonly<Record<string, FrontmatterValue>>,
-  envelopeStartLine: number,
-): string {
-  const reserved = Object.keys(metadata)
-    .filter((key) => RESERVED_KEYS.has(key))
-    .sort();
-  if (reserved.length > 0) {
-    throw new GitCommitMessageError(
-      "GIT_MESSAGE_RESERVED_KEY",
-      `commit metadata uses adapter-owned key(s): ${reserved.join(", ")}`,
-      envelopeStartLine,
-    );
-  }
-
-  if (!Object.hasOwn(metadata, "type")) return "Commit";
-  const rawType = metadata.type;
-  if (typeof rawType !== "string" || rawType.trim() === "") {
-    throw new GitCommitMessageError(
-      "GIT_MESSAGE_TYPE",
-      "commit metadata type must be a non-empty string",
-      envelopeStartLine,
-    );
-  }
-  return rawType.trim();
-}
-
-function findClosingDelimiter(
-  envelopeSource: string,
-  envelopeStartLine: number,
-): readonly [string, string, number] {
-  const lines = envelopeSource.match(/.*(?:\n|$)/gu)?.filter((line) => line !== "") ?? [];
-  const first = lines[0]?.endsWith("\n") ? lines[0].slice(0, -1) : lines[0];
-  if (first !== "--- okf") {
-    throw new GitCommitMessageError(
-      "GIT_MESSAGE_ENVELOPE",
-      "structured commit metadata must start with exact '--- okf'",
-      envelopeStartLine,
-    );
-  }
-
-  let offset = lines[0]?.length ?? 0;
-  for (let index = 1; index < lines.length; index += 1) {
-    const line = lines[index] ?? "";
-    const logical = line.endsWith("\n") ? line.slice(0, -1) : line;
-    if (logical === "---") {
-      const metadata = envelopeSource.slice(lines[0]?.length ?? 0, offset).replace(/\n$/u, "");
-      const after = envelopeSource.slice(offset + line.length);
-      return [metadata, after, envelopeStartLine + index] as const;
+    if (error instanceof GitCommitMessageError) {
+      throw error;
     }
-    offset += line.length;
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new GitCommitMessageError(
+      "GIT_MESSAGE_PROTOCOL",
+      `okf-core __git-commit returned an invalid ${operation} response: ${detail}`,
+      null,
+      { cause: error },
+    );
   }
+}
 
-  throw new GitCommitMessageError(
-    "GIT_MESSAGE_UNTERMINATED_ENVELOPE",
-    "structured commit metadata has no closing '---' delimiter",
-    envelopeStartLine,
+function throwInvalid(raw: unknown): never {
+  const item = expectObject(raw, "invalid");
+  expectExactKeys(item, INVALID_KEYS, "invalid");
+  const code = expectString(item.code, "invalid.code");
+  const message = expectString(item.message, "invalid.message");
+  const rawLine = item.line;
+  if (rawLine !== null && (typeof rawLine !== "number" || !Number.isSafeInteger(rawLine) || rawLine < 1)) {
+    throw new GitCommitMessageError(
+      "GIT_MESSAGE_PROTOCOL",
+      "invalid.line must be a positive integer or null",
+    );
+  }
+  throw new GitCommitMessageError(code, message, rawLine);
+}
+
+export async function validateGitCommitMessage(
+  source: string,
+  options: GitCommitOptions = {},
+): Promise<GitCommitMessage> {
+  const requireEnvelope = options.requireEnvelope ?? false;
+  const result = await callRustProtocol(
+    "__git-commit",
+    {
+      parse: {
+        source,
+        require_envelope: requireEnvelope,
+      },
+    },
+    protocolOptions(options),
   );
-}
-
-export function parseGitCommitMessage(source: string): GitCommitMessage {
-  const exactDigest = sourceDigest(source);
-  const normalized = normalizeNewlines(source).replace(/^\uFEFF/u, "");
-  const newline = normalized.indexOf("\n");
-  const subject = newline < 0 ? normalized : normalized.slice(0, newline);
-  const remainder = newline < 0 ? "" : normalized.slice(newline + 1);
-  if (subject.trim() === "") {
-    throw new GitCommitMessageError("GIT_MESSAGE_EMPTY_SUBJECT", "commit subject must be non-empty", 1);
-  }
-
-  const hasBlankSeparator = newline >= 0 && remainder.startsWith("\n");
-  const candidate = hasBlankSeparator ? remainder.slice(1) : remainder;
-  const hasEnvelope = candidate === "--- okf" || candidate.startsWith("--- okf\n");
-  const envelopeStartLine = hasBlankSeparator ? 3 : 2;
-
-  let metadata: Readonly<Record<string, FrontmatterValue>>;
-  let body: string;
-  if (hasEnvelope) {
-    const [block, after, closingLine] = findClosingDelimiter(candidate, envelopeStartLine);
-    if (after !== "" && !after.startsWith("\n")) {
+  return decodeProtocol("parse", () => {
+    const variant = expectSingleKey(result, ["message", "invalid"] as const, "__git-commit");
+    if (variant === "invalid") {
+      throwInvalid(result.invalid);
+    }
+    const message = expectObject(result.message, "message");
+    expectExactKeys(message, MESSAGE_KEYS, "message");
+    const subject = expectString(message.subject, "message.subject");
+    if (
+      subject.startsWith("\uFEFF") ||
+      subject.trim() === "" ||
+      subject.includes("\n") ||
+      subject.includes("\r")
+    ) {
       throw new GitCommitMessageError(
-        "GIT_MESSAGE_BODY_SEPARATOR",
-        "structured commit metadata must be followed by a blank line before the body",
-        closingLine + 1,
+        "GIT_MESSAGE_PROTOCOL",
+        "message.subject must be a non-empty single line without a leading UTF-8 BOM",
       );
     }
-    body = after.startsWith("\n") ? after.slice(1) : "";
-    if (body.split("\n").some((line) => line === "--- okf")) {
+    const hasEnvelope = expectBoolean(message.has_envelope, "message.has_envelope");
+    const authoredMetadata = Object.freeze({
+      ...(expectObject(message.authored_metadata, "message.authored_metadata") as Readonly<
+        Record<string, FrontmatterValue>
+      >),
+    });
+    const effectiveFrontmatter = Object.freeze({
+      ...(expectObject(
+        message.effective_frontmatter,
+        "message.effective_frontmatter",
+      ) as Readonly<Record<string, FrontmatterValue>>),
+    });
+    if (!hasEnvelope && Object.keys(authoredMetadata).length > 0) {
       throw new GitCommitMessageError(
-        "GIT_MESSAGE_DUPLICATE_ENVELOPE",
-        "commit message contains more than one OKF envelope",
+        "GIT_MESSAGE_PROTOCOL",
+        "authored_metadata cannot be non-empty when has_envelope is false",
       );
     }
-    metadata = parseMetadata(block, envelopeStartLine);
-  } else {
-    metadata = Object.freeze({});
-    body = hasBlankSeparator ? candidate : remainder;
-  }
-
-  const effectiveType = validateMetadata(metadata, envelopeStartLine);
-  const effectiveFrontmatter = Object.freeze({ ...metadata, type: effectiveType, title: subject });
-  return Object.freeze({
-    subject,
-    authoredMetadata: Object.freeze({ ...metadata }),
-    effectiveFrontmatter,
-    body,
-    hasEnvelope,
-    sourceDigest: exactDigest,
-    parsedDigest: parsedDigest(effectiveFrontmatter, body),
-    conceptType: effectiveType,
+    if (requireEnvelope && !hasEnvelope) {
+      throw new GitCommitMessageError(
+        "GIT_MESSAGE_PROTOCOL",
+        "__git-commit returned plain message when requireEnvelope was true",
+      );
+    }
+    const conceptType = Object.hasOwn(effectiveFrontmatter, "type")
+      ? effectiveFrontmatter.type
+      : undefined;
+    if (typeof conceptType !== "string" || conceptType.trim() === "") {
+      throw new GitCommitMessageError(
+        "GIT_MESSAGE_PROTOCOL",
+        "effective_frontmatter must contain a non-empty string 'type'",
+      );
+    }
+    return Object.freeze({
+      subject,
+      authoredMetadata,
+      effectiveFrontmatter,
+      body: expectString(message.body, "message.body"),
+      hasEnvelope,
+      sourceDigest: expectString(message.source_digest, "message.source_digest"),
+      parsedDigest: expectString(message.parsed_digest, "message.parsed_digest"),
+    });
   });
 }
 
-export function validateGitCommitMessage(
+export async function parseGitCommitMessage(
   source: string,
-  options: { readonly requireEnvelope?: boolean } = {},
-): GitCommitMessage {
-  const parsed = parseGitCommitMessage(source);
-  if (options.requireEnvelope === true && !parsed.hasEnvelope) {
-    throw new GitCommitMessageError(
-      "GIT_MESSAGE_ENVELOPE_REQUIRED",
-      "repository policy requires an OKF commit envelope",
-      3,
-    );
-  }
-  return parsed;
+  options: { readonly rustCore?: string; readonly signal?: AbortSignal } = {},
+): Promise<GitCommitMessage> {
+  return validateGitCommitMessage(source, options);
 }
 
-function formatMetadata(metadata: Readonly<Record<string, FrontmatterValue>>): string {
-  return Object.keys(metadata)
-    .sort()
-    .map((key) => `${canonicalJson(key)}: ${canonicalJson(metadata[key] ?? null)}`)
-    .join("\n");
-}
-
-export function formatGitCommitMessage(message: GitCommitMessage): string {
-  if (message.subject.trim() === "") {
-    throw new GitCommitMessageError("GIT_MESSAGE_EMPTY_SUBJECT", "commit subject must be non-empty", 1);
-  }
-  if (message.subject.includes("\n") || message.subject.includes("\r")) {
-    throw new GitCommitMessageError("GIT_MESSAGE_SUBJECT", "commit subject must be a single line", 1);
-  }
-  if (!message.hasEnvelope) {
-    if (Object.keys(message.authoredMetadata).length > 0) {
-      throw new GitCommitMessageError(
-        "GIT_MESSAGE_ENVELOPE",
-        "cannot format authoredMetadata when hasEnvelope is false",
-      );
-    }
-    if (message.body === "--- okf" || message.body.startsWith("--- okf\n")) {
-      throw new GitCommitMessageError(
-        "GIT_MESSAGE_ENVELOPE",
-        "legacy commit body without envelope cannot start with '--- okf'",
-      );
-    }
-    return message.body === "" ? message.subject : `${message.subject}\n\n${message.body}`;
-  }
-
-  validateMetadata(message.authoredMetadata, 3);
-  if (message.body.split("\n").some((line) => line === "--- okf")) {
+export async function formatGitCommitMessage(
+  message: Pick<GitCommitMessage, "subject" | "authoredMetadata" | "body" | "hasEnvelope">,
+  options: { readonly rustCore?: string; readonly signal?: AbortSignal } = {},
+): Promise<string> {
+  if (!message.hasEnvelope && Object.keys(message.authoredMetadata).length > 0) {
     throw new GitCommitMessageError(
-      "GIT_MESSAGE_DUPLICATE_ENVELOPE",
-      "commit message contains more than one OKF envelope",
+      "GIT_MESSAGE_ENVELOPE",
+      "authoredMetadata cannot be non-empty when hasEnvelope is false",
     );
   }
-  const metadata = formatMetadata(message.authoredMetadata);
-  let block = "--- okf\n";
-  if (metadata !== "") block += `${metadata}\n`;
-  block += "---";
-  return message.body === ""
-    ? `${message.subject}\n\n${block}`
-    : `${message.subject}\n\n${block}\n\n${message.body}`;
+  const result = await callRustProtocol(
+    "__git-commit",
+    {
+      format: {
+        subject: message.subject,
+        authored_metadata: message.authoredMetadata,
+        body: message.body,
+        has_envelope: message.hasEnvelope,
+      },
+    },
+    protocolOptions(options),
+  );
+  return decodeProtocol("format", () => {
+    const variant = expectSingleKey(result, ["text", "invalid"] as const, "__git-commit");
+    if (variant === "invalid") {
+      throwInvalid(result.invalid);
+    }
+    return expectString(result.text, "text");
+  });
 }

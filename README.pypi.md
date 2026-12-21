@@ -11,7 +11,7 @@ provenance, and profile-specific constraints—expressible as deterministic
 relational checks.
 
 It ships the way `ruff` and `uv` do: a native Rust binary does the work, and the
-Python package is a thin shell over it
+Python and TypeScript packages are thin shells over it
 ([RFC 0024](https://github.com/franklinbaldo/okf-parser/blob/main/rfcs/0024-rust-native-core.md)).
 
 ## Why another OKF tool?
@@ -215,9 +215,10 @@ steps:
 
 ### Rust end-to-end engine
 
-Python always loads bundles through the native binary installed with the package.
-The TypeScript package keeps a portable implementation. To test a locally built
-engine, build it and pass its path explicitly:
+Both Python and TypeScript run exclusively on the native Rust binary (`okf-parser`
+for Python wheels, `okf-core` in the platform npm companion packages for
+TypeScript). There is no pure-Python or pure-TypeScript fallback. To test a
+locally built engine, build it and pass its path explicitly:
 
 ```bash
 cargo build --release --manifest-path rust-core/Cargo.toml
@@ -226,11 +227,10 @@ cargo build --release --manifest-path rust-core/Cargo.toml
 Python accepts `load_bundle(root, rust_core=Path(".../okf-parser"))`; TypeScript accepts
 `loadBundle(root, { rustCore: ".../okf-core" })`. The native process owns discovery,
 bounded parallel reads, YAML/frontmatter, Markdown facts, validation, link resolution,
-and content digests. The packaged `okf-parser` executable is the single Python command
-and declares the whole command line: `check`, `inventory`, `graph`, `search`, `sql`,
-`apply`, `format`, `import`, `schema`, `duckdb`, `init`, `packs`, `add-pack`, `serve`
-and the private engine operations all run natively. Omitting the option keeps the
-portable language-native fallback.
+DuckDB SQL/export, formatting, schema export, MCP serving, and content digests. The
+packaged `okf-parser` executable declares the whole command line: `check`, `inventory`,
+`graph`, `search`, `sql`, `apply`, `format`, `import`, `schema`, `duckdb`, `init`,
+`packs`, `add-pack`, `serve`, and the private protocol commands all run natively.
 
 The composite action installs a pinned uv version and executes the same
 `validate_path()` function used by the Python API, CLI, and MCP server.

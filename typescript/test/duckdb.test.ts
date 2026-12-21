@@ -126,7 +126,7 @@ describe("Rust-backed DuckDB integration", () => {
     expect(limited.truncated).toBe(true);
     expect(limited.rows).toEqual([["alpha"]]);
 
-    const bundle = await loadBundle(root, { engine: "auto", rustCore });
+    const bundle = await loadBundle(root, { rustCore });
     const links = await sql(
       bundle,
       "SELECT source_id, raw_target, target_id, exists FROM links",
@@ -284,5 +284,118 @@ describe("Rust-backed DuckDB integration", () => {
     await expect(
       parseRelationalSchema("CREATE TABLE (", { rustCore }),
     ).rejects.toBeInstanceOf(RelationalSchemaError);
+  });
+
+  test("rejects unbounded truncated sql and mismatched export typed summary", async () => {
+    const { RustCoreError } = await import("../src/index.js");
+    const root = await createFixtureBundle();
+
+    const truncatedSql = path.join(root, "truncated-sql.sh");
+    await writeFile(
+      truncatedSql,
+      '#!/bin/sh\necho \'{"protocol":1,"result":{"columns":[{"name":"n","type":"INTEGER"}],"rows":[[1]],"truncated":true}}\'\n',
+      { mode: 0o755 },
+    );
+    const bundle = await loadBundle(root, { rustCore });
+    await expect(sql(bundle, "SELECT 1", { rustCore: truncatedSql })).rejects.toBeInstanceOf(
+      RustCoreError,
+    );
+
+    const missingTyped = path.join(root, "missing-typed.sh");
+    await writeFile(
+      missingTyped,
+      '#!/bin/sh\necho \'{"protocol":1,"result":{"database":"d.duckdb","schema":"okf","root":"/tmp","conformant":true,"markdown_count":1,"concept_count":1,"link_count":0,"diagnostic_count":0}}\'\n',
+      { mode: 0o755 },
+    );
+    await expect(
+      exportDuckDb(root, {
+        database: path.join(root, "out.duckdb"),
+        specTemplate: "specs/{slug}.md",
+        rustCore: missingTyped,
+      }),
+    ).rejects.toBeInstanceOf(RustCoreError);
+
+    const shortTruncatedSql = path.join(root, "short-truncated-sql.sh");
+    await writeFile(
+      shortTruncatedSql,
+      '#!/bin/sh\necho \'{"protocol":1,"result":{"columns":[{"name":"n","type":"INTEGER"}],"rows":[[1]],"truncated":true}}\'\n',
+      { mode: 0o755 },
+    );
+    await expect(
+      sql(bundle, "SELECT 1", { limit: 5, rustCore: shortTruncatedSql }),
+    ).rejects.toBeInstanceOf(RustCoreError);
+
+    const badConformant = path.join(root, "bad-conformant.sh");
+    await writeFile(
+      badConformant,
+      '#!/bin/sh\necho \'{"protocol":1,"result":{"database":"d.duckdb","schema":"okf","root":"/tmp","conformant":false,"markdown_count":1,"concept_count":1,"link_count":0,"diagnostic_count":0}}\'\n',
+      { mode: 0o755 },
+    );
+    await expect(
+      exportDuckDb(root, { database: path.join(root, "out.duckdb"), rustCore: badConformant }),
+    ).rejects.toBeInstanceOf(RustCoreError);
+
+    const nullTyped = path.join(root, "null-typed.sh");
+    await writeFile(
+      nullTyped,
+      '#!/bin/sh\necho \'{"protocol":1,"result":{"database":"d.duckdb","schema":"okf","root":"/tmp","conformant":true,"markdown_count":1,"concept_count":1,"link_count":0,"diagnostic_count":0,"typed_schema":null,"typed_table_count":null,"typed_tables":null,"unrecognized_type_tables":null}}\'\n',
+      { mode: 0o755 },
+    );
+    await expect(
+      exportDuckDb(root, { database: path.join(root, "out.duckdb"), rustCore: nullTyped }),
+    ).rejects.toBeInstanceOf(RustCoreError);
+
+    const nullPrecision = path.join(root, "null-precision.sh");
+    await writeFile(
+      nullPrecision,
+      '#!/bin/sh\necho \'{"protocol":1,"result":{"table_name":"note","columns":[{"name":"x","logical_type":{"sql":"VARCHAR","family":"string","precision":null,"scale":null}}]}}\'\n',
+      { mode: 0o755 },
+    );
+    await expect(
+      parseDeclaredSchema("CREATE TABLE note (x VARCHAR);", "Note", { rustCore: nullPrecision }),
+    ).rejects.toBeInstanceOf(RustCoreError);
+
+    const badRelKey = path.join(root, "bad-rel-key.sh");
+    await writeFile(
+      badRelKey,
+      '#!/bin/sh\necho \'{"protocol":1,"result":{"keys":[{"table":"A","columns":[],"name":"pk","primary":true}],"foreign_keys":[]}}\'\n',
+      { mode: 0o755 },
+    );
+    await expect(
+      parseRelationalSchema("CREATE TABLE A (id VARCHAR PRIMARY KEY);", { rustCore: badRelKey }),
+    ).rejects.toBeInstanceOf(RustCoreError);
+
+    const badRelFk = path.join(root, "bad-rel-fk.sh");
+    await writeFile(
+      badRelFk,
+      '#!/bin/sh\necho \'{"protocol":1,"result":{"keys":[],"foreign_keys":[{"table":"B","columns":["a","b"],"referenced_table":"A","referenced_columns":["a"],"name":"fk"}]}}\'\n',
+      { mode: 0o755 },
+    );
+    await expect(
+      parseRelationalSchema("CREATE TABLE A (id VARCHAR);", { rustCore: badRelFk }),
+    ).rejects.toBeInstanceOf(RustCoreError);
+
+    const [protoRow] = sqlResultToObjects({
+      columns: [{ name: "__proto__", type: "VARCHAR" }],
+      rows: [["safe"]],
+      truncated: false,
+    });
+    expect(Object.hasOwn(protoRow ?? {}, "__proto__")).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(protoRow, "__proto__")?.value).toBe("safe");
+    expect(Object.getPrototypeOf(protoRow)).toBe(Object.prototype);
+
+    const refusalOnOverwrite = path.join(root, "refusal-on-overwrite.sh");
+    await writeFile(
+      refusalOnOverwrite,
+      '#!/bin/sh\necho \'{"protocol":1,"result":{"error":"tables exist","schema":"okf","existing_tables":["concepts"]}}\'\n',
+      { mode: 0o755 },
+    );
+    await expect(
+      exportDuckDb(root, {
+        database: path.join(root, "out.duckdb"),
+        overwrite: true,
+        rustCore: refusalOnOverwrite,
+      }),
+    ).rejects.toBeInstanceOf(RustCoreError);
   });
 });

@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, cast
 
+import pytest
+
 from scripts.registry_state import NPM_BASE, PYPI_BASE, HttpResult, inspect_registry_state
 
 if TYPE_CHECKING:
@@ -371,3 +373,66 @@ def test_plan_allows_five_native_packages_and_parser_without_npm_duckdb() -> Non
         "okf-parser",
     ]
     assert all(item["action"] == "publish" for item in plan)
+
+
+def test_parse_manifest_rejects_empty_npm_native_suffix_and_duplicate_npm_packages() -> None:
+    from scripts.registry_state import RegistryStateError, _parse_manifest  # noqa: PLC0415
+
+    base_artifacts: list[dict[str, object]] = [
+        {
+            "kind": "python-wheel",
+            "package": "okf-parser",
+            "version": VERSION,
+            "filename": f"okf_parser-{VERSION}-py3-none-any.whl",
+            "sha256": "a" * 64,
+            "sri": "sha512-wheel",
+        },
+        {
+            "kind": "python-sdist",
+            "package": "okf-parser",
+            "version": VERSION,
+            "filename": f"okf_parser-{VERSION}.tar.gz",
+            "sha256": "b" * 64,
+            "sri": "sha512-sdist",
+        },
+        {
+            "kind": "npm-parser",
+            "package": "okf-parser",
+            "version": VERSION,
+            "filename": f"okf-parser-{VERSION}.tgz",
+            "sha256": "c" * 64,
+            "sri": "sha512-parser",
+        },
+    ]
+
+    with pytest.raises(RegistryStateError, match="unsupported npm artifact kind 'npm-native-'"):
+        _parse_manifest(
+            {
+                "version": VERSION,
+                "artifacts": [
+                    *base_artifacts,
+                    {
+                        "kind": "npm-native-",
+                        "package": "okf-parser-native-empty",
+                        "version": VERSION,
+                        "sri": "sha512-empty",
+                    },
+                ],
+            }
+        )
+
+    with pytest.raises(RegistryStateError, match="duplicate manifest npm package"):
+        _parse_manifest(
+            {
+                "version": VERSION,
+                "artifacts": [
+                    *base_artifacts,
+                    {
+                        "kind": "npm-native-linux-x64",
+                        "package": "okf-parser",
+                        "version": VERSION,
+                        "sri": "sha512-dup",
+                    },
+                ],
+            }
+        )

@@ -1,14 +1,16 @@
 ---
 type: Documentation
 title: okf-parser for TypeScript
-description: Native TypeScript package usage and capability scope
+description: Zero-dependency TypeScript shell over the Rust okf-core engine
 ---
 
 # okf-parser for TypeScript
 
-Native ESM implementation of the OKF parser, validator and formatter. It follows
-the same observable contract as the Python package while using an idiomatic
-immutable TypeScript core.
+Zero-dependency ESM TypeScript shell over the Rust `okf-core` engine. Like the
+Python package, it has no portable JS/TS fallback implementation: every operation
+delegates directly to the release-matched native binary installed via the
+platform `@franklinbaldo/okf-parser-native-*` companion package (or `OKF_CORE`
+/ `PATH`).
 
 ```bash
 npm install @franklinbaldo/okf-parser
@@ -18,18 +20,15 @@ npx okf-parser-ts check ./knowledge
 ```ts
 import { checkBundle, exportZod, parseDocumentContent } from "@franklinbaldo/okf-parser";
 
-const parsed = parseDocumentContent(`---\ntype: Reference\ncount: 0012\n---\n`);
+const parsed = await parseDocumentContent(`---\ntype: Reference\ncount: 0012\n---\n`);
 const report = await checkBundle("./knowledge");
 const zod = await exportZod("./knowledge", { inferTypes: true });
 ```
 
-## Requiring a specification per type
+Supported native companion platforms: `linux-x64`, `linux-arm64`, `darwin-x64`,
+`darwin-arm64`, and `win32-x64`.
 
-The optional rule derives a document path from every producer-defined type in
-use and reports the types whose document is absent. The slug is lowercase, with
-accents and cedillas removed, whitespace and `/` turned into hyphens, and every
-remaining non-alphanumeric character dropped, so `Revisão Ciência` resolves to
-`.okf/specs/revisao-ciencia.md`.
+## Requiring a specification per type
 
 ```bash
 npx okf-parser-ts check ./knowledge --require-spec ".okf/specs/{slug}.md"
@@ -41,8 +40,7 @@ const report = await checkBundle("./knowledge", { requireSpec: ".okf/specs/{slug
 ```
 
 Missing documents are `OKF010` warnings unless `--normative-spec` promotes them
-to errors. The slug derivation is shared with the Python package through
-`conformance/type-spec-slugs.json`.
+to errors.
 
 ## Markdown formatting
 
@@ -53,61 +51,35 @@ npx --package @franklinbaldo/okf-parser okf-parser-ts format ./knowledge
 npx --package @franklinbaldo/okf-parser okf-parser-ts format ./knowledge --write
 ```
 
-The library exposes both the pure one-document formatter and the filesystem
-operation:
-
 ```ts
 import { formatMarkdown, formatPath } from "@franklinbaldo/okf-parser";
 
-const canonical = formatMarkdown("# Heading\n\n-   item\n");
+const canonical = await formatMarkdown("# Heading\n\n-   item\n");
 const report = await formatPath("./knowledge", { write: true });
 ```
 
-The formatter parses CommonMark, GFM and YAML frontmatter into a public mdast
-syntax tree, serializes canonically, and refuses a rewrite when the protected
-block signature changes. Ordered lists are consecutive without zero-padding,
-code/frontmatter/raw HTML content is protected, and all candidate files are
-formatted before the first write.
-
 ## MCP server
 
-The package includes a read-only stdio MCP server:
+`okf-parser-ts-mcp` launches `okf-core serve` directly (10 read-only tools by
+default; pass `--allow-write` to enable the 5 commit tools):
 
 ```bash
 npx --package @franklinbaldo/okf-parser okf-parser-ts-mcp
 ```
 
-A typical host configuration is:
-
-```json
-{
-  "servers": {
-    "okf-parser": {
-      "type": "stdio",
-      "command": "npx",
-      "args": ["-y", "--package", "okf-parser", "okf-parser-ts-mcp"]
-    }
-  }
-}
-```
-
-Applications embedding the server can import the factory without starting a
-transport:
+Applications embedding or launching the server from Node can import the launcher:
 
 ```ts
-import { createMcpServer } from "okf-parser/mcp";
+import { spawnMcpServer } from "@franklinbaldo/okf-parser/mcp";
 
-const server = createMcpServer();
+const child = spawnMcpServer();
 ```
-
-The MCP adapter exposes `check`, `inventory`, `graph` and `schema`. All tools are
-read-only and reuse the same core functions as the CLI and package API.
 
 ## DuckDB SQL and export
 
 DuckDB querying, export, declared schema inspection, and relational schema
-inspection run directly through the bundled Rust `okf-core` engine — no
-separate adapter package or native Node binding is needed:
+inspection run directly through `okf-core` — no separate adapter package or
+native Node binding is needed:
 
 ```ts
 import { exportDuckDb, sql } from "@franklinbaldo/okf-parser";
@@ -115,6 +87,3 @@ import { exportDuckDb, sql } from "@franklinbaldo/okf-parser";
 await exportDuckDb("./knowledge", { database: "knowledge.duckdb" });
 const result = await sql("./knowledge", "SELECT concept_id, concept_type FROM concepts");
 ```
-
-Parsing, validation, formatting, inventory, graph summaries, JSON Schema, Zod
-generation, DuckDB SQL/export, and MCP are stable capabilities in this package.

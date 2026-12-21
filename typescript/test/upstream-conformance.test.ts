@@ -5,6 +5,9 @@ import { isDeepStrictEqual } from "node:util";
 import { describe, expect, test } from "vitest";
 
 import { loadBundle, type Bundle } from "../src/index.js";
+import { ensureTestRustCore } from "./test-env.js";
+
+ensureTestRustCore();
 
 // Mirrors tests/test_upstream_conformance.py: only the keys present in
 // `expected` are asserted. A known divergence records the exact value this
