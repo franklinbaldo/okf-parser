@@ -33,4 +33,12 @@ describe("content digest conformance", () => {
     expect(canonical?.source_digest).not.toBe(physical?.source_digest);
     expect(canonical?.parsed_digest).toBe(physical?.parsed_digest);
   });
+
+  test("canonicalJson rejects non-frontmatter values, non-plain objects, and undefined fields", async () => {
+    const { canonicalJson } = await import("../src/digests.js");
+    expect(() => canonicalJson(42 as never)).toThrow(TypeError);
+    expect(() => canonicalJson(new Date() as never)).toThrow(TypeError);
+    expect(() => canonicalJson({ a: undefined } as never)).toThrow(TypeError);
+    expect(canonicalJson({ a: null, b: "ok" })).toBe('{"a":null,"b":"ok"}');
+  });
 });

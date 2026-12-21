@@ -3,6 +3,7 @@ import { stat } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
 import {
+  OkfParserError,
   discoverMarkdown,
   isReservedDocument,
   markdownFacts,
@@ -15,6 +16,14 @@ import type { FrontmatterValue, LoadOptions, MarkdownFacts } from "./core.js";
 import { parsedDigest, sourceDigest } from "./digests.js";
 
 export type IngestionCapability = "identity" | "body" | "frontmatter" | "markdown_facts" | "digests";
+
+const VALID_CAPABILITIES = new Set<string>([
+  "identity",
+  "body",
+  "frontmatter",
+  "markdown_facts",
+  "digests",
+]);
 
 type DocumentClassification =
   | { readonly kind: "reserved" }
@@ -64,8 +73,17 @@ export async function* ingestDocuments(
   options: IngestionOptions = {},
 ): AsyncGenerator<DocumentEnvelope> {
   const concurrency = validateReadConcurrency(options.readConcurrency);
+  const requestedCapabilities = options.capabilities ?? ["identity"];
+  for (const capability of requestedCapabilities) {
+    if (!VALID_CAPABILITIES.has(capability)) {
+      throw new OkfParserError(
+        "OKF_INGESTION_CAPABILITY",
+        `unsupported ingestion capability: ${String(capability)}`,
+      );
+    }
+  }
   const root = path.resolve(rootInput instanceof URL ? fileURLToPath(rootInput) : rootInput);
-  const requested = new Set<IngestionCapability>(options.capabilities ?? ["identity"]);
+  const requested = new Set<IngestionCapability>(requestedCapabilities);
   requested.add("identity");
   const paths = await discoverMarkdown(rootInput, options);
 
@@ -104,7 +122,7 @@ export async function* ingestDocuments(
       yield Object.freeze({
         ordinal: ordinal++,
         path: relative,
-        size: null,
+        size: loaded.byteLength,
         classification: formatClassification({ kind: "invalid" }),
         error: messageOf(loaded.error),
       });
@@ -122,7 +140,7 @@ export async function* ingestDocuments(
       yield Object.freeze({
         ordinal: ordinal++,
         path: relative,
-        size: Buffer.byteLength(loaded.text),
+        size: loaded.byteLength,
         classification: formatClassification(classification),
         ...(requested.has("body") ? { body } : {}),
         ...(requested.has("frontmatter") ? { frontmatter } : {}),
@@ -138,7 +156,7 @@ export async function* ingestDocuments(
       yield Object.freeze({
         ordinal: ordinal++,
         path: relative,
-        size: Buffer.byteLength(loaded.text),
+        size: loaded.byteLength,
         classification: formatClassification({ kind: "invalid" }),
         error: messageOf(error),
       });

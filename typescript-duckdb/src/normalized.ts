@@ -74,10 +74,6 @@ export function quotedIdentifier(value: string): string {
   return `"${value.replaceAll('"', '""')}"`;
 }
 
-function qualified(schema: string, table: string): string {
-  return `${quotedIdentifier(schema)}.${quotedIdentifier(table)}`;
-}
-
 export async function withInstance<T>(
   database: string,
   fn: (instance: DuckDBInstance) => Promise<T>,
@@ -153,8 +149,9 @@ export async function withAppender<T>(
   table: string,
   schema: string,
   fn: (appender: DuckDBAppender) => T | Promise<T>,
+  catalog?: string,
 ): Promise<T> {
-  const appender = await connection.createAppender(table, schema);
+  const appender = await connection.createAppender(table, schema, catalog);
   let failed = false;
   try {
     return await fn(appender);
@@ -173,21 +170,84 @@ export async function withAppender<T>(
   }
 }
 
+export type SchemaRelationKind = "table" | "view";
+
+export interface SchemaRelation {
+  readonly name: string;
+  readonly kind: SchemaRelationKind;
+}
+
+export async function currentDatabase(connection: DuckDBConnection): Promise<string> {
+  const reader = await connection.runAndReadAll("SELECT current_database()");
+  const value = reader.getRowsJS()[0]?.[0];
+  if (typeof value !== "string" || value === "") {
+    throw new TypeError("DuckDB returned an invalid current_database() name");
+  }
+  return value;
+}
+
+export function qualifiedSchema(catalog: string, schema: string): string {
+  return `${quotedIdentifier(catalog)}.${quotedIdentifier(schema)}`;
+}
+
+export function qualifiedTable(catalog: string, schema: string, table: string): string {
+  return `${quotedIdentifier(catalog)}.${quotedIdentifier(schema)}.${quotedIdentifier(table)}`;
+}
+
+export async function listSchemaRelations(
+  connection: DuckDBConnection,
+  catalog: string,
+  schema: string,
+): Promise<readonly SchemaRelation[]> {
+  const reader = await connection.runAndReadAll(
+    "SELECT table_schema, table_name, table_type FROM information_schema.tables " +
+      "WHERE table_catalog = $catalog ORDER BY table_name",
+    { catalog },
+  );
+  const targetSchema = duckDbIdentifierKey(schema);
+  const relations: SchemaRelation[] = [];
+  for (const row of reader.getRowsJS()) {
+    const [rowSchema, rowName, rowType] = row;
+    if (typeof rowSchema !== "string" || typeof rowName !== "string" || typeof rowType !== "string") {
+      throw new TypeError("DuckDB catalog returned malformed relation metadata");
+    }
+    if (duckDbIdentifierKey(rowSchema) !== targetSchema) continue;
+    relations.push(
+      Object.freeze({
+        name: rowName,
+        kind: rowType.toUpperCase().includes("VIEW") ? "view" : "table",
+      }),
+    );
+  }
+  return Object.freeze(relations);
+}
+
+export async function dropRelation(
+  connection: DuckDBConnection,
+  catalog: string,
+  schema: string,
+  relation: SchemaRelation,
+): Promise<void> {
+  const keyword = relation.kind === "view" ? "VIEW" : "TABLE";
+  await connection.run(`DROP ${keyword} IF EXISTS ${qualifiedTable(catalog, schema, relation.name)}`);
+}
+
 async function existingTables(
   connection: DuckDBConnection,
+  catalog: string,
   schema: string,
-): Promise<readonly TableName[]> {
-  const reader = await connection.runAndReadAll(
-    "SELECT table_name FROM information_schema.tables WHERE table_schema = $schema",
-    { schema },
-  );
-  const present = new Set(
-    reader
-      .getRowsJS()
-      .map((row) => row[0])
-      .filter((value): value is string => typeof value === "string"),
-  );
-  return TABLE_NAMES.filter((name) => present.has(name));
+): Promise<readonly { readonly logical: TableName; readonly relation: SchemaRelation }[]> {
+  const present = await listSchemaRelations(connection, catalog, schema);
+  const matched: Array<{ readonly logical: TableName; readonly relation: SchemaRelation }> = [];
+  for (const logical of TABLE_NAMES) {
+    const wanted = duckDbIdentifierKey(logical);
+    for (const relation of present) {
+      if (duckDbIdentifierKey(relation.name) === wanted) {
+        matched.push({ logical, relation });
+      }
+    }
+  }
+  return matched;
 }
 
 function appendNullableVarchar(appender: DuckDBAppender, value: string | null): void {
@@ -197,10 +257,11 @@ function appendNullableVarchar(appender: DuckDBAppender, value: string | null): 
 
 async function replaceConcepts(
   connection: DuckDBConnection,
+  catalog: string,
   schema: string,
   bundle: Bundle,
 ): Promise<void> {
-  const table = qualified(schema, "concepts");
+  const table = qualifiedTable(catalog, schema, "concepts");
   await connection.run(`DROP TABLE IF EXISTS ${table}`);
   await connection.run(
     `CREATE TABLE ${table} (` +
@@ -209,66 +270,86 @@ async function replaceConcepts(
       "source_digest VARCHAR NOT NULL, parsed_digest VARCHAR NOT NULL, " +
       "frontmatter_json VARCHAR NOT NULL, body VARCHAR NOT NULL)",
   );
-  await withAppender(connection, "concepts", schema, (appender) => {
-    for (const row of bundle.concepts) {
-      appender.appendVarchar(row.conceptId);
-      appender.appendVarchar(row.logicalKey);
-      appender.appendVarchar(row.path);
-      appender.appendVarchar(row.conceptType);
-      appendNullableVarchar(appender, row.title);
-      appendNullableVarchar(appender, row.description);
-      appender.appendVarchar(row.sourceDigest);
-      appender.appendVarchar(row.parsedDigest);
-      appender.appendVarchar(row.frontmatterJson);
-      appender.appendVarchar(row.body);
-      appender.endRow();
-    }
-  });
+  await withAppender(
+    connection,
+    "concepts",
+    schema,
+    (appender) => {
+      for (const row of bundle.concepts) {
+        appender.appendVarchar(row.conceptId);
+        appender.appendVarchar(row.logicalKey);
+        appender.appendVarchar(row.path);
+        appender.appendVarchar(row.conceptType);
+        appendNullableVarchar(appender, row.title);
+        appendNullableVarchar(appender, row.description);
+        appender.appendVarchar(row.sourceDigest);
+        appender.appendVarchar(row.parsedDigest);
+        appender.appendVarchar(row.frontmatterJson);
+        appender.appendVarchar(row.body);
+        appender.endRow();
+      }
+    },
+    catalog,
+  );
 }
 
 async function replaceLinks(
   connection: DuckDBConnection,
+  catalog: string,
   schema: string,
   bundle: Bundle,
 ): Promise<void> {
-  const table = qualified(schema, "links");
+  const table = qualifiedTable(catalog, schema, "links");
   await connection.run(`DROP TABLE IF EXISTS ${table}`);
   await connection.run(
     `CREATE TABLE ${table} (` +
       "source_id VARCHAR NOT NULL, raw_target VARCHAR NOT NULL, target_id VARCHAR, " +
       "exists BOOLEAN NOT NULL, origin VARCHAR NOT NULL)",
   );
-  await withAppender(connection, "links", schema, (appender) => {
-    for (const row of bundle.links) {
-      appender.appendVarchar(row.sourceId);
-      appender.appendVarchar(row.rawTarget);
-      appendNullableVarchar(appender, row.targetId);
-      appender.appendBoolean(row.exists);
-      appender.appendVarchar(row.origin);
-      appender.endRow();
-    }
-  });
+  await withAppender(
+    connection,
+    "links",
+    schema,
+    (appender) => {
+      for (const row of bundle.links) {
+        appender.appendVarchar(row.sourceId);
+        appender.appendVarchar(row.rawTarget);
+        appendNullableVarchar(appender, row.targetId);
+        appender.appendBoolean(row.exists);
+        appender.appendVarchar(row.origin);
+        appender.endRow();
+      }
+    },
+    catalog,
+  );
 }
 
 async function replaceReserved(
   connection: DuckDBConnection,
+  catalog: string,
   schema: string,
   bundle: Bundle,
 ): Promise<void> {
-  const table = qualified(schema, "reserved");
+  const table = qualifiedTable(catalog, schema, "reserved");
   await connection.run(`DROP TABLE IF EXISTS ${table}`);
   await connection.run(
     `CREATE TABLE ${table} (` +
       "path VARCHAR NOT NULL, filename VARCHAR NOT NULL, body VARCHAR NOT NULL)",
   );
-  await withAppender(connection, "reserved", schema, (appender) => {
-    for (const row of bundle.reserved) {
-      appender.appendVarchar(row.path);
-      appender.appendVarchar(row.filename);
-      appender.appendVarchar(row.body);
-      appender.endRow();
-    }
-  });
+  await withAppender(
+    connection,
+    "reserved",
+    schema,
+    (appender) => {
+      for (const row of bundle.reserved) {
+        appender.appendVarchar(row.path);
+        appender.appendVarchar(row.filename);
+        appender.appendVarchar(row.body);
+        appender.endRow();
+      }
+    },
+    catalog,
+  );
 }
 
 function orderedDiagnostics(diagnostics: readonly Diagnostic[]): readonly Diagnostic[] {
@@ -277,25 +358,32 @@ function orderedDiagnostics(diagnostics: readonly Diagnostic[]): readonly Diagno
 
 async function replaceDiagnostics(
   connection: DuckDBConnection,
+  catalog: string,
   schema: string,
   bundle: Bundle,
 ): Promise<void> {
-  const table = qualified(schema, "diagnostics");
+  const table = qualifiedTable(catalog, schema, "diagnostics");
   await connection.run(`DROP TABLE IF EXISTS ${table}`);
   await connection.run(
     `CREATE TABLE ${table} (` +
       "code VARCHAR NOT NULL, severity VARCHAR NOT NULL, path VARCHAR NOT NULL, " +
       "message VARCHAR NOT NULL)",
   );
-  await withAppender(connection, "diagnostics", schema, (appender) => {
-    for (const row of orderedDiagnostics(bundle.diagnostics)) {
-      appender.appendVarchar(row.code);
-      appender.appendVarchar(row.severity);
-      appender.appendVarchar(row.path);
-      appender.appendVarchar(row.message);
-      appender.endRow();
-    }
-  });
+  await withAppender(
+    connection,
+    "diagnostics",
+    schema,
+    (appender) => {
+      for (const row of orderedDiagnostics(bundle.diagnostics)) {
+        appender.appendVarchar(row.code);
+        appender.appendVarchar(row.severity);
+        appender.appendVarchar(row.path);
+        appender.appendVarchar(row.message);
+        appender.endRow();
+      }
+    },
+    catalog,
+  );
 }
 
 export async function attachBundle(
@@ -305,17 +393,22 @@ export async function attachBundle(
 ): Promise<ExportReport> {
   const schema = options.schema ?? "okf";
   validateSchemaName(schema);
+  const catalog = await currentDatabase(connection);
 
   await withTransaction(connection, async () => {
-    const collisions = await existingTables(connection, schema);
+    const collisions = await existingTables(connection, catalog, schema);
     if (collisions.length > 0 && options.overwrite !== true) {
-      throw new BundleExportError(schema, collisions);
+      const uniqueNames = [...new Set(collisions.map((item) => item.logical))];
+      throw new BundleExportError(schema, uniqueNames);
     }
-    await connection.run(`CREATE SCHEMA IF NOT EXISTS ${quotedIdentifier(schema)}`);
-    await replaceConcepts(connection, schema, bundle);
-    await replaceLinks(connection, schema, bundle);
-    await replaceReserved(connection, schema, bundle);
-    await replaceDiagnostics(connection, schema, bundle);
+    await connection.run(`CREATE SCHEMA IF NOT EXISTS ${qualifiedSchema(catalog, schema)}`);
+    for (const collision of collisions) {
+      await dropRelation(connection, catalog, schema, collision.relation);
+    }
+    await replaceConcepts(connection, catalog, schema, bundle);
+    await replaceLinks(connection, catalog, schema, bundle);
+    await replaceReserved(connection, catalog, schema, bundle);
+    await replaceDiagnostics(connection, catalog, schema, bundle);
   });
 
   return {
@@ -334,6 +427,8 @@ export async function attachOkf(
   root: string | URL,
   options: AttachOptions = {},
 ): Promise<ExportReport> {
+  const schema = options.schema ?? "okf";
+  validateSchemaName(schema);
   const bundle = await loadBundle(root, {
     ...(options.exclude === undefined ? {} : { exclude: options.exclude }),
     ...(options.readConcurrency === undefined ? {} : { readConcurrency: options.readConcurrency }),
@@ -347,10 +442,21 @@ export async function exportDuckDb(
   root: string | URL,
   options: ExportOptions,
 ): Promise<FileExportReport> {
+  if (options.database.trim() === "") {
+    throw new TypeError("database path must not be blank");
+  }
+  const schema = options.schema ?? "okf";
+  validateSchemaName(schema);
+  const bundle = await loadBundle(root, {
+    ...(options.exclude === undefined ? {} : { exclude: options.exclude }),
+    ...(options.readConcurrency === undefined ? {} : { readConcurrency: options.readConcurrency }),
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+    ...(options.rustCore === undefined ? {} : { rustCore: options.rustCore }),
+  });
   const database = path.resolve(options.database);
   return withInstance(database, (instance) =>
     withConnection(async (connection) => {
-      const report = await attachOkf(connection, root, options);
+      const report = await attachBundle(connection, bundle, options);
       return { ...report, database };
     }, instance),
   );

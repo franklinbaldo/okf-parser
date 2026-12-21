@@ -34,10 +34,23 @@ export function canonicalJson(value: FrontmatterValue): string {
   if (value === null) return "null";
   if (typeof value === "string") return jcsString(value);
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (typeof value !== "object") {
+    throw new TypeError("canonicalJson expects valid OKF frontmatter values");
+  }
+  const proto = Object.getPrototypeOf(value) as object | null;
+  if (proto !== Object.prototype && proto !== null) {
+    throw new TypeError("canonicalJson expects valid OKF frontmatter values");
+  }
   const object = value as FrontmatterObject;
   const properties = Object.keys(object).sort();
   return `{${properties
-    .map((property) => `${jcsString(property)}:${canonicalJson(object[property] ?? null)}`)
+    .map((property) => {
+      const child = object[property];
+      if (child === undefined) {
+        throw new TypeError(`canonicalJson encountered undefined value for key ${JSON.stringify(property)}`);
+      }
+      return `${jcsString(property)}:${canonicalJson(child)}`;
+    })
     .join(",")}}`;
 }
 

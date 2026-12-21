@@ -73,6 +73,10 @@ export function classifyLexemes(values: readonly string[]): LexemeKind {
   return kind;
 }
 
+export function canClassifyValue(value: string, kind: LexemeKind): boolean {
+  return isAssignable(classifyOne(value), kind);
+}
+
 export function canClassifyAs(values: readonly string[], kind: LexemeKind): boolean {
-  return values.every((value) => isAssignable(classifyOne(value), kind));
+  return values.every((value) => canClassifyValue(value, kind));
 }

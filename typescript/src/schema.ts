@@ -159,6 +159,20 @@ function freezeDeclaredLogicalType(value: DeclaredLogicalType): DeclaredLogicalT
       element: freezeDeclaredLogicalType(value.element),
     });
   }
+  if (value.family === "decimal") {
+    if (
+      !Number.isSafeInteger(value.precision) ||
+      value.precision <= 0 ||
+      !Number.isSafeInteger(value.scale) ||
+      value.scale < 0 ||
+      value.scale > value.precision
+    ) {
+      throw new SchemaExportError(
+        "OKF_SCHEMA_TYPE",
+        `invalid DECIMAL precision/scale (${value.precision}, ${value.scale}) for ${JSON.stringify(value.sql)}`,
+      );
+    }
+  }
   return Object.freeze({ ...value });
 }
 
@@ -291,17 +305,64 @@ function compileNestedObject(
   return { kind: "object", fields: Object.freeze(fields) };
 }
 
+function asciiKey(name: string): string {
+  return name.replace(/[A-Z]/gu, (character) => character.toLowerCase());
+}
+
+function applyObservedListNullability(
+  node: ContractNode,
+  observed: readonly FrontmatterValue[],
+): ContractNode {
+  if (node.kind !== "list") return node;
+  const items = observed.filter(Array.isArray).flatMap((item) => item);
+  return {
+    ...node,
+    item: applyObservedListNullability(node.item, items),
+    itemNullable: items.some((item) => item === null),
+  };
+}
+
 function compileRootObject(
   documents: readonly Readonly<Record<string, FrontmatterValue>>[],
   conceptType: string,
   options: CompileOptions,
 ): Extract<ContractNode, { readonly kind: "object" }> {
   const declaredColumns = options.declaredTypesByType[conceptType] ?? {};
-  const keys = new Set(documents.flatMap((document) => Object.keys(document)));
-  keys.add("type");
-  keys.add("title");
-  keys.add("description");
-  for (const declaredField of Object.keys(declaredColumns)) keys.add(declaredField);
+  const declaredByKey = new Map<string, readonly [string, DeclaredLogicalType]>();
+  for (const [declaredName, declaredType] of Object.entries(declaredColumns)) {
+    const key = asciiKey(declaredName);
+    const existing = declaredByKey.get(key);
+    if (existing !== undefined && existing[0] !== declaredName) {
+      throw new SchemaExportError(
+        "OKF_SCHEMA_FIELD_COLLISION",
+        `declared columns ${JSON.stringify(existing[0])} and ${JSON.stringify(declaredName)} collide under ASCII case folding`,
+      );
+    }
+    declaredByKey.set(key, [declaredName, declaredType]);
+  }
+
+  const authoredByCanonical = new Map<string, string>();
+  const keys = new Set<string>(["type", "title", "description"]);
+  for (const [declaredName] of declaredByKey.values()) keys.add(declaredName);
+  for (const document of documents) {
+    for (const authored of Object.keys(document)) {
+      const match = declaredByKey.get(asciiKey(authored));
+      if (match === undefined) {
+        keys.add(authored);
+        continue;
+      }
+      const canonical = match[0];
+      const previous = authoredByCanonical.get(canonical);
+      if (previous !== undefined && previous !== authored) {
+        throw new SchemaExportError(
+          "OKF_SCHEMA_FIELD_COLLISION",
+          `frontmatter fields ${JSON.stringify(previous)} and ${JSON.stringify(authored)} collide with declared column ${JSON.stringify(canonical)} under ASCII case folding`,
+        );
+      }
+      authoredByCanonical.set(canonical, authored);
+      keys.add(canonical);
+    }
+  }
 
   const fields: FieldContract[] = [];
   for (const name of [...keys].sort((left, right) => left.localeCompare(right, "en"))) {
@@ -316,22 +377,17 @@ function compileRootObject(
       );
       continue;
     }
+    const lookupName = authoredByCanonical.get(name) ?? name;
     const present = documents
-      .filter((document) => Object.hasOwn(document, name))
-      .map((document) => document[name])
+      .filter((document) => Object.hasOwn(document, lookupName))
+      .map((document) => document[lookupName])
       .filter((item): item is FrontmatterValue => item !== undefined);
-    const required = present.length === documents.length;
+    const required = documents.length > 0 && present.length === documents.length;
     const nullable = present.some((value) => value === null);
     const declared = options.casts.has(name) ? undefined : declaredColumns[name];
     let value: ContractNode;
     if (declared !== undefined) {
-      const node = declaredNode(declared);
-      if (node.kind === "list") {
-        const items = present.filter(Array.isArray).flatMap((item) => item);
-        value = { ...node, itemNullable: items.some((item) => item === null) };
-      } else {
-        value = node;
-      }
+      value = applyObservedListNullability(declaredNode(declared), present);
     } else {
       value = compileValue(present, name, options);
     }
@@ -639,8 +695,15 @@ export async function exportZod(
     contracts.map((contract) => contract.conceptType),
     "Schema",
   );
+  const zodImport = options.zodImport ?? "zod";
+  if (zodImport !== "zod" && zodImport !== "astro") {
+    throw new SchemaExportError(
+      "OKF_SCHEMA_OPTIONS",
+      `unsupported zodImport value: ${JSON.stringify(zodImport)}; expected "zod" or "astro"`,
+    );
+  }
   const importLine =
-    (options.zodImport ?? "zod") === "astro"
+    zodImport === "astro"
       ? "import { z } from 'astro:content';"
       : "import { z } from 'zod';";
   const lines = ["// Generated by okf-parser", importLine, ""];

@@ -168,3 +168,16 @@ test("formatPath orders simple frontmatter with CRLF and EOF closing delimiter",
   expect(await readFile(crlfPath, "utf8")).toBe("---\ntype: Reference\nstatus: active\n---\n\n# Example\n");
   expect(await readFile(eofPath, "utf8")).toBe("---\ntype: Reference\nstatus: active\n---\n");
 });
+
+test("trailing colon simple frontmatter stays untouched and BOM-only files format cleanly", async () => {
+  const trailing = "title: foo:\ntype: Reference\n";
+  expect(canonicalizeSimpleFrontmatterBlock(trailing)).toBe(trailing);
+
+  const root = await mkdtemp(path.join(tmpdir(), "okf-parser-format-bom-"));
+  const filePath = path.join(root, "bom.md");
+  await writeFile(filePath, "\uFEFF# Heading\n\n-   item\n", "utf8");
+  const report = await formatPath(root, { write: true });
+  expect(report.succeeded).toBe(true);
+  expect(report.changed_paths).toEqual(["bom.md"]);
+  expect(await readFile(filePath, "utf8")).toBe("# Heading\n\n- item\n");
+});

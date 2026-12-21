@@ -73,3 +73,21 @@ test("validates readConcurrency upfront in identity-only mode and trims conceptT
     ["trimmed.md", "typed:Note"],
   ]);
 });
+
+test("rejects unknown capabilities and preserves byte size on invalid UTF-8", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "okf-ingest-caps-"));
+  const badBytes = Buffer.from([0xff, 0xfe, 0xfd]);
+  await writeFile(path.join(root, "bad.md"), badBytes);
+
+  await expect(
+    ingestDocuments(root, { capabilities: ["unknown" as never] }).next(),
+  ).rejects.toMatchObject({ code: "OKF_INGESTION_CAPABILITY" });
+
+  const rows = [];
+  for await (const row of ingestDocuments(root, { capabilities: ["frontmatter"] })) rows.push(row);
+  expect(rows[0]).toMatchObject({
+    path: "bad.md",
+    classification: "invalid",
+    size: badBytes.byteLength,
+  });
+});

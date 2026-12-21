@@ -274,24 +274,52 @@ function errorCode(error: unknown): string | null {
   return typeof error.code === "string" ? error.code : null;
 }
 
-async function readUtf8(filePath: string): Promise<string> {
+async function readUtf8Bytes(filePath: string): Promise<readonly [Buffer, string]> {
   const bytes = await readFile(filePath);
   try {
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    return [bytes, new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes)];
   } catch (error) {
-    throw new DocumentParseError("document must be valid UTF-8", { path: filePath, cause: error });
+    throw Object.assign(
+      new DocumentParseError("document must be valid UTF-8", { path: filePath, cause: error }),
+      { _byteLength: bytes.byteLength },
+    );
   }
 }
 
+async function readUtf8(filePath: string): Promise<string> {
+  const [, text] = await readUtf8Bytes(filePath);
+  return text;
+}
+
 export type ReadUtf8Result =
-  | { readonly ok: true; readonly filePath: string; readonly text: string; readonly error?: never }
-  | { readonly ok: false; readonly filePath: string; readonly text?: never; readonly error: unknown };
+  | {
+      readonly ok: true;
+      readonly filePath: string;
+      readonly text: string;
+      readonly byteLength: number;
+      readonly error?: never;
+    }
+  | {
+      readonly ok: false;
+      readonly filePath: string;
+      readonly text?: never;
+      readonly byteLength: number | null;
+      readonly error: unknown;
+    };
 
 async function readUtf8Result(filePath: string): Promise<ReadUtf8Result> {
   try {
-    return { ok: true, filePath, text: await readUtf8(filePath) };
+    const [bytes, text] = await readUtf8Bytes(filePath);
+    return { ok: true, filePath, text, byteLength: bytes.byteLength };
   } catch (error) {
-    return { ok: false, filePath, error };
+    const byteLength =
+      typeof error === "object" &&
+      error !== null &&
+      "_byteLength" in error &&
+      typeof error._byteLength === "number"
+        ? error._byteLength
+        : null;
+    return { ok: false, filePath, byteLength, error };
   }
 }
 
@@ -359,6 +387,16 @@ function validateFrontmatterValue(value: unknown, ancestors: WeakSet<object>): F
     if (Array.isArray(value)) {
       return Object.freeze(value.map((item) => validateFrontmatterValue(item, ancestors)));
     }
+    if (value instanceof Map) {
+      const output: Record<string, FrontmatterValue> = {};
+      for (const [key, child] of value.entries()) {
+        if (typeof key !== "string") {
+          throw new DocumentParseError("frontmatter mapping keys must be strings");
+        }
+        output[key] = validateFrontmatterValue(child, ancestors);
+      }
+      return Object.freeze(output);
+    }
     if (!isRecord(value)) {
       throw new DocumentParseError(
         "invalid YAML frontmatter: frontmatter contains an unsupported YAML value",
@@ -374,7 +412,7 @@ function validateFrontmatterValue(value: unknown, ancestors: WeakSet<object>): F
   }
 }
 
-function parseFrontmatterBlock(block: string): Readonly<Record<string, FrontmatterValue>> {
+export function parseFrontmatterBlock(block: string): Readonly<Record<string, FrontmatterValue>> {
   const document = parseYamlDocument(block, {
     schema: "failsafe",
     merge: true,
@@ -384,9 +422,9 @@ function parseFrontmatterBlock(block: string): Readonly<Record<string, Frontmatt
   if (document.errors.length > 0) {
     throw new DocumentParseError(`invalid YAML frontmatter: ${document.errors[0]?.message ?? "unknown error"}`);
   }
-  const loaded: unknown = document.toJS({ maxAliasCount: 100, mapAsMap: false });
+  const loaded: unknown = document.toJS({ maxAliasCount: 100, mapAsMap: true });
   if (loaded === null) return Object.freeze({});
-  if (!isRecord(loaded)) {
+  if (!(loaded instanceof Map) && !isRecord(loaded)) {
     throw new DocumentParseError("frontmatter must be a YAML mapping");
   }
   return validateFrontmatterValue(loaded, new WeakSet()) as Readonly<Record<string, FrontmatterValue>>;
@@ -553,7 +591,14 @@ export function resolveLocalTarget(
     ? path.resolve(bundleRoot, `.${targetPath}`)
     : path.resolve(path.dirname(sourcePath), targetPath);
   const relative = path.relative(path.resolve(bundleRoot), candidate);
-  if (relative === "" || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return null;
+  if (
+    relative === "" ||
+    relative === ".." ||
+    relative.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(relative)
+  ) {
+    return null;
+  }
   return candidate;
 }
 
@@ -677,6 +722,15 @@ function compileGlobBody(line: string): { readonly anchored: boolean; readonly b
         }
         if (character === "]" && current.hasAnyChar) {
           const classRegex = current.negated ? `[^/${current.content}]` : `[${current.content}]`;
+          try {
+            new RegExp(classRegex, "u");
+          } catch {
+            index = current.startIndex;
+            currentRaw = `${current.checkpointRaw}[`;
+            currentRegex = `${current.checkpointRegex}\\[`;
+            state = { kind: "normal" };
+            break;
+          }
           currentRaw += `[${current.negated ? "!" : ""}${current.content}]`;
           currentRegex += classRegex;
           state = { kind: "normal" };
@@ -825,7 +879,8 @@ export class ExclusionRules {
     const patterns: string[] = [];
     try {
       const text = await readUtf8(exclusionPath);
-      for (const raw of text.split("\n")) {
+      const content = text.startsWith("\uFEFF") ? text.slice(1) : text;
+      for (const raw of content.split("\n")) {
         const line = raw.replace(/\r$/u, "");
         if (compilePattern(line) !== null) patterns.push(line);
       }
@@ -1258,10 +1313,31 @@ async function classifyLoadedBundle(
   });
 }
 
+type SpecPolicy =
+  | { readonly kind: "disabled" }
+  | { readonly kind: "advisory"; readonly template: string }
+  | { readonly kind: "normative"; readonly template: string };
+
+function resolveSpecPolicy(
+  requireSpec: string | undefined,
+  normativeSpec: boolean | undefined,
+): SpecPolicy {
+  if (requireSpec === undefined) {
+    if (normativeSpec === true) {
+      throw new OkfParserError("OKF_SPEC_TEMPLATE", "normativeSpec requires requireSpec");
+    }
+    return { kind: "disabled" };
+  }
+  return normativeSpec === true
+    ? { kind: "normative", template: requireSpec }
+    : { kind: "advisory", template: requireSpec };
+}
+
 export async function checkBundle(
   root: string | URL,
   options: CheckOptions = {},
 ): Promise<CheckReport> {
+  const specPolicy = resolveSpecPolicy(options.requireSpec, options.normativeSpec);
   const selection: EngineSelection =
     options.rustCore === undefined
       ? { kind: "native" }
@@ -1269,13 +1345,13 @@ export async function checkBundle(
   const { rustCore: _rustCore, ...rest } = options;
   const bundle = await loadBundleWithSelection(root, selection, rest, options.classify === true);
   const diagnostics = [...bundle.diagnostics];
-  if (options.requireSpec !== undefined) {
+  if (specPolicy.kind !== "disabled") {
     diagnostics.push(
       ...(await missingTypeSpecs(
         bundle.root,
         bundle.concepts.map((concept) => concept.conceptType),
-        options.requireSpec,
-        { normative: options.normativeSpec === true },
+        specPolicy.template,
+        { normative: specPolicy.kind === "normative" },
       )),
     );
     diagnostics.sort(compareDiagnostics);
@@ -1332,7 +1408,9 @@ function graphNodes(bundle: Bundle): readonly string[] {
 function graphEdges(bundle: Bundle): readonly (readonly [string, string])[] {
   const nodes = new Set(graphNodes(bundle));
   return bundle.links.flatMap((link) =>
-    link.targetId !== null && nodes.has(link.targetId) ? [[link.sourceId, link.targetId] as const] : [],
+    link.targetId !== null && nodes.has(link.sourceId) && nodes.has(link.targetId)
+      ? [[link.sourceId, link.targetId] as const]
+      : [],
   );
 }
 

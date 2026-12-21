@@ -1,4 +1,4 @@
-import { readFile, stat } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -61,6 +61,16 @@ function declaredSchemaRelativePath(specTemplate: string, conceptType: string): 
   return `${stem}.schema.sql`;
 }
 
+function parseCatalogNumber(value: unknown, label: string): number | undefined {
+  if (value === null) return undefined;
+  if (typeof value === "number" && Number.isSafeInteger(value)) return value;
+  if (typeof value === "bigint") {
+    const converted = Number(value);
+    if (Number.isSafeInteger(converted)) return converted;
+  }
+  throw new DeclaredSchemaError(`DuckDB catalog returned a non-numeric column ${label}`);
+}
+
 function logicalType(dataType: string, precision?: number, scale?: number): DeclaredLogicalType {
   const sql = dataType.trim().replace(/\s+/gu, " ");
   const key = sql.toUpperCase();
@@ -69,13 +79,24 @@ function logicalType(dataType: string, precision?: number, scale?: number): Decl
   }
   const decimal = DECIMAL_RE.exec(key);
   if (decimal !== null) {
-    const parsedPrecision = Number(decimal[1]);
-    const parsedScale = Number(decimal[2]);
+    const parsedPrecision = precision ?? Number(decimal[1]);
+    const parsedScale = scale ?? Number(decimal[2]);
+    if (
+      !Number.isSafeInteger(parsedPrecision) ||
+      parsedPrecision <= 0 ||
+      !Number.isSafeInteger(parsedScale) ||
+      parsedScale < 0 ||
+      parsedScale > parsedPrecision
+    ) {
+      throw new DeclaredSchemaError(
+        `invalid DECIMAL precision/scale (${parsedPrecision}, ${parsedScale}) for ${JSON.stringify(sql)}`,
+      );
+    }
     return Object.freeze({
       sql,
       family: "decimal",
-      precision: precision ?? parsedPrecision,
-      scale: scale ?? parsedScale,
+      precision: parsedPrecision,
+      scale: parsedScale,
     });
   }
   const integers = new Set(["TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT", "UHUGEINT"]);
@@ -99,12 +120,23 @@ function logicalType(dataType: string, precision?: number, scale?: number): Decl
   return Object.freeze({ sql, family: families[key] ?? "other" });
 }
 
-async function isFile(candidate: string): Promise<boolean> {
+async function readOptionalUtf8(candidate: string): Promise<string | null> {
+  let bytes: Buffer;
   try {
-    return (await stat(candidate)).isFile();
+    bytes = await readFile(candidate);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "EISDIR") return null;
     throw error;
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch (error) {
+    throw new DeclaredSchemaError(
+      `declared schema file ${JSON.stringify(candidate)} is not valid UTF-8: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
   }
 }
 
@@ -162,16 +194,10 @@ export async function parseDeclaredSchema(
       if (columnComment !== null && typeof columnComment !== "string") {
         throw new DeclaredSchemaError("DuckDB catalog returned a non-string column comment");
       }
-      if (precision !== null && typeof precision !== "number") {
-        throw new DeclaredSchemaError("DuckDB catalog returned a non-numeric column precision");
-      }
-      if (scale !== null && typeof scale !== "number") {
-        throw new DeclaredSchemaError("DuckDB catalog returned a non-numeric column scale");
-      }
       columns[columnName] = logicalType(
         dataType,
-        precision ?? undefined,
-        scale ?? undefined,
+        parseCatalogNumber(precision, "precision"),
+        parseCatalogNumber(scale, "scale"),
       );
       if (columnComment !== null) columnComments[columnName] = columnComment;
     }
@@ -193,16 +219,29 @@ export async function loadDeclaredSchemas(
   conceptTypes: readonly string[],
   specTemplate: string,
 ): Promise<Readonly<Record<string, DeclaredCatalogSchema>>> {
+  specRelativePath(specTemplate, "sample");
   const root = resolveRoot(rootInput);
   const ownersByPath = new Map<string, string[]>();
-  for (const conceptType of conceptTypes) {
+  for (const conceptType of new Set(conceptTypes)) {
     const relative = declaredSchemaRelativePath(specTemplate, conceptType);
     if (relative !== null) ownersByPath.set(relative, [...(ownersByPath.get(relative) ?? []), conceptType]);
   }
   const declarations: Record<string, DeclaredCatalogSchema> = {};
   for (const [relative, owners] of [...ownersByPath].sort(([left], [right]) => left.localeCompare(right, "en"))) {
-    const declarationPath = path.join(root, relative);
-    if (!(await isFile(declarationPath))) continue;
+    const declarationPath = path.resolve(root, relative);
+    const relativeToRoot = path.relative(root, declarationPath);
+    if (
+      relativeToRoot === "" ||
+      relativeToRoot === ".." ||
+      relativeToRoot.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(relativeToRoot)
+    ) {
+      throw new DeclaredSchemaError(
+        `declared schema path escapes bundle root: ${JSON.stringify(relative)}`,
+      );
+    }
+    const sqlText = await readOptionalUtf8(declarationPath);
+    if (sqlText === null) continue;
     if (owners.length > 1) {
       throw new DeclaredSchemaError(
         `declared schema path ${JSON.stringify(relative)} is shared by concept types ${owners.sort().map((owner) => JSON.stringify(owner)).join(", ")}`
@@ -210,7 +249,7 @@ export async function loadDeclaredSchemas(
     }
     const conceptType = owners[0];
     if (conceptType === undefined) continue;
-    declarations[conceptType] = await parseDeclaredSchema(await readFile(declarationPath, "utf8"), conceptType);
+    declarations[conceptType] = await parseDeclaredSchema(sqlText, conceptType);
   }
   return Object.freeze(declarations);
 }

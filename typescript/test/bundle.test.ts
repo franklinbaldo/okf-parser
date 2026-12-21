@@ -84,7 +84,7 @@ test("bounded read-ahead admits no work after cancellation", async () => {
   const read = async (filePath: string): Promise<ReadUtf8Result> => {
     admitted.push(filePath);
     if (filePath === "a.md") await firstBlocked;
-    return { ok: true, filePath, text: "" };
+    return { ok: true, filePath, text: "", byteLength: 0 };
   };
   const iterator = readUtf8Ordered(
     ["a.md", "b.md", "c.md"],
@@ -111,7 +111,7 @@ test("bounded read-ahead admits no work after cancellation", async () => {
     alreadyAborted.signal,
     async (filePath) => {
       neverAdmitted.push(filePath);
-      return { ok: true, filePath, text: "" };
+      return { ok: true, filePath, text: "", byteLength: 0 };
     },
   );
   await expect(abortedIterator.next()).rejects.toMatchObject({ name: "AbortError" });
@@ -135,12 +135,12 @@ test("readUtf8Ordered validates concurrency and prevents unhandled rejection of 
     2,
     undefined,
     async (filePath) => {
-      if (filePath === "a.md") return { ok: true, filePath, text: "" };
+      if (filePath === "a.md") return { ok: true, filePath, text: "", byteLength: 0 };
       return secondPromise;
     },
   );
   const first = await iterator.next();
-  expect(first.value).toEqual({ ok: true, filePath: "a.md", text: "" });
+  expect(first.value).toEqual({ ok: true, filePath: "a.md", text: "", byteLength: 0 });
   await iterator.return(undefined);
   rejectSecond?.(new Error("orphaned read failed"));
   await new Promise((resolve) => setTimeout(resolve, 10));
@@ -181,4 +181,10 @@ test("iterative Tarjan SCC handles cycles, self-loops, and deep graphs without s
     strongly_connected_components: count,
     directed_acyclic: true,
   });
+});
+
+test("resolveLocalTarget rejects parent '..' escape", async () => {
+  const { resolveLocalTarget } = await import("../src/core.js");
+  const root = await mkdtemp(path.join(tmpdir(), "okf-target-escape-"));
+  expect(resolveLocalTarget(root, path.join(root, "a.md"), "..")).toBeNull();
 });

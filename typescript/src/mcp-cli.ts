@@ -13,7 +13,20 @@ type ServerLifecycle =
 const server = createMcpServer();
 let lifecycle: ServerLifecycle = { kind: "connecting" };
 
+const onSigint = (): void => {
+  void shutdown(130);
+};
+const onSigterm = (): void => {
+  void shutdown(143);
+};
+
+function detachSignals(): void {
+  process.off("SIGINT", onSigint);
+  process.off("SIGTERM", onSigterm);
+}
+
 function shutdown(exitCode: number): Promise<void> {
+  detachSignals();
   switch (lifecycle.kind) {
     case "stopped":
       return Promise.resolve();
@@ -38,18 +51,20 @@ function shutdown(exitCode: number): Promise<void> {
   }
 }
 
-process.once("SIGINT", () => {
-  void shutdown(130);
-});
-process.once("SIGTERM", () => {
-  void shutdown(143);
-});
+process.once("SIGINT", onSigint);
+process.once("SIGTERM", onSigterm);
 
 server.connect(new StdioServerTransport()).then(
   () => {
     if (lifecycle.kind === "connecting") {
       lifecycle = { kind: "running" };
+      return;
     }
+    void server.close().catch((error: unknown) => {
+      const message = error instanceof Error ? error.stack ?? error.message : String(error);
+      process.stderr.write(`${message}\n`);
+      process.exitCode = 1;
+    });
   },
   (error: unknown) => {
     const message = error instanceof Error ? error.stack ?? error.message : String(error);

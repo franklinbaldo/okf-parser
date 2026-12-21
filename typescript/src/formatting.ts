@@ -1,4 +1,4 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath } from "node:url";
@@ -11,7 +11,7 @@ import { toMarkdown } from "mdast-util-to-markdown";
 import { frontmatter } from "micromark-extension-frontmatter";
 import { gfm } from "micromark-extension-gfm";
 
-import { discoverMarkdown, splitFrontmatterSource } from "./core.js";
+import { OkfParserError, discoverMarkdown, splitFrontmatterSource } from "./core.js";
 import { normalizeNewlines } from "./digests.js";
 
 const BLOCK_CONTAINERS = new Set([
@@ -115,6 +115,7 @@ type FileFormatOutcome =
       readonly kind: "changed";
       readonly relative: string;
       readonly absolutePath: string;
+      readonly originalBytes: Buffer;
       readonly formatted: string;
     }
   | { readonly kind: "skipped"; readonly relative: string };
@@ -155,6 +156,7 @@ function simpleFrontmatterLine(line: string): readonly [string, string] | null {
     value.includes("\t") ||
     value.includes("#") ||
     value.includes(": ") ||
+    value.endsWith(":") ||
     (value.length > 0 && UNSAFE_VALUE_PREFIXES.has(value[0]!))
   ) {
     return null;
@@ -351,16 +353,18 @@ export function safeFormatMarkdown(text: string): string | null {
 }
 
 function safeFormatPathText(text: string): string | null {
-  const ordered = orderedSimpleFrontmatter(text);
+  const normalized = text.startsWith("\uFEFF") ? text.slice(1) : text;
+  const ordered = orderedSimpleFrontmatter(normalized);
   const formatted = formatMarkdown(ordered);
   return isDeepStrictEqual(protectedBlockSignature(formatted), protectedBlockSignature(ordered))
     ? formatted
     : null;
 }
 
-async function readUtf8(filePath: string): Promise<string> {
+async function readUtf8Bytes(filePath: string): Promise<readonly [Buffer, string]> {
   const bytes = await readFile(filePath);
-  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  return [bytes, text];
 }
 
 export async function formatPath(
@@ -377,10 +381,12 @@ export async function formatPath(
   for (const markdownPath of paths) {
     options.signal?.throwIfAborted();
     const relative = path.relative(root, markdownPath).split(path.sep).join("/");
+    let originalBytes: Buffer;
     let original: string;
     try {
-      original = await readUtf8(markdownPath);
+      [originalBytes, original] = await readUtf8Bytes(markdownPath);
     } catch {
+      options.signal?.throwIfAborted();
       outcomes.push({ kind: "skipped", relative });
       continue;
     }
@@ -393,7 +399,13 @@ export async function formatPath(
       outcomes.push({ kind: "unchanged", relative });
       continue;
     }
-    outcomes.push({ kind: "changed", relative, absolutePath: markdownPath, formatted });
+    outcomes.push({
+      kind: "changed",
+      relative,
+      absolutePath: markdownPath,
+      originalBytes,
+      formatted,
+    });
   }
 
   const changed = outcomes.filter(
@@ -406,10 +418,53 @@ export async function formatPath(
   );
 
   const written = options.write === true;
-  if (written) {
+  if (written && changed.length > 0) {
     for (const outcome of changed) {
       options.signal?.throwIfAborted();
-      await writeFile(outcome.absolutePath, outcome.formatted, "utf8");
+      let current: Buffer;
+      try {
+        current = await readFile(outcome.absolutePath);
+      } catch (error) {
+        throw new OkfParserError(
+          "OKF_FORMAT_CONFLICT",
+          `cannot re-read ${outcome.relative} before formatting: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+          { path: outcome.relative, cause: error },
+        );
+      }
+      if (Buffer.compare(current, outcome.originalBytes) !== 0) {
+        throw new OkfParserError(
+          "OKF_FORMAT_CONFLICT",
+          `file changed before formatting could write it: ${outcome.relative}`,
+          { path: outcome.relative },
+        );
+      }
+    }
+
+    const applied: Array<Extract<FileFormatOutcome, { readonly kind: "changed" }>> = [];
+    for (const [index, outcome] of changed.entries()) {
+      const tempPath = `${outcome.absolutePath}.okf-tmp-${process.pid}-${index}`;
+      try {
+        options.signal?.throwIfAborted();
+        await writeFile(tempPath, outcome.formatted, "utf8");
+        await rename(tempPath, outcome.absolutePath);
+        applied.push(outcome);
+      } catch (error) {
+        try {
+          await unlink(tempPath);
+        } catch {
+          // Temp file may not exist or may already have been renamed.
+        }
+        for (const previous of applied.reverse()) {
+          try {
+            await writeFile(previous.absolutePath, previous.originalBytes);
+          } catch {
+            // Preserve the primary write/abort failure.
+          }
+        }
+        throw error;
+      }
     }
   }
 

@@ -224,3 +224,57 @@ test("session lifecycle throws SessionClosedError after idempotent close or disp
   expect(() => session.getConnection()).toThrow(SessionClosedError);
   expect(() => session.connection).toThrow(SessionClosedError);
 });
+
+test("materializes JSON and nested lists via structured_json carrier and preserves comments across casing", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "okf-typed-structured-"));
+  await writeFile(
+    path.join(root, "doc.md"),
+    "---\ntype: Payload\nmeta:\n  ok: 'true'\ngrid: [['1', '2'], ['3']]\n---\nBody\n",
+  );
+  const types = path.join(root, "docs", "types");
+  await mkdir(types, { recursive: true });
+  await writeFile(
+    path.join(types, "payload.schema.sql"),
+    `CREATE TABLE "Payload" (meta JSON, grid INTEGER[][]);
+     COMMENT ON TABLE "Payload" IS 'Payload table';
+     COMMENT ON COLUMN "Payload".meta IS 'JSON metadata';`,
+  );
+  const { loadBundle } = await import("@franklinbaldo/okf-parser");
+  const loaded = await loadBundle(root);
+  const declarations = await loadDeclaredSchemas(root, ["Payload"], "docs/types/{slug}.md");
+  const connection = await DuckDBConnection.create();
+  try {
+    await materializeTypedBundle(connection, loaded, declarations, { schema: "okf_types" });
+    const row = await connection.runAndReadAll(
+      'SELECT meta::VARCHAR, grid::VARCHAR FROM okf_types."Payload"',
+    );
+    expect(String(row.getRowsJS()[0]?.[0])).toContain('"ok"');
+    expect(String(row.getRowsJS()[0]?.[1])).toBe("[[1, 2], [3]]");
+
+    await writeFile(
+      path.join(types, "payload.schema.sql"),
+      'CREATE TABLE "Payload" (meta JSON, grid INTEGER[][]);',
+    );
+    const updated = await loadDeclaredSchemas(root, ["Payload"], "docs/types/{slug}.md");
+    await materializeTypedBundle(connection, loaded, updated, {
+      schema: "OKF_TYPES",
+      overwrite: true,
+    });
+    const comments = await connection.runAndReadAll(
+      `SELECT
+         (SELECT comment FROM duckdb_tables() WHERE lower(schema_name) = 'okf_types' AND lower(table_name) = 'payload'),
+         (SELECT comment FROM duckdb_columns() WHERE lower(schema_name) = 'okf_types' AND lower(table_name) = 'payload' AND lower(column_name) = 'meta')`,
+    );
+    expect(comments.getRowsJS()[0]).toEqual(["Payload table", "JSON metadata"]);
+
+    await connection.run('DROP TABLE "OKF_TYPES"."Payload"; CREATE VIEW "OKF_TYPES"."PAYLOAD" AS SELECT 1 AS v');
+    await materializeTypedBundle(connection, loaded, updated, {
+      schema: "okf_types",
+      overwrite: true,
+    });
+    const replaced = await connection.runAndReadAll('SELECT count(*)::INTEGER FROM okf_types."Payload"');
+    expect(replaced.getRowsJS()[0]?.[0]).toBe(1);
+  } finally {
+    connection.closeSync();
+  }
+});

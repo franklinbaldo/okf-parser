@@ -131,4 +131,35 @@ describe("Git commit message conformance", () => {
       }),
     ).toThrow(GitCommitMessageError);
   });
+
+  test("parses block scalars containing '--- ' and validates formatGitCommitMessage invariants", () => {
+    const parsed = parseGitCommitMessage(
+      "Subject\n\n--- okf\ntype: Change\nnote: |\n  before\n  --- \n  after\n---\n\nBody",
+    );
+    expect(parsed.authoredMetadata.note).toBe("before\n--- \nafter\n");
+
+    const base = parseGitCommitMessage("Plain subject\n\nBody");
+    expect(() => formatGitCommitMessage({ ...base, subject: "   " })).toThrow(GitCommitMessageError);
+    expect(() => formatGitCommitMessage({ ...base, subject: "Line 1\nLine 2" })).toThrow(
+      GitCommitMessageError,
+    );
+    expect(() =>
+      formatGitCommitMessage({ ...base, hasEnvelope: false, body: "--- okf\ntype: Change\n---" }),
+    ).toThrow(GitCommitMessageError);
+    expect(() =>
+      formatGitCommitMessage({
+        ...base,
+        hasEnvelope: true,
+        authoredMetadata: { title: "Override" },
+      }),
+    ).toThrow(GitCommitMessageError);
+    expect(() =>
+      formatGitCommitMessage({
+        ...base,
+        hasEnvelope: true,
+        authoredMetadata: { type: "Change" },
+        body: "text\n--- okf\ntype: Other\n---",
+      }),
+    ).toThrow(GitCommitMessageError);
+  });
 });
