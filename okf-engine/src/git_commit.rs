@@ -509,17 +509,18 @@ mod tests {
 
     #[test]
     fn try_format_enforces_subject_metadata_and_body_invariants() {
-        let base = |subject: &str, meta: Map<String, Value>, body: &str, has_envelope: bool| {
-            Authored {
+        let base =
+            |subject: &str, meta: Map<String, Value>, body: &str, has_envelope: bool| Authored {
                 subject: subject.into(),
                 authored_metadata: meta,
                 body: body.into(),
                 has_envelope,
-            }
-        };
+            };
 
         assert_eq!(
-            try_format(&base("   ", Map::new(), "", false)).unwrap_err().code,
+            try_format(&base("   ", Map::new(), "", false))
+                .unwrap_err()
+                .code,
             "GIT_MESSAGE_EMPTY_SUBJECT"
         );
         assert_eq!(
@@ -554,16 +555,26 @@ mod tests {
         );
 
         assert_eq!(
-            try_format(&base("Subject", Map::new(), "text\n--- okf\ntype: Change", true))
-                .unwrap_err()
-                .code,
+            try_format(&base(
+                "Subject",
+                Map::new(),
+                "text\n--- okf\ntype: Change",
+                true
+            ))
+            .unwrap_err()
+            .code,
             "GIT_MESSAGE_DUPLICATE_ENVELOPE"
         );
 
         assert_eq!(
-            try_format(&base("Subject", Map::new(), "--- okf\ntype: Change\n---", false))
-                .unwrap_err()
-                .code,
+            try_format(&base(
+                "Subject",
+                Map::new(),
+                "--- okf\ntype: Change\n---",
+                false
+            ))
+            .unwrap_err()
+            .code,
             "GIT_MESSAGE_ENVELOPE"
         );
         assert_eq!(

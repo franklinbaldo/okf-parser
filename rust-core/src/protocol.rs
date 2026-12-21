@@ -1356,7 +1356,10 @@ mod tests {
         .to_string();
         let value = serde_json::to_value(git_commit(&req).unwrap()).unwrap();
         assert_eq!(value["protocol"], PROTOCOL_VERSION);
-        assert_eq!(value["result"]["invalid"]["code"], "GIT_MESSAGE_SUBJECT_MULTILINE");
+        assert_eq!(
+            value["result"]["invalid"]["code"],
+            "GIT_MESSAGE_SUBJECT_MULTILINE"
+        );
     }
 }
 

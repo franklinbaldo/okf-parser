@@ -1490,7 +1490,10 @@ mod tests {
         for case in corpus["cases"].as_array().unwrap() {
             let source = case["source"].as_str().unwrap();
             let parsed = parse_text(source, false).unwrap();
-            assert_eq!(parsed.source_digest, case["source_digest"].as_str().unwrap());
+            assert_eq!(
+                parsed.source_digest,
+                case["source_digest"].as_str().unwrap()
+            );
             assert_eq!(
                 parsed.parsed_digest.as_deref(),
                 Some(case["parsed_digest"].as_str().unwrap())
