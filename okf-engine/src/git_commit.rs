@@ -275,11 +275,35 @@ pub fn validate(source: &str, require_envelope: bool) -> Result<CommitMessage, C
 
 /// The fields formatting reads: the authored parts of a message.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Authored {
     pub subject: String,
     pub authored_metadata: Map<String, Value>,
     pub body: String,
     pub has_envelope: bool,
+}
+
+fn validate_failsafe_value(value: &Value, line: usize) -> Result<(), CommitMessageError> {
+    match value {
+        Value::Null | Value::String(_) => Ok(()),
+        Value::Array(items) => {
+            for item in items {
+                validate_failsafe_value(item, line)?;
+            }
+            Ok(())
+        }
+        Value::Object(entries) => {
+            for entry in entries.values() {
+                validate_failsafe_value(entry, line)?;
+            }
+            Ok(())
+        }
+        Value::Bool(_) | Value::Number(_) => Err(CommitMessageError::new(
+            "GIT_MESSAGE_YAML",
+            "commit metadata values must be strings, null, lists, or mappings",
+            Some(line),
+        )),
+    }
 }
 
 enum CommitEnvelope<'a> {
@@ -331,10 +355,23 @@ impl<'a> CommitEnvelope<'a> {
 /// reserved or invalid metadata, duplicate envelopes, plain bodies opening
 /// with `--- okf`, and inconsistent `has_envelope: false` with metadata.
 pub fn try_format(message: &Authored) -> Result<String, CommitMessageError> {
-    if message.subject.trim().is_empty() {
+    if message
+        .subject
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&message.subject)
+        .trim()
+        .is_empty()
+    {
         return Err(CommitMessageError::new(
             "GIT_MESSAGE_EMPTY_SUBJECT",
             "commit subject must be non-empty",
+            Some(1),
+        ));
+    }
+    if message.subject.starts_with('\u{feff}') {
+        return Err(CommitMessageError::new(
+            "GIT_MESSAGE_SUBJECT_BOM",
+            "commit subject must not start with a UTF-8 BOM",
             Some(1),
         ));
     }
@@ -346,10 +383,14 @@ pub fn try_format(message: &Authored) -> Result<String, CommitMessageError> {
         ));
     }
     let envelope = CommitEnvelope::validate(message)?;
+    let normalized_body = message.body.replace("\r\n", "\n").replace('\r', "\n");
     match envelope {
         CommitEnvelope::Present(authored) => {
+            for value in authored.values() {
+                validate_failsafe_value(value, 3)?;
+            }
             effective_type(authored, 3)?;
-            if message.body.lines().any(|line| line == ENVELOPE) {
+            if normalized_body.lines().any(|line| line == ENVELOPE) {
                 return Err(CommitMessageError::new(
                     "GIT_MESSAGE_DUPLICATE_ENVELOPE",
                     "commit message contains more than one OKF envelope",
@@ -358,10 +399,7 @@ pub fn try_format(message: &Authored) -> Result<String, CommitMessageError> {
             }
         }
         CommitEnvelope::Plain => {
-            if message.body == ENVELOPE
-                || message.body.starts_with("--- okf\n")
-                || message.body.starts_with("--- okf\r\n")
-            {
+            if normalized_body == ENVELOPE || normalized_body.starts_with("--- okf\n") {
                 return Err(CommitMessageError::new(
                     "GIT_MESSAGE_ENVELOPE",
                     "plain commit body must not open with '--- okf'",
@@ -583,5 +621,54 @@ mod tests {
                 .code,
             "GIT_MESSAGE_ENVELOPE"
         );
+        assert_eq!(
+            try_format(&base("Subject", Map::new(), "--- okf\rx", false))
+                .unwrap_err()
+                .code,
+            "GIT_MESSAGE_ENVELOPE"
+        );
+        assert_eq!(
+            try_format(&base("Subject", Map::new(), "text\r--- okf\rnext", true))
+                .unwrap_err()
+                .code,
+            "GIT_MESSAGE_DUPLICATE_ENVELOPE"
+        );
+        assert_eq!(
+            try_format(&base("\u{feff}", Map::new(), "", false))
+                .unwrap_err()
+                .code,
+            "GIT_MESSAGE_EMPTY_SUBJECT"
+        );
+        assert_eq!(
+            try_format(&base("\u{feff}Hello", Map::new(), "", false))
+                .unwrap_err()
+                .code,
+            "GIT_MESSAGE_SUBJECT_BOM"
+        );
+
+        for bad_value in [
+            serde_json::json!(1),
+            serde_json::json!(true),
+            serde_json::json!([1]),
+        ] {
+            let mut meta = Map::new();
+            meta.insert("type".into(), Value::String("Change".into()));
+            meta.insert("bad".into(), bad_value);
+            assert_eq!(
+                try_format(&base("Subject", meta, "", true))
+                    .unwrap_err()
+                    .code,
+                "GIT_MESSAGE_YAML"
+            );
+        }
+
+        let extra_field = serde_json::json!({
+            "subject": "Subject",
+            "authored_metadata": {},
+            "body": "",
+            "has_envelope": false,
+            "extra": 1
+        });
+        assert!(serde_json::from_value::<Authored>(extra_field).is_err());
     }
 }

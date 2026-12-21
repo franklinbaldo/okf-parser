@@ -94,4 +94,10 @@ test("rejects unknown capabilities and preserves byte size on invalid UTF-8", as
     classification: "invalid",
     size: badBytes.byteLength,
   });
+
+  const controller = new AbortController();
+  controller.abort(new Error("stop ingestion"));
+  await expect(
+    ingestDocuments(root, { capabilities: ["frontmatter"], signal: controller.signal }).next(),
+  ).rejects.toThrow("stop ingestion");
 });

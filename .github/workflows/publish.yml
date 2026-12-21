@@ -105,6 +105,8 @@ jobs:
         run: npm ci --prefix typescript
 
       - name: Run TypeScript conformance corpus
+        env:
+          OKF_CORE: ${{ github.workspace }}/.venv/bin/okf-parser
         run: npm test --prefix typescript
 
   wheels-linux:

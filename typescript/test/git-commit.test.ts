@@ -117,7 +117,7 @@ describe("Git commit message conformance", () => {
         hasEnvelope: false,
         authoredMetadata: { tag: "unexpected" },
       }),
-    ).rejects.toBeInstanceOf(GitCommitMessageError);
+    ).rejects.toMatchObject({ code: "GIT_MESSAGE_ENVELOPE" });
   });
 
   test("parses block scalars containing '--- ' and validates formatGitCommitMessage invariants", async () => {
@@ -151,5 +151,58 @@ describe("Git commit message conformance", () => {
         body: "text\n--- okf\ntype: Other\n---",
       }),
     ).rejects.toBeInstanceOf(GitCommitMessageError);
+    await expect(
+      formatGitCommitMessage({ ...base, hasEnvelope: false, body: "--- okf\rx" }),
+    ).rejects.toMatchObject({ code: "GIT_MESSAGE_ENVELOPE" });
+    await expect(
+      formatGitCommitMessage({
+        ...base,
+        hasEnvelope: true,
+        authoredMetadata: { type: "Change" },
+        body: "a\r--- okf\rb",
+      }),
+    ).rejects.toMatchObject({ code: "GIT_MESSAGE_DUPLICATE_ENVELOPE" });
+    await expect(
+      formatGitCommitMessage({ ...base, subject: "\uFEFF" }),
+    ).rejects.toMatchObject({ code: "GIT_MESSAGE_EMPTY_SUBJECT" });
+    await expect(
+      formatGitCommitMessage({ ...base, subject: "\uFEFFHello" }),
+    ).rejects.toMatchObject({ code: "GIT_MESSAGE_SUBJECT_BOM" });
+    await expect(
+      formatGitCommitMessage({
+        ...base,
+        hasEnvelope: true,
+        authoredMetadata: { type: "Change", count: 1 as unknown as string },
+      }),
+    ).rejects.toMatchObject({ code: "GIT_MESSAGE_YAML" });
+  });
+
+  test("rejects ambiguous or contradictory __git-commit wire responses with GIT_MESSAGE_PROTOCOL", async () => {
+    const { mkdtemp, rm, writeFile } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const tempDir = await mkdtemp(path.join(tmpdir(), "okf-git-proto-"));
+    try {
+      const hybrid = path.join(tempDir, "hybrid.sh");
+      await writeFile(
+        hybrid,
+        '#!/bin/sh\necho \'{"protocol":1,"result":{"message":{},"invalid":{"code":"X","message":"y","line":null}}}\'\n',
+        { mode: 0o755 },
+      );
+      await expect(parseGitCommitMessage("Subject", { rustCore: hybrid })).rejects.toMatchObject({
+        code: "GIT_MESSAGE_PROTOCOL",
+      });
+
+      const contradictory = path.join(tempDir, "contradictory.sh");
+      await writeFile(
+        contradictory,
+        '#!/bin/sh\necho \'{"protocol":1,"result":{"message":{"subject":"Subject","authored_metadata":{"k":"v"},"effective_frontmatter":{"type":"Commit","title":"Subject"},"body":"","has_envelope":false,"source_digest":"s","parsed_digest":"p"}}}\'\n',
+        { mode: 0o755 },
+      );
+      await expect(
+        parseGitCommitMessage("Subject", { rustCore: contradictory }),
+      ).rejects.toMatchObject({ code: "GIT_MESSAGE_PROTOCOL" });
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
   });
 });

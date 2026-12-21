@@ -24,6 +24,11 @@ test("runCli forwards help and check exit codes to okf-core", async () => {
 
     await writeFile(path.join(root, "invalid.md"), "# Missing frontmatter\n", "utf8");
     expect(await runCli(["check", root], { rustCore })).toBe(1);
+
+    const killer = path.join(root, "self-sigterm.sh");
+    await writeFile(killer, "#!/bin/sh\nkill -TERM $$\n", { mode: 0o755 });
+    const os = await import("node:os");
+    expect(await runCli([], { rustCore: killer })).toBe(128 + os.constants.signals.SIGTERM);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

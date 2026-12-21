@@ -158,4 +158,83 @@ describe("Rust engine resolution and protocol", () => {
     expect(nativePackageNameFor("win32", "arm64")).toBeUndefined();
     expect(nativePackageNameFor("linux", "ia32")).toBeUndefined();
   });
+
+  test("rejects missing protocol, invalid link origin, invalid graph, and ignores directory on PATH", async () => {
+    const { mkdir, rm } = await import("node:fs/promises");
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), "okf-fsm-rust-core-"));
+    try {
+      const fakeDirBinary = path.join(
+        tempDir,
+        process.platform === "win32" ? "okf-core.exe" : "okf-core",
+      );
+      await mkdir(fakeDirBinary);
+      expect(resolveRustCore({ environment: { PATH: tempDir } })).toBeUndefined();
+
+      const missingProtocol = path.join(tempDir, "no-protocol.sh");
+      await writeFile(
+        missingProtocol,
+        '#!/bin/sh\necho \'{"root":"/tmp","concepts":[],"reserved":[],"links":[],"diagnostics":[],"markdown_count":0}\'\n',
+        { mode: 0o755 },
+      );
+      await expect(
+        rustLoadBundle("/tmp", missingProtocol, { readConcurrency: 1 }),
+      ).rejects.toBeInstanceOf(RustCoreError);
+
+      const badOrigin = path.join(tempDir, "bad-origin.sh");
+      await writeFile(
+        badOrigin,
+        '#!/bin/sh\necho \'{"protocol":1,"root":"/tmp","concepts":[],"reserved":[],"links":[{"source_id":"a","raw_target":"b.md","target_id":null,"exists":false,"origin":"frontmatter"}],"diagnostics":[],"markdown_count":0}\'\n',
+        { mode: 0o755 },
+      );
+      await expect(
+        rustLoadBundle("/tmp", badOrigin, { readConcurrency: 1 }),
+      ).rejects.toBeInstanceOf(RustCoreError);
+
+      const badGraph = path.join(tempDir, "bad-graph.sh");
+      await writeFile(
+        badGraph,
+        '#!/bin/sh\necho \'{"protocol":1,"root":"/tmp","concepts":[],"reserved":[],"links":[],"diagnostics":[],"markdown_count":0,"graph":{"nodes":0,"edges":0,"weakly_connected_components":0,"strongly_connected_components":0,"directed_acyclic":false}}\'\n',
+        { mode: 0o755 },
+      );
+      await expect(
+        rustLoadBundle("/tmp", badGraph, { readConcurrency: 1 }),
+      ).rejects.toBeInstanceOf(RustCoreError);
+
+      const badCount = path.join(tempDir, "bad-count.sh");
+      await writeFile(
+        badCount,
+        '#!/bin/sh\necho \'{"protocol":1,"root":"/tmp","concepts":[],"reserved":[{"path":"index.md","filename":"index.md","body":""}],"links":[],"diagnostics":[],"markdown_count":0}\'\n',
+        { mode: 0o755 },
+      );
+      await expect(
+        rustLoadBundle("/tmp", badCount, { readConcurrency: 1 }),
+      ).rejects.toBeInstanceOf(RustCoreError);
+
+      await expect(
+        callRustProtocol("__fake", undefined, { rustCore: badCount }),
+      ).rejects.toBeInstanceOf(RustCoreError);
+
+      const missingGraph = path.join(tempDir, "missing-graph.sh");
+      await writeFile(
+        missingGraph,
+        '#!/bin/sh\necho \'{"protocol":1,"root":"/tmp","concepts":[],"reserved":[],"links":[],"diagnostics":[],"markdown_count":0}\'\n',
+        { mode: 0o755 },
+      );
+      await expect(
+        rustLoadBundle("/tmp", missingGraph, { readConcurrency: 1 }),
+      ).rejects.toBeInstanceOf(RustCoreError);
+
+      const oversizeGraph = path.join(tempDir, "oversize-graph.sh");
+      await writeFile(
+        oversizeGraph,
+        '#!/bin/sh\necho \'{"protocol":1,"root":"/tmp","concepts":[],"reserved":[],"links":[],"diagnostics":[],"markdown_count":0,"graph":{"nodes":1,"edges":0,"weakly_connected_components":1,"strongly_connected_components":1,"directed_acyclic":true}}\'\n',
+        { mode: 0o755 },
+      );
+      await expect(
+        rustLoadBundle("/tmp", oversizeGraph, { readConcurrency: 1 }),
+      ).rejects.toBeInstanceOf(RustCoreError);
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
 });

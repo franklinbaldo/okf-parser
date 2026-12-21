@@ -5,12 +5,16 @@ import path from "node:path";
 import { afterEach, expect, test } from "vitest";
 
 import {
+  DocumentParseError,
   OkfParserError,
+  RustCoreError,
   checkBundle,
   discoverMarkdown,
   graphBundle,
   inventoryBundle,
   loadBundle,
+  parseDocument,
+  parseTexts,
   renderDocuments,
 } from "../src/index.js";
 import { ensureTestRustCore } from "./test-env.js";
@@ -147,4 +151,152 @@ test("renderDocuments renders canonical OKF markdown through Rust", async () => 
     { frontmatter: { type: "Note", title: "Hello" }, body: "# Hello\n" },
   ]);
   expect(rendered).toEqual(["---\ntype: Note\ntitle: Hello\n---\n# Hello\n"]);
+});
+
+test("enforces concurrency cap, strict UTF-8 in parseDocument, and protocol invariants", async () => {
+  const root = await makeTempDir("okf-parser-ts-invariants-");
+  await expect(loadBundle(root, { readConcurrency: 257 })).rejects.toMatchObject({
+    code: "OKF_READ_CONCURRENCY",
+  });
+
+  const invalidUtf8 = path.join(root, "bad.md");
+  await writeFile(invalidUtf8, Buffer.from([0x2d, 0x2d, 0x2d, 0x0a, 0xff, 0xfe]));
+  await expect(parseDocument(invalidUtf8)).rejects.toBeInstanceOf(DocumentParseError);
+
+  const partialParse = path.join(root, "partial-parse.sh");
+  await writeFile(
+    partialParse,
+    '#!/bin/sh\necho \'{"protocol":1,"result":{"documents":[{"frontmatter":{"type":"Note"},"frontmatter_json":null,"body":"","source_digest":"s","parsed_digest":null}]}}\'\n',
+    { mode: 0o755 },
+  );
+  await expect(
+    parseTexts([{ text: "---\ntype: Note\n---\n", optional: true }], { rustCore: partialParse }),
+  ).rejects.toBeInstanceOf(RustCoreError);
+
+  const hybridParse = path.join(root, "hybrid-parse.sh");
+  await writeFile(
+    hybridParse,
+    '#!/bin/sh\necho \'{"protocol":1,"result":{"documents":[{"error":"boom","body":""}]}}\'\n',
+    { mode: 0o755 },
+  );
+  await expect(
+    parseTexts([{ text: "# x", optional: true }], { rustCore: hybridParse }),
+  ).rejects.toBeInstanceOf(RustCoreError);
+
+  const nullNonOptional = path.join(root, "null-non-optional.sh");
+  await writeFile(
+    nullNonOptional,
+    '#!/bin/sh\necho \'{"protocol":1,"result":{"documents":[{"frontmatter":null,"frontmatter_json":null,"body":"","source_digest":"s","parsed_digest":null}]}}\'\n',
+    { mode: 0o755 },
+  );
+  await expect(
+    parseTexts([{ text: "# x", optional: false }], { rustCore: nullNonOptional }),
+  ).rejects.toBeInstanceOf(RustCoreError);
+
+  const badCheck = path.join(root, "bad-check.sh");
+  await writeFile(
+    badCheck,
+    '#!/bin/sh\necho \'{"protocol":1,"result":{"root":"/tmp","conformant":true,"markdown_count":1,"concept_count":0,"reserved_count":0,"diagnostics":[{"code":"OKF001","severity":"error","path":"a.md","message":"bad"}]}}\'\n',
+    { mode: 0o755 },
+  );
+  await expect(checkBundle(root, { rustCore: badCheck })).rejects.toBeInstanceOf(RustCoreError);
+
+  const missingClassification = path.join(root, "missing-class.sh");
+  await writeFile(
+    missingClassification,
+    '#!/bin/sh\necho \'{"protocol":1,"result":{"root":"/tmp","conformant":true,"markdown_count":0,"concept_count":0,"reserved_count":0,"diagnostics":[]}}\'\n',
+    { mode: 0o755 },
+  );
+  await expect(
+    checkBundle(root, { classify: true, rustCore: missingClassification }),
+  ).rejects.toBeInstanceOf(RustCoreError);
+
+  const missingDigests = path.join(root, "missing-digests.sh");
+  await writeFile(
+    missingDigests,
+    '#!/bin/sh\necho \'{"protocol":1,"result":{"root":"/tmp","types":[]}}\'\n',
+    { mode: 0o755 },
+  );
+  await expect(
+    inventoryBundle(root, { digests: true, rustCore: missingDigests }),
+  ).rejects.toBeInstanceOf(RustCoreError);
+
+  const badGraph = path.join(root, "bad-graph.sh");
+  await writeFile(
+    badGraph,
+    '#!/bin/sh\necho \'{"protocol":1,"result":{"root":"/tmp","nodes":2,"edges":1,"weakly_connected_components":2,"strongly_connected_components":1,"directed_acyclic":true}}\'\n',
+    { mode: 0o755 },
+  );
+  await expect(graphBundle(root, { rustCore: badGraph })).rejects.toBeInstanceOf(RustCoreError);
+
+  const nullClassification = path.join(root, "null-class.sh");
+  await writeFile(
+    nullClassification,
+    '#!/bin/sh\necho \'{"protocol":1,"result":{"root":"/tmp","conformant":true,"markdown_count":0,"concept_count":0,"reserved_count":0,"diagnostics":[],"classification":null}}\'\n',
+    { mode: 0o755 },
+  );
+  await expect(
+    checkBundle(root, { classify: false, rustCore: nullClassification }),
+  ).rejects.toBeInstanceOf(RustCoreError);
+
+  const overlapClassification = path.join(root, "overlap-class.sh");
+  await writeFile(
+    overlapClassification,
+    '#!/bin/sh\necho \'{"protocol":1,"result":{"root":"/tmp","conformant":true,"markdown_count":1,"concept_count":1,"reserved_count":0,"diagnostics":[],"classification":{"concepts":["a.md"],"reserved":["a.md"],"ignored":[],"invalid_or_untyped":[]}}}\'\n',
+    { mode: 0o755 },
+  );
+  await expect(
+    checkBundle(root, { classify: true, rustCore: overlapClassification }),
+  ).rejects.toBeInstanceOf(RustCoreError);
+
+  const nullDigests = path.join(root, "null-digests.sh");
+  await writeFile(
+    nullDigests,
+    '#!/bin/sh\necho \'{"protocol":1,"result":{"root":"/tmp","types":[],"digests":null}}\'\n',
+    { mode: 0o755 },
+  );
+  await expect(
+    inventoryBundle(root, { digests: false, rustCore: nullDigests }),
+  ).rejects.toBeInstanceOf(RustCoreError);
+
+  const aborted = AbortSignal.abort(new Error("cancelled"));
+  await expect(parseTexts([], { signal: aborted })).rejects.toThrow("cancelled");
+  await expect(renderDocuments([], { signal: aborted })).rejects.toThrow("cancelled");
+  await expect(parseDocument(invalidUtf8, { signal: aborted })).rejects.toThrow("cancelled");
+
+  const badZeroEdgeGraph = path.join(root, "bad-zero-edge-graph.sh");
+  await writeFile(
+    badZeroEdgeGraph,
+    '#!/bin/sh\necho \'{"protocol":1,"result":{"root":"/tmp","nodes":2,"edges":0,"weakly_connected_components":1,"strongly_connected_components":2,"directed_acyclic":true}}\'\n',
+    { mode: 0o755 },
+  );
+  await expect(graphBundle(root, { rustCore: badZeroEdgeGraph })).rejects.toBeInstanceOf(
+    RustCoreError,
+  );
+
+  for (const [name, payload] of [
+    [
+      "bad-dag-wcc",
+      '{"protocol":1,"result":{"root":"/tmp","nodes":2,"edges":1,"weakly_connected_components":2,"strongly_connected_components":2,"directed_acyclic":true}}',
+    ],
+    [
+      "bad-cyclic-edges",
+      '{"protocol":1,"result":{"root":"/tmp","nodes":2,"edges":1,"weakly_connected_components":1,"strongly_connected_components":1,"directed_acyclic":false}}',
+    ],
+    [
+      "bad-forest-edges",
+      '{"protocol":1,"result":{"root":"/tmp","nodes":3,"edges":1,"weakly_connected_components":1,"strongly_connected_components":3,"directed_acyclic":true}}',
+    ],
+  ] as const) {
+    const script = path.join(root, `${name}.sh`);
+    await writeFile(script, `#!/bin/sh\necho '${payload}'\n`, { mode: 0o755 });
+    await expect(graphBundle(root, { rustCore: script })).rejects.toBeInstanceOf(RustCoreError);
+  }
+
+  const hyphenDir = path.join(root, "hyphen-bundle");
+  await mkdir(hyphenDir);
+  await writeFile(path.join(hyphenDir, "-draft.md"), "---\ntype: Note\n---\n\n# Draft\n");
+  await writeFile(path.join(hyphenDir, "keep.md"), "---\ntype: Note\n---\n\n# Keep\n");
+  const filtered = await loadBundle(hyphenDir, { exclude: ["-draft.md"] });
+  expect(filtered.concepts.map((concept) => concept.path)).toEqual(["keep.md"]);
 });

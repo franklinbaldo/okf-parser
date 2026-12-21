@@ -4,12 +4,16 @@ import { fileURLToPath } from "node:url";
 
 import { callRustProtocol, requireRustCore, rustLoadBundle } from "./rust-core.js";
 import {
+  RustCoreError,
   expectArray,
   expectBoolean,
+  expectExactKeys,
   expectNonNegativeInt,
   expectObject,
   expectString,
   expectStringArray,
+  resolveRoot,
+  validateGraphSummaryInvariants,
 } from "./wire.js";
 
 export interface FrontmatterObject {
@@ -30,6 +34,8 @@ export type JsonValue = string | number | boolean | null | JsonArray | JsonObjec
 
 export type Severity = "error" | "warning";
 
+export type LinkOrigin = "body";
+
 export interface Diagnostic {
   readonly code: string;
   readonly severity: Severity;
@@ -37,13 +43,21 @@ export interface Diagnostic {
   readonly message: string;
 }
 
-export interface ParsedTextResult {
-  readonly frontmatter: Readonly<Record<string, FrontmatterValue>> | null;
-  readonly frontmatterJson: string | null;
-  readonly body: string;
-  readonly sourceDigest: string;
-  readonly parsedDigest: string | null;
-}
+export type ParsedTextResult =
+  | {
+      readonly frontmatter: Readonly<Record<string, FrontmatterValue>>;
+      readonly frontmatterJson: string;
+      readonly body: string;
+      readonly sourceDigest: string;
+      readonly parsedDigest: string;
+    }
+  | {
+      readonly frontmatter: null;
+      readonly frontmatterJson: null;
+      readonly body: string;
+      readonly sourceDigest: string;
+      readonly parsedDigest: null;
+    };
 
 export interface ParsedDocument {
   readonly path: string;
@@ -81,7 +95,7 @@ export interface LinkRecord {
   readonly rawTarget: string;
   readonly targetId: string | null;
   readonly exists: boolean;
-  readonly origin: string;
+  readonly origin: LinkOrigin;
 }
 
 export interface Bundle {
@@ -188,11 +202,21 @@ export class DocumentParseError extends OkfParserError {
   }
 }
 
-const DEFAULT_READ_CONCURRENCY = 32;
+type SpecPolicy =
+  | { readonly kind: "disabled" }
+  | { readonly kind: "advisory"; readonly template: string }
+  | { readonly kind: "normative"; readonly template: string };
 
-function resolveRoot(rootInput: string | URL): string {
-  return path.resolve(rootInput instanceof URL ? fileURLToPath(rootInput) : rootInput);
-}
+const DEFAULT_READ_CONCURRENCY = 32;
+const MAX_READ_CONCURRENCY = 256;
+const PARSED_TEXT_KEYS = [
+  "frontmatter",
+  "frontmatter_json",
+  "body",
+  "source_digest",
+  "parsed_digest",
+] as const;
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
 function protocolOptions(options: { readonly rustCore?: string; readonly signal?: AbortSignal }) {
   return {
@@ -201,12 +225,29 @@ function protocolOptions(options: { readonly rustCore?: string; readonly signal?
   };
 }
 
+function resolveSpecPolicy(requireSpec: string | undefined, normativeSpec: boolean): SpecPolicy {
+  if (requireSpec === undefined) {
+    if (normativeSpec) {
+      throw new OkfParserError("OKF_CHECK_OPTIONS", "normativeSpec requires requireSpec");
+    }
+    return { kind: "disabled" };
+  }
+  return normativeSpec
+    ? { kind: "normative", template: requireSpec }
+    : { kind: "advisory", template: requireSpec };
+}
+
 export function validateReadConcurrency(value?: number): number {
   const concurrency = value ?? DEFAULT_READ_CONCURRENCY;
-  if (typeof concurrency !== "number" || !Number.isSafeInteger(concurrency) || concurrency < 1) {
+  if (
+    typeof concurrency !== "number" ||
+    !Number.isSafeInteger(concurrency) ||
+    concurrency < 1 ||
+    concurrency > MAX_READ_CONCURRENCY
+  ) {
     throw new OkfParserError(
       "OKF_READ_CONCURRENCY",
-      "readConcurrency must be a positive safe integer",
+      "readConcurrency must be a safe integer between 1 and 256",
     );
   }
   return concurrency;
@@ -227,7 +268,7 @@ function validateDiagnostic(value: unknown, label: string): Diagnostic {
   const item = expectObject(value, label);
   const severity = expectString(item.severity, `${label}.severity`);
   if (severity !== "error" && severity !== "warning") {
-    throw new Error(`${label}.severity must be error or warning`);
+    throw new RustCoreError(`${label}.severity must be error or warning`);
   }
   return Object.freeze({
     code: expectString(item.code, `${label}.code`),
@@ -283,6 +324,13 @@ export async function parseTexts(
   documents: readonly { readonly text: string; readonly optional?: boolean }[],
   options: { readonly rustCore?: string; readonly signal?: AbortSignal } = {},
 ): Promise<readonly (ParsedTextResult | DocumentParseError)[]> {
+  options.signal?.throwIfAborted();
+  if (documents.length === 0) {
+    if (options.rustCore !== undefined) {
+      requireRustCore({ explicit: options.rustCore });
+    }
+    return Object.freeze([]);
+  }
   const payload = {
     documents: documents.map((document) => ({
       text: document.text,
@@ -292,37 +340,51 @@ export async function parseTexts(
   const result = await callRustProtocol("__parse", payload, protocolOptions(options));
   const rawDocuments = expectArray(result.documents, "documents");
   if (rawDocuments.length !== documents.length) {
-    throw new OkfParserError(
-      "OKF_PROTOCOL",
+    throw new RustCoreError(
       `__parse returned ${rawDocuments.length} results for ${documents.length} documents`,
     );
   }
   return Object.freeze(
-    rawDocuments.map((entry, index) => {
-      const item = expectObject(entry, `documents[${index}]`);
+    rawDocuments.map((entry, index): ParsedTextResult | DocumentParseError => {
+      const label = `documents[${index}]`;
+      const item = expectObject(entry, label);
       if (Object.hasOwn(item, "error")) {
-        return new DocumentParseError(expectString(item.error, `documents[${index}].error`));
+        expectExactKeys(item, ["error"], label);
+        return new DocumentParseError(expectString(item.error, `${label}.error`));
       }
-      const frontmatter =
-        item.frontmatter === null || item.frontmatter === undefined
-          ? null
-          : (expectObject(item.frontmatter, `documents[${index}].frontmatter`) as Readonly<
-              Record<string, FrontmatterValue>
-            >);
-      const frontmatterJson =
-        item.frontmatter_json === null || item.frontmatter_json === undefined
-          ? null
-          : expectString(item.frontmatter_json, `documents[${index}].frontmatter_json`);
-      const parsedDigest =
-        item.parsed_digest === null || item.parsed_digest === undefined
-          ? null
-          : expectString(item.parsed_digest, `documents[${index}].parsed_digest`);
+      expectExactKeys(item, PARSED_TEXT_KEYS, label);
+      const body = expectString(item.body, `${label}.body`);
+      const sourceDigest = expectString(item.source_digest, `${label}.source_digest`);
+      const hasFrontmatter = item.frontmatter !== null;
+      const hasFrontmatterJson = item.frontmatter_json !== null;
+      const hasParsedDigest = item.parsed_digest !== null;
+      if (hasFrontmatter !== hasFrontmatterJson || hasFrontmatter !== hasParsedDigest) {
+        throw new RustCoreError(
+          `${label}: frontmatter, frontmatter_json, and parsed_digest must all be present or all be null`,
+        );
+      }
+      if (!hasFrontmatter) {
+        if (!(documents[index]?.optional ?? false)) {
+          throw new RustCoreError(
+            `${label}: __parse answered non-optional document without frontmatter, frontmatter_json, or parsed_digest`,
+          );
+        }
+        return Object.freeze({
+          frontmatter: null,
+          frontmatterJson: null,
+          body,
+          sourceDigest,
+          parsedDigest: null,
+        });
+      }
       return Object.freeze({
-        frontmatter,
-        frontmatterJson,
-        body: expectString(item.body, `documents[${index}].body`),
-        sourceDigest: expectString(item.source_digest, `documents[${index}].source_digest`),
-        parsedDigest,
+        frontmatter: expectObject(item.frontmatter, `${label}.frontmatter`) as Readonly<
+          Record<string, FrontmatterValue>
+        >,
+        frontmatterJson: expectString(item.frontmatter_json, `${label}.frontmatter_json`),
+        body,
+        sourceDigest,
+        parsedDigest: expectString(item.parsed_digest, `${label}.parsed_digest`),
       });
     }),
   );
@@ -335,17 +397,15 @@ export async function parseDocumentContent(
 ): Promise<ParsedDocument> {
   const [parsed] = await parseTexts([{ text: content, optional: false }], options);
   if (parsed === undefined) {
-    throw new DocumentParseError(`${docPath}: missing parse response`);
+    throw new RustCoreError(`${docPath}: missing parse response`);
   }
   if (parsed instanceof DocumentParseError) {
     throw parsed;
   }
-  if (
-    parsed.frontmatter === null ||
-    parsed.frontmatterJson === null ||
-    parsed.parsedDigest === null
-  ) {
-    throw new DocumentParseError(`${docPath}: document is missing frontmatter`);
+  if (parsed.frontmatter === null) {
+    throw new RustCoreError(
+      `${docPath}: __parse answered non-optional document without frontmatter`,
+    );
   }
   const rawType = Object.hasOwn(parsed.frontmatter, "type") ? parsed.frontmatter.type : undefined;
   const conceptType = typeof rawType === "string" ? rawType.trim() : "";
@@ -369,8 +429,22 @@ export async function parseDocument(
   filePath: string | URL,
   options: { readonly rustCore?: string; readonly signal?: AbortSignal } = {},
 ): Promise<ParsedDocument> {
+  options.signal?.throwIfAborted();
   const resolved = filePath instanceof URL ? fileURLToPath(filePath) : path.resolve(filePath);
-  const content = await readFile(resolved, "utf8");
+  let raw: Buffer;
+  try {
+    raw = await readFile(resolved, options.signal === undefined ? undefined : { signal: options.signal });
+  } catch (error) {
+    if (options.signal?.aborted) options.signal.throwIfAborted();
+    throw error;
+  }
+  options.signal?.throwIfAborted();
+  let content: string;
+  try {
+    content = utf8Decoder.decode(raw);
+  } catch (error) {
+    throw new DocumentParseError(`${resolved}: document must be valid UTF-8`, { cause: error });
+  }
   return parseDocumentContent(content, resolved, options);
 }
 
@@ -379,18 +453,18 @@ export async function checkBundle(
   options: CheckOptions = {},
 ): Promise<CheckReport> {
   const root = resolveRoot(rootInput);
-  const normativeSpec = options.normativeSpec ?? false;
-  if (normativeSpec && options.requireSpec === undefined) {
-    throw new OkfParserError("OKF_CHECK_OPTIONS", "normativeSpec requires requireSpec");
-  }
+  const policy = resolveSpecPolicy(options.requireSpec, options.normativeSpec ?? false);
+  const requireSpec = policy.kind === "disabled" ? null : policy.template;
+  const normativeSpec = policy.kind === "normative";
+  const wantClassify = options.classify ?? false;
   const result = await callRustProtocol(
     "__check",
     {
       path: root,
       exclude: [...(options.exclude ?? [])],
-      require_spec: options.requireSpec ?? null,
+      require_spec: requireSpec,
       normative_spec: normativeSpec,
-      classify: options.classify ?? false,
+      classify: wantClassify,
       relational_schema: options.relationalSchema ?? null,
     },
     {
@@ -406,6 +480,27 @@ export async function checkBundle(
       validateDiagnostic(item, `diagnostics[${index}]`),
     ),
   );
+  const conformant = expectBoolean(result.conformant, "conformant");
+  const expectedConformant = !diagnostics.some((item) => item.severity === "error");
+  if (conformant !== expectedConformant) {
+    throw new RustCoreError(
+      `__check report conformant (${conformant}) contradicts diagnostics`,
+    );
+  }
+  const markdownCount = expectNonNegativeInt(result.markdown_count, "markdown_count");
+  const conceptCount = expectNonNegativeInt(result.concept_count, "concept_count");
+  const reservedCount = expectNonNegativeInt(result.reserved_count, "reserved_count");
+  if (conceptCount + reservedCount > markdownCount) {
+    throw new RustCoreError(
+      `__check report concept_count (${conceptCount}) + reserved_count (${reservedCount}) exceeds markdown_count (${markdownCount})`,
+    );
+  }
+  const hasClassification = Object.hasOwn(result, "classification");
+  if (hasClassification !== wantClassify) {
+    throw new RustCoreError(
+      `__check report classification presence (${hasClassification}) does not match classify (${wantClassify})`,
+    );
+  }
   const base: {
     root: string;
     conformant: boolean;
@@ -416,22 +511,42 @@ export async function checkBundle(
     classification?: ClassificationReport;
   } = {
     root: expectString(result.root, "root"),
-    conformant: expectBoolean(result.conformant, "conformant"),
-    markdown_count: expectNonNegativeInt(result.markdown_count, "markdown_count"),
-    concept_count: expectNonNegativeInt(result.concept_count, "concept_count"),
-    reserved_count: expectNonNegativeInt(result.reserved_count, "reserved_count"),
+    conformant,
+    markdown_count: markdownCount,
+    concept_count: conceptCount,
+    reserved_count: reservedCount,
     diagnostics,
   };
-  if (result.classification !== undefined && result.classification !== null) {
+  if (hasClassification) {
     const cls = expectObject(result.classification, "classification");
+    const concepts = expectStringArray(cls.concepts, "classification.concepts");
+    const reserved = expectStringArray(cls.reserved, "classification.reserved");
+    const ignored = expectStringArray(cls.ignored, "classification.ignored");
+    const invalidOrUntyped = expectStringArray(
+      cls.invalid_or_untyped,
+      "classification.invalid_or_untyped",
+    );
+    const seen = new Set<string>();
+    for (const [bucket, items] of [
+      ["concepts", concepts],
+      ["reserved", reserved],
+      ["ignored", ignored],
+      ["invalid_or_untyped", invalidOrUntyped],
+    ] as const) {
+      for (const item of items) {
+        if (seen.has(item)) {
+          throw new RustCoreError(
+            `__check classification path ${JSON.stringify(item)} appears in multiple buckets (duplicate in ${bucket})`,
+          );
+        }
+        seen.add(item);
+      }
+    }
     base.classification = Object.freeze({
-      concepts: expectStringArray(cls.concepts, "classification.concepts"),
-      reserved: expectStringArray(cls.reserved, "classification.reserved"),
-      ignored: expectStringArray(cls.ignored, "classification.ignored"),
-      invalid_or_untyped: expectStringArray(
-        cls.invalid_or_untyped,
-        "classification.invalid_or_untyped",
-      ),
+      concepts,
+      reserved,
+      ignored,
+      invalid_or_untyped: invalidOrUntyped,
     });
   }
   return Object.freeze(base);
@@ -442,12 +557,13 @@ export async function inventoryBundle(
   options: InventoryOptions = {},
 ): Promise<InventoryReport> {
   const root = resolveRoot(rootInput);
+  const wantDigests = options.digests ?? false;
   const result = await callRustProtocol(
     "__inventory",
     {
       path: root,
       exclude: [...(options.exclude ?? [])],
-      digests: options.digests ?? false,
+      digests: wantDigests,
     },
     protocolOptions(options),
   );
@@ -460,6 +576,12 @@ export async function inventoryBundle(
       });
     }),
   );
+  const hasDigests = Object.hasOwn(result, "digests");
+  if (hasDigests !== wantDigests) {
+    throw new RustCoreError(
+      `__inventory report digests presence (${hasDigests}) does not match digests (${wantDigests})`,
+    );
+  }
   const base: {
     root: string;
     types: readonly InventoryTypeCount[];
@@ -468,7 +590,7 @@ export async function inventoryBundle(
     root: expectString(result.root, "root"),
     types,
   };
-  if (result.digests !== undefined && result.digests !== null) {
+  if (hasDigests) {
     base.digests = Object.freeze(
       expectArray(result.digests, "digests").map((entry, index) => {
         const item = expectObject(entry, `digests[${index}]`);
@@ -498,7 +620,7 @@ export async function graphBundle(
     { path: root, exclude: [...(options.exclude ?? [])] },
     protocolOptions(options),
   );
-  return Object.freeze({
+  const summary: GraphReport = Object.freeze({
     root: expectString(result.root, "root"),
     nodes: expectNonNegativeInt(result.nodes, "nodes"),
     edges: expectNonNegativeInt(result.edges, "edges"),
@@ -512,12 +634,21 @@ export async function graphBundle(
     ),
     directed_acyclic: expectBoolean(result.directed_acyclic, "directed_acyclic"),
   });
+  validateGraphSummaryInvariants(summary, "__graph");
+  return summary;
 }
 
 export async function renderDocuments(
   documents: readonly RenderDocumentInput[],
   options: { readonly rustCore?: string; readonly signal?: AbortSignal } = {},
 ): Promise<readonly string[]> {
+  options.signal?.throwIfAborted();
+  if (documents.length === 0) {
+    if (options.rustCore !== undefined) {
+      requireRustCore({ explicit: options.rustCore });
+    }
+    return Object.freeze([]);
+  }
   const result = await callRustProtocol(
     "__render",
     {
@@ -530,8 +661,7 @@ export async function renderDocuments(
   );
   const rendered = expectStringArray(result.documents, "documents");
   if (rendered.length !== documents.length) {
-    throw new OkfParserError(
-      "OKF_PROTOCOL",
+    throw new RustCoreError(
       `__render returned ${rendered.length} documents for ${documents.length} requests`,
     );
   }

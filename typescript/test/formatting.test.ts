@@ -86,3 +86,35 @@ test("unreadable UTF-8 is skipped and prevents success", async () => {
   });
   expect(report.skipped.map((entry) => entry.path)).toEqual(["latin1.md"]);
 });
+
+test("rejects hybrid __format-text items and contradictory formatPath written flag", async () => {
+  const { rm } = await import("node:fs/promises");
+  const { RustCoreError, formatMarkdownBatch } = await import("../src/index.js");
+  const root = await mkdtemp(path.join(tmpdir(), "okf-parser-format-proto-"));
+  try {
+    const hybrid = path.join(root, "hybrid.sh");
+    await writeFile(
+      hybrid,
+      '#!/bin/sh\necho \'{"protocol":1,"result":{"documents":[{"text":"ok","error":"bad"}]}}\'\n',
+      { mode: 0o755 },
+    );
+    await expect(formatMarkdownBatch(["# ok"], { rustCore: hybrid })).rejects.toBeInstanceOf(
+      RustCoreError,
+    );
+
+    const wrongWritten = path.join(root, "wrong-written.sh");
+    await writeFile(
+      wrongWritten,
+      '#!/bin/sh\necho \'{"protocol":1,"result":{"markdown_count":1,"clean":true,"changed_paths":[],"skipped":[],"succeeded":true,"written":true}}\'\n',
+      { mode: 0o755 },
+    );
+    await expect(formatPath(root, { write: false, rustCore: wrongWritten })).rejects.toBeInstanceOf(
+      RustCoreError,
+    );
+    await expect(
+      formatMarkdownBatch([], { signal: AbortSignal.abort(new Error("cancelled")) }),
+    ).rejects.toThrow("cancelled");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

@@ -5,6 +5,7 @@ import path from "node:path";
 import { expect, test } from "vitest";
 
 import {
+  RustCoreError,
   SchemaCastError,
   SchemaExportError,
   SchemaNameCollisionError,
@@ -12,6 +13,7 @@ import {
   exportGraphql,
   exportJsonSchema,
   exportZod,
+  type GraphqlSchemaOptions,
 } from "../src/index.js";
 import { ensureTestRustCore } from "./test-env.js";
 
@@ -68,21 +70,95 @@ test("preserves Unicode names and rejects normalized collisions", async () => {
   await expect(exportJsonSchema(collision)).rejects.toBeInstanceOf(SchemaNameCollisionError);
 });
 
-test("returns contracts, GraphQL SDL, and maps Rust schema error kinds", async () => {
+test("returns contracts, GraphQL SDL, validates options before spawn, and enforces SchemaReport invariants", async () => {
+  const { rm } = await import("node:fs/promises");
   const root = await mkdtemp(path.join(tmpdir(), "okf-contract-ts-"));
-  await writeConcept(root, "one.md", "type: Note\nrank: 1\n");
+  try {
+    await writeConcept(root, "one.md", "type: Note\nrank: 1\n");
 
-  const contracts = await compileTypeContracts(root, { inferTypes: true });
-  expect(contracts).toHaveLength(1);
-  expect(contracts[0]).toMatchObject({ concept_type: "Note" });
+    const contracts = await compileTypeContracts(root, { inferTypes: true });
+    expect(contracts).toHaveLength(1);
+    expect(contracts[0]).toMatchObject({ concept_type: "Note" });
 
-  const sdl = await exportGraphql(root, { inferTypes: true });
-  expect(sdl).toContain("type ");
+    const sdl = await exportGraphql(root, { inferTypes: true });
+    expect(sdl).toContain("type ");
 
-  await expect(
-    exportJsonSchema(root, { casts: ["invalid-cast-spec"] }),
-  ).rejects.toBeInstanceOf(SchemaCastError);
-  await expect(
-    exportGraphql(root, { refs: "embed" }),
-  ).rejects.toBeInstanceOf(SchemaExportError);
+    await expect(
+      exportJsonSchema(root, { casts: ["invalid-cast-spec"] }),
+    ).rejects.toBeInstanceOf(SchemaCastError);
+    await expect(
+      exportGraphql(root, { refs: "embed", rustCore: "/nonexistent/bin" } as unknown as GraphqlSchemaOptions),
+    ).rejects.toBeInstanceOf(SchemaExportError);
+    await expect(
+      exportJsonSchema(root, { refs: "embed", rustCore: "/nonexistent/bin" }),
+    ).rejects.toBeInstanceOf(SchemaExportError);
+
+    const badCount = path.join(root, "bad-schema-count.sh");
+    await writeFile(
+      badCount,
+      '#!/bin/sh\necho \'{"protocol":1,"result":{"root":"/tmp","total_types":2,"inferred_types":false,"casts":[],"schemas":{}}}\'\n',
+      { mode: 0o755 },
+    );
+    await expect(exportJsonSchema(root, { rustCore: badCount })).rejects.toBeInstanceOf(
+      RustCoreError,
+    );
+
+    await expect(
+      exportGraphql(root, { refs: "key", rustCore: "/nonexistent/bin" } as unknown as GraphqlSchemaOptions),
+    ).rejects.toBeInstanceOf(SchemaExportError);
+    await expect(
+      exportJsonSchema(root, { zodImport: "zod", rustCore: "/nonexistent/bin" } as unknown as Parameters<typeof exportJsonSchema>[1]),
+    ).rejects.toBeInstanceOf(SchemaExportError);
+    await expect(
+      compileTypeContracts(root, { zodImport: "zod", rustCore: "/nonexistent/bin" } as unknown as Parameters<typeof compileTypeContracts>[1]),
+    ).rejects.toBeInstanceOf(SchemaExportError);
+
+    const defsWithoutEmbed = path.join(root, "defs-without-embed.sh");
+    await writeFile(
+      defsWithoutEmbed,
+      '#!/bin/sh\necho \'{"protocol":1,"result":{"root":"/tmp","total_types":0,"inferred_types":false,"casts":[],"schemas":{},"defs":{}}}\'\n',
+      { mode: 0o755 },
+    );
+    await expect(exportJsonSchema(root, { rustCore: defsWithoutEmbed })).rejects.toBeInstanceOf(
+      RustCoreError,
+    );
+
+    const embedDir = await mkdtemp(path.join(tmpdir(), "okf-embed-ts-"));
+    try {
+      await writeConcept(embedDir, "author.md", "type: Author\nid: a1\n");
+      await writeConcept(embedDir, "book.md", "type: Book\nid: b1\nauthor_id: a1\n");
+      await writeFile(
+        path.join(embedDir, "okf.schema.sql"),
+        "CREATE TABLE Author (id VARCHAR PRIMARY KEY);\nCREATE TABLE Book (id VARCHAR PRIMARY KEY, author_id VARCHAR REFERENCES Author(id));\n",
+      );
+      const embedded = await exportJsonSchema(embedDir, {
+        relationalSchema: "okf.schema.sql",
+        refs: "embed",
+      });
+      expect(embedded.defs).toBeDefined();
+      expect(Object.keys(embedded.defs ?? {}).sort()).toEqual(["Author", "Book"]);
+      const bookJson = JSON.stringify(embedded.schemas.Book);
+      expect(bookJson).toContain("#/$defs/Author");
+    } finally {
+      await rm(embedDir, { recursive: true, force: true });
+    }
+
+    const protoSchema = path.join(root, "proto-schema.sh");
+    await writeFile(
+      protoSchema,
+      '#!/bin/sh\necho \'{"protocol":1,"result":{"root":"/tmp","total_types":1,"inferred_types":false,"casts":[],"schemas":{"__proto__":{"type":"object"}},"defs":{"__proto__":{"type":"object"}}}}\'\n',
+      { mode: 0o755 },
+    );
+    const protoReport = await exportJsonSchema(root, {
+      relationalSchema: "okf.schema.sql",
+      refs: "embed",
+      rustCore: protoSchema,
+    });
+    expect(Object.hasOwn(protoReport.schemas, "__proto__")).toBe(true);
+    expect(Object.getPrototypeOf(protoReport.schemas)).toBe(Object.prototype);
+    expect(Object.hasOwn(protoReport.defs ?? {}, "__proto__")).toBe(true);
+    expect(Object.getPrototypeOf(protoReport.defs)).toBe(Object.prototype);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

@@ -23,6 +23,7 @@ import tarfile
 import tempfile
 import zipfile
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 
 _EXECUTABLE_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
@@ -30,6 +31,8 @@ _EXECUTABLE_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     (".data/scripts/okf-parser.exe", "okf-core.exe", ("duckdb.dll",)),
 )
 _EXECUTABLE_NAMES = frozenset({"okf-core", "okf-core.exe"})
+_LIBRARY_NAMES = frozenset(lib for _suffix, _exe, libs in _EXECUTABLE_SPECS for lib in libs)
+_VALID_NPM_PAIRS = frozenset((exe, lib) for _suffix, exe, libs in _EXECUTABLE_SPECS for lib in libs)
 _NPM_BIN_PREFIX = "package/bin/"
 
 
@@ -94,11 +97,19 @@ def wheel_artifacts(wheel: Path) -> NativePayload:
                 raise ArtifactError.wheel_entries(wheel, [name for name, _, _ in matches])
             exe_member, npm_exe, allowed_libs = matches[0]
             scripts_dir = exe_member.rsplit("/", 1)[0]
-            found_libs = [lib for lib in allowed_libs if f"{scripts_dir}/{lib}" in archive_names]
+            found_libs = [
+                name.rsplit("/", 1)[1]
+                for name in archive_names
+                if any(name == f"{scripts_dir}/{lib}" for lib in _LIBRARY_NAMES)
+            ]
             if not found_libs:
                 raise ArtifactError.missing_library(wheel, allowed_libs)
-            if len(found_libs) != 1:
-                msg = f"{wheel}: expected one DuckDB library beside okf-parser, found {found_libs}"
+            if len(found_libs) != 1 or found_libs[0] not in allowed_libs:
+                expected = " or ".join(allowed_libs)
+                msg = (
+                    f"{wheel}: expected one DuckDB library ({expected}) beside okf-parser, "
+                    f"found {found_libs}"
+                )
                 raise ArtifactError(msg)
             library_name = found_libs[0]
             return NativePayload(
@@ -119,16 +130,79 @@ def wheel_payload(wheel: Path) -> tuple[bytes, bytes]:
 
 def _detect_npm_names(archive: tarfile.TarFile, tarball: Path) -> tuple[str, str]:
     member_names = {member.name for member in archive.getmembers()}
-    for _suffix, exe_name, allowed_libs in _EXECUTABLE_SPECS:
-        if f"{_NPM_BIN_PREFIX}{exe_name}" in member_names:
-            found_libs = [lib for lib in allowed_libs if f"{_NPM_BIN_PREFIX}{lib}" in member_names]
-            if len(found_libs) != 1:
-                expected = " or ".join(allowed_libs)
-                msg = f"{tarball}: expected {expected} in {_NPM_BIN_PREFIX}, found {found_libs}"
-                raise ArtifactError(msg)
-            return exe_name, found_libs[0]
-    msg = f"{tarball}: missing package/bin/okf-core or package/bin/okf-core.exe"
-    raise ArtifactError(msg)
+    matches: list[tuple[str, tuple[str, ...]]] = [
+        (exe_name, allowed_libs)
+        for _suffix, exe_name, allowed_libs in _EXECUTABLE_SPECS
+        if f"{_NPM_BIN_PREFIX}{exe_name}" in member_names
+    ]
+    if not matches:
+        msg = f"{tarball}: missing package/bin/okf-core or package/bin/okf-core.exe"
+        raise ArtifactError(msg)
+    if len(matches) != 1:
+        found = [exe_name for exe_name, _libs in matches]
+        msg = f"{tarball}: expected one executable in {_NPM_BIN_PREFIX}, found {found}"
+        raise ArtifactError(msg)
+    exe_name, allowed_libs = matches[0]
+    found_libs = [lib for lib in allowed_libs if f"{_NPM_BIN_PREFIX}{lib}" in member_names]
+    if len(found_libs) != 1:
+        expected = " or ".join(allowed_libs)
+        msg = f"{tarball}: expected {expected} in {_NPM_BIN_PREFIX}, found {found_libs}"
+        raise ArtifactError(msg)
+    return exe_name, found_libs[0]
+
+
+def _resolve_npm_pair(
+    archive: tarfile.TarFile,
+    tarball: Path,
+    executable_name: str | None,
+    library_name: str | None,
+) -> tuple[str, str]:
+    if executable_name is None or library_name is None:
+        return _detect_npm_names(archive, tarball)
+    return executable_name, library_name
+
+
+def _validate_explicit_npm_pair(executable_name: str | None, library_name: str | None) -> None:
+    if (executable_name is None) != (library_name is None):
+        msg = "executable_name and library_name must both be provided or both be omitted"
+        raise ArtifactError(msg)
+    if (
+        executable_name is not None
+        and library_name is not None
+        and (executable_name, library_name) not in _VALID_NPM_PAIRS
+    ):
+        pair = (executable_name, library_name)
+        msg = f"unsupported (executable_name, library_name) pair: {pair!r}"
+        raise ArtifactError(msg)
+
+
+def _reject_unexpected_bin_entries(
+    tarball: Path,
+    member_names: list[str],
+    exe_name: str,
+    lib_name: str,
+) -> None:
+    unexpected_executables = sorted(
+        other
+        for other in _EXECUTABLE_NAMES - {exe_name}
+        if f"{_NPM_BIN_PREFIX}{other}" in member_names
+    )
+    if unexpected_executables:
+        msg = (
+            f"{tarball}: unexpected extra executable(s) in {_NPM_BIN_PREFIX}: "
+            f"{unexpected_executables}"
+        )
+        raise ArtifactError(msg)
+    unexpected_libraries = sorted(
+        other
+        for other in _LIBRARY_NAMES - {lib_name}
+        if f"{_NPM_BIN_PREFIX}{other}" in member_names
+    )
+    if unexpected_libraries:
+        msg = (
+            f"{tarball}: unexpected extra librar(ies) in {_NPM_BIN_PREFIX}: {unexpected_libraries}"
+        )
+        raise ArtifactError(msg)
 
 
 def npm_payload(
@@ -138,18 +212,23 @@ def npm_payload(
     library_name: str | None = None,
 ) -> tuple[bytes, bytes]:
     """Return executable and DuckDB library bytes from one npm-native tarball."""
+    _validate_explicit_npm_pair(executable_name, library_name)
     try:
         with tarfile.open(tarball, mode="r:gz") as archive:
-            if executable_name is None or library_name is None:
-                detected_exe, detected_lib = _detect_npm_names(archive, tarball)
-                exe_name = executable_name or detected_exe
-                lib_name = library_name or detected_lib
-            else:
-                exe_name, lib_name = executable_name, library_name
+            members = archive.getmembers()
+            exe_name, lib_name = _resolve_npm_pair(archive, tarball, executable_name, library_name)
             exe_member = f"{_NPM_BIN_PREFIX}{exe_name}"
             lib_member = f"{_NPM_BIN_PREFIX}{lib_name}"
+            member_names = [member.name for member in members]
+            _reject_unexpected_bin_entries(tarball, member_names, exe_name, lib_name)
             payloads = []
             for name in (exe_member, lib_member):
+                count = member_names.count(name)
+                if count == 0:
+                    raise ArtifactError.npm_member(tarball, name)
+                if count != 1:
+                    msg = f"{tarball}: duplicate archive member {name} ({count} entries)"
+                    raise ArtifactError(msg)
                 member = archive.getmember(name)
                 if not member.isfile():
                     raise ArtifactError.npm_member(tarball, name)
@@ -174,52 +253,95 @@ def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+@dataclass(frozen=True)
+class _Absent:
+    pass
+
+
+@dataclass(frozen=True)
+class _BackedUp:
+    backup: Path
+
+
+type _Original = _Absent | _BackedUp
+
+
+class _SlotPhase(Enum):
+    STAGED = "staged"
+    REPLACED = "replaced"
+    ROLLED_BACK = "rolled_back"
+    ROLLBACK_FAILED = "rollback_failed"
+
+
+@dataclass
+class _TargetSlot:
+    temporary: Path
+    destination: Path
+    original: _Original | None = None
+    phase: _SlotPhase = _SlotPhase.STAGED
+
+
 def _stage_targets(
     parent: Path,
     targets: tuple[tuple[Path, bytes], ...],
     mode: int,
-    staged: list[tuple[Path, Path]],
+    slots: list[_TargetSlot],
 ) -> None:
     for path, payload in targets:
         fd, tmp_name = tempfile.mkstemp(dir=parent, prefix=f".{path.name}.tmp-")
         os.close(fd)
-        temporary = Path(tmp_name)
-        staged.append((temporary, path))
-        temporary.write_bytes(payload)
-        temporary.chmod(mode)
+        slot = _TargetSlot(temporary=Path(tmp_name), destination=path)
+        slots.append(slot)
+        slot.temporary.write_bytes(payload)
+        slot.temporary.chmod(mode)
 
 
-def _backup_targets(
-    parent: Path,
-    staged: list[tuple[Path, Path]],
-    backups: list[tuple[Path, Path | None, bool]],
-) -> None:
-    for _temporary, path in staged:
+def _backup_targets(parent: Path, slots: list[_TargetSlot]) -> None:
+    for slot in slots:
+        path = slot.destination
         if path.exists():
             fd, bak_name = tempfile.mkstemp(dir=parent, prefix=f".{path.name}.bak-")
             os.close(fd)
             backup = Path(bak_name)
-            backups.append((path, backup, False))
+            slot.original = _BackedUp(backup=backup)
             backup.write_bytes(path.read_bytes())
             backup.chmod(stat.S_IMODE(path.stat().st_mode))
         else:
-            backups.append((path, None, False))
+            slot.original = _Absent()
 
 
-def _rollback_targets(
-    backups: list[tuple[Path, Path | None, bool]], rollback_failed: set[Path]
-) -> None:
-    for path, backup, replaced in reversed(backups):
-        if not replaced:
+def _rollback_targets(slots: list[_TargetSlot]) -> None:
+    for slot in reversed(slots):
+        if slot.phase is not _SlotPhase.REPLACED:
             continue
         try:
-            if backup is not None and backup.exists():
-                backup.replace(path)
-            else:
-                path.unlink(missing_ok=True)
+            match slot.original:
+                case _BackedUp(backup=backup):
+                    if not backup.exists():
+                        slot.phase = _SlotPhase.ROLLBACK_FAILED
+                        continue
+                    backup.replace(slot.destination)
+                    slot.phase = _SlotPhase.ROLLED_BACK
+                case _Absent():
+                    slot.destination.unlink(missing_ok=True)
+                    slot.phase = _SlotPhase.ROLLED_BACK
+                case None:
+                    slot.phase = _SlotPhase.ROLLBACK_FAILED
         except OSError:
-            if backup is not None:
-                rollback_failed.add(backup)
+            slot.phase = _SlotPhase.ROLLBACK_FAILED
+
+
+def _format_rollback_failures(slots: list[_TargetSlot]) -> str:
+    failed = [
+        f"{slot.destination} (backup retained at {slot.original.backup})"
+        if isinstance(slot.original, _BackedUp)
+        else str(slot.destination)
+        for slot in slots
+        if slot.phase is _SlotPhase.ROLLBACK_FAILED
+    ]
+    if not failed:
+        return ""
+    return f"; rollback failed for: {', '.join(failed)}"
 
 
 def extract(wheel: Path, destination: Path) -> str:
@@ -232,31 +354,35 @@ def extract(wheel: Path, destination: Path) -> str:
         )
         raise ArtifactError(msg)
     mode = stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH
-    staged: list[tuple[Path, Path]] = []
-    backups: list[tuple[Path, Path | None, bool]] = []
-    rollback_failed: set[Path] = set()
+    slots: list[_TargetSlot] = []
     try:
         destination.parent.mkdir(parents=True, exist_ok=True)
         targets = (
             (destination, payload.executable),
             (destination.parent / payload.library_name, payload.library),
         )
-        _stage_targets(destination.parent, targets, mode, staged)
-        _backup_targets(destination.parent, staged, backups)
-        for index, (temporary, path) in enumerate(staged):
-            temporary.replace(path)
-            _p, backup, _replaced = backups[index]
-            backups[index] = (path, backup, True)
-    except OSError as exc:
-        _rollback_targets(backups, rollback_failed)
-        msg = f"cannot extract native artifacts into {destination.parent}: {exc}"
-        raise ArtifactError(msg) from exc
+        _stage_targets(destination.parent, targets, mode, slots)
+        _backup_targets(destination.parent, slots)
+        for slot in slots:
+            slot.temporary.replace(slot.destination)
+            slot.phase = _SlotPhase.REPLACED
+    except BaseException as exc:
+        _rollback_targets(slots)
+        detail = _format_rollback_failures(slots)
+        if isinstance(exc, OSError):
+            msg = f"cannot extract native artifacts into {destination.parent}: {exc}{detail}"
+            raise ArtifactError(msg) from exc
+        if detail:
+            exc.add_note(detail.lstrip("; "))
+        raise
     finally:
-        for temporary, _path in staged:
-            temporary.unlink(missing_ok=True)
-        for _path, backup, _replaced in backups:
-            if backup is not None and backup not in rollback_failed:
-                backup.unlink(missing_ok=True)
+        for slot in slots:
+            slot.temporary.unlink(missing_ok=True)
+            if (
+                isinstance(slot.original, _BackedUp)
+                and slot.phase is not _SlotPhase.ROLLBACK_FAILED
+            ):
+                slot.original.backup.unlink(missing_ok=True)
     return digest(payload.executable)
 
 

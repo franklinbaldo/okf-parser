@@ -1,6 +1,5 @@
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 
 import {
   DocumentParseError,
@@ -12,11 +11,19 @@ import {
 } from "./core.js";
 import type { FrontmatterValue, LoadOptions, MarkdownFacts, ParsedTextResult } from "./core.js";
 import { requireRustCore, rustMarkdownFactsBatch } from "./rust-core.js";
+import { RustCoreError, resolveRoot } from "./wire.js";
 
 const BATCH_SIZE = 256;
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
 export type IngestionCapability = "identity" | "body" | "frontmatter" | "markdown_facts" | "digests";
+
+export type DocumentClassification =
+  | "invalid"
+  | "reserved"
+  | "candidate"
+  | "untyped"
+  | `typed:${string}`;
 
 const VALID_CAPABILITIES = new Set<string>([
   "identity",
@@ -26,18 +33,33 @@ const VALID_CAPABILITIES = new Set<string>([
   "digests",
 ]);
 
-export interface DocumentEnvelope {
+export interface InvalidDocumentEnvelope {
   readonly ordinal: number;
   readonly path: string;
   readonly size: number | null;
-  readonly classification: string;
+  readonly classification: "invalid";
+  readonly error: string;
+  readonly body?: undefined;
+  readonly frontmatter?: undefined;
+  readonly facts?: undefined;
+  readonly sourceDigest?: undefined;
+  readonly parsedDigest?: undefined;
+}
+
+export interface ValidDocumentEnvelope {
+  readonly ordinal: number;
+  readonly path: string;
+  readonly size: number;
+  readonly classification: Exclude<DocumentClassification, "invalid">;
   readonly body?: string;
   readonly frontmatter?: Readonly<Record<string, FrontmatterValue>> | null;
   readonly facts?: MarkdownFacts;
   readonly sourceDigest?: string;
   readonly parsedDigest?: string | null;
-  readonly error?: string;
+  readonly error?: undefined;
 }
+
+export type DocumentEnvelope = InvalidDocumentEnvelope | ValidDocumentEnvelope;
 
 export interface IngestionOptions extends LoadOptions {
   readonly capabilities?: readonly IngestionCapability[];
@@ -63,8 +85,85 @@ type ReadOutcome =
   | { readonly ok: true; readonly filePath: string; readonly byteLength: number; readonly text: string }
   | { readonly ok: false; readonly filePath: string; readonly byteLength: number | null; readonly error: unknown };
 
+type StatOutcome =
+  | { readonly ok: true; readonly filePath: string; readonly size: number }
+  | { readonly ok: false; readonly filePath: string; readonly error: unknown };
+
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function makeInvalidEnvelope(
+  ordinal: number,
+  relative: string,
+  size: number | null,
+  error: unknown,
+): InvalidDocumentEnvelope {
+  if (!Number.isSafeInteger(ordinal) || ordinal < 0) {
+    throw new RustCoreError(`invalid DocumentEnvelope ordinal: ${String(ordinal)}`);
+  }
+  if (size !== null && (!Number.isSafeInteger(size) || size < 0)) {
+    throw new RustCoreError(`invalid DocumentEnvelope size: ${String(size)}`);
+  }
+  const message = messageOf(error);
+  if (message === "") {
+    throw new RustCoreError("invalid DocumentEnvelope requires a non-empty error message");
+  }
+  return Object.freeze({
+    ordinal,
+    path: relative,
+    size,
+    classification: "invalid",
+    error: message,
+  });
+}
+
+function makeValidEnvelope(envelope: ValidDocumentEnvelope): ValidDocumentEnvelope {
+  if (!Number.isSafeInteger(envelope.ordinal) || envelope.ordinal < 0) {
+    throw new RustCoreError(`invalid DocumentEnvelope ordinal: ${String(envelope.ordinal)}`);
+  }
+  if (!Number.isSafeInteger(envelope.size) || envelope.size < 0) {
+    throw new RustCoreError(`invalid DocumentEnvelope size: ${String(envelope.size)}`);
+  }
+  if ((envelope.sourceDigest !== undefined) !== (envelope.parsedDigest !== undefined)) {
+    throw new RustCoreError(
+      "DocumentEnvelope sourceDigest and parsedDigest must both be present or both be omitted",
+    );
+  }
+  return Object.freeze(envelope);
+}
+
+async function statBounded(
+  filePaths: readonly string[],
+  concurrency: number,
+  signal?: AbortSignal,
+): Promise<StatOutcome[]> {
+  const results = new Array<StatOutcome>(filePaths.length);
+  let next = 0;
+
+  async function worker(): Promise<void> {
+    while (next < filePaths.length) {
+      signal?.throwIfAborted();
+      const index = next;
+      next += 1;
+      const filePath = filePaths[index];
+      if (filePath === undefined) {
+        throw new RustCoreError(`missing path at batch index ${index}`);
+      }
+      try {
+        const size = (await stat(filePath)).size;
+        signal?.throwIfAborted();
+        results[index] = { ok: true, filePath, size };
+      } catch (error) {
+        if (signal?.aborted) signal.throwIfAborted();
+        results[index] = { ok: false, filePath, error };
+      }
+    }
+  }
+
+  const workers = Array.from({ length: Math.min(concurrency, filePaths.length) }, () => worker());
+  await Promise.all(workers);
+  return results;
 }
 
 async function readBounded(
@@ -81,14 +180,18 @@ async function readBounded(
       const index = next;
       next += 1;
       const filePath = filePaths[index];
-      if (filePath === undefined) continue;
+      if (filePath === undefined) {
+        throw new RustCoreError(`missing path at batch index ${index}`);
+      }
       let byteLength: number | null = null;
       try {
-        const buffer = await readFile(filePath);
+        const buffer = await readFile(filePath, signal === undefined ? undefined : { signal });
+        signal?.throwIfAborted();
         byteLength = buffer.byteLength;
         const text = utf8Decoder.decode(buffer);
         results[index] = { ok: true, filePath, byteLength, text };
       } catch (error) {
+        if (signal?.aborted) signal.throwIfAborted();
         results[index] = { ok: false, filePath, byteLength, error };
       }
     }
@@ -102,7 +205,7 @@ async function readBounded(
 function classify(
   filePath: string,
   frontmatter: Readonly<Record<string, FrontmatterValue>> | null,
-): string {
+): Exclude<DocumentClassification, "invalid" | "candidate"> {
   if (isReservedDocument(filePath)) return "reserved";
   if (frontmatter === null) return "untyped";
   const rawType = Object.hasOwn(frontmatter, "type") ? frontmatter.type : undefined;
@@ -124,7 +227,7 @@ export async function* ingestDocuments(
       );
     }
   }
-  const root = path.resolve(rootInput instanceof URL ? fileURLToPath(rootInput) : rootInput);
+  const root = resolveRoot(rootInput);
   const requested = new Set<IngestionCapability>(requestedCapabilities);
   requested.add("identity");
   const executable = requireRustCore(
@@ -137,29 +240,28 @@ export async function* ingestDocuments(
   });
 
   if (requested.size === 1) {
-    for (const [ordinal, filePath] of paths.entries()) {
-      options.signal?.throwIfAborted();
-      const relative = path.relative(root, filePath).split(path.sep).join("/");
-      let size: number | null = null;
-      let error: string | undefined;
-      try {
-        size = (await stat(filePath)).size;
-      } catch (reason) {
-        error = messageOf(reason);
+    for (let start = 0; start < paths.length; start += BATCH_SIZE) {
+      const batchPaths = paths.slice(start, start + BATCH_SIZE);
+      const stats = await statBounded(batchPaths, concurrency, options.signal);
+      for (let offset = 0; offset < stats.length; offset += 1) {
+        options.signal?.throwIfAborted();
+        const ordinal = start + offset;
+        const outcome = stats[offset];
+        if (outcome === undefined) {
+          throw new RustCoreError(`missing stat outcome for ordinal ${ordinal}`);
+        }
+        const relative = path.relative(root, outcome.filePath).split(path.sep).join("/");
+        if (!outcome.ok) {
+          yield makeInvalidEnvelope(ordinal, relative, null, outcome.error);
+        } else {
+          yield makeValidEnvelope({
+            ordinal,
+            path: relative,
+            size: outcome.size,
+            classification: isReservedDocument(outcome.filePath) ? "reserved" : "candidate",
+          });
+        }
       }
-      const classification =
-        error !== undefined
-          ? "invalid"
-          : isReservedDocument(filePath)
-            ? "reserved"
-            : "candidate";
-      yield Object.freeze({
-        ordinal,
-        path: relative,
-        size,
-        classification,
-        ...(error === undefined ? {} : { error }),
-      });
     }
     return;
   }
@@ -173,18 +275,14 @@ export async function* ingestDocuments(
     for (let offset = 0; offset < reads.length; offset += 1) {
       const ordinal = start + offset;
       const outcome = reads[offset];
-      if (outcome === undefined) continue;
+      if (outcome === undefined) {
+        throw new RustCoreError(`missing read outcome for ordinal ${ordinal}`);
+      }
       const relative = path.relative(root, outcome.filePath).split(path.sep).join("/");
       if (!outcome.ok) {
         resolved.set(
           ordinal,
-          Object.freeze({
-            ordinal,
-            path: relative,
-            size: outcome.byteLength,
-            classification: "invalid",
-            error: messageOf(outcome.error),
-          }),
+          makeInvalidEnvelope(ordinal, relative, outcome.byteLength, outcome.error),
         );
         continue;
       }
@@ -207,21 +305,22 @@ export async function* ingestDocuments(
               ...(options.signal === undefined ? {} : { signal: options.signal }),
             },
           );
+    if (parsedItems.length !== stagedReads.length) {
+      throw new RustCoreError(
+        `__parse returned ${parsedItems.length} results for ${stagedReads.length} staged documents`,
+      );
+    }
     const stagedParsed: StagedParsed[] = [];
     for (let index = 0; index < stagedReads.length; index += 1) {
       const item = stagedReads[index];
       const parsed = parsedItems[index];
-      if (item === undefined || parsed === undefined) continue;
+      if (item === undefined || parsed === undefined) {
+        throw new RustCoreError(`missing staged parse result at index ${index}`);
+      }
       if (parsed instanceof DocumentParseError) {
         resolved.set(
           item.ordinal,
-          Object.freeze({
-            ordinal: item.ordinal,
-            path: item.relative,
-            size: item.byteLength,
-            classification: "invalid",
-            error: messageOf(parsed),
-          }),
+          makeInvalidEnvelope(item.ordinal, item.relative, item.byteLength, parsed),
         );
         continue;
       }
@@ -241,20 +340,29 @@ export async function* ingestDocuments(
         executable,
         options.signal,
       );
+      if (factsList.length !== stagedParsed.length) {
+        throw new RustCoreError(
+          `__engine-facts returned ${factsList.length} results for ${stagedParsed.length} documents`,
+        );
+      }
       for (let index = 0; index < stagedParsed.length; index += 1) {
         const item = stagedParsed[index];
         const facts = factsList[index];
-        if (item !== undefined && facts !== undefined) {
-          factsByOrdinal.set(item.ordinal, facts);
+        if (item === undefined || facts === undefined) {
+          throw new RustCoreError(`missing markdown facts result at index ${index}`);
         }
+        factsByOrdinal.set(item.ordinal, facts);
       }
     }
 
     for (const item of stagedParsed) {
       const facts = factsByOrdinal.get(item.ordinal);
+      if (requested.has("markdown_facts") && facts === undefined) {
+        throw new RustCoreError(`missing markdown facts for ordinal ${item.ordinal}`);
+      }
       resolved.set(
         item.ordinal,
-        Object.freeze({
+        makeValidEnvelope({
           ordinal: item.ordinal,
           path: item.relative,
           size: item.byteLength,
@@ -273,8 +381,13 @@ export async function* ingestDocuments(
     }
 
     for (let offset = 0; offset < batchPaths.length; offset += 1) {
-      const envelope = resolved.get(start + offset);
-      if (envelope !== undefined) yield envelope;
+      options.signal?.throwIfAborted();
+      const ordinal = start + offset;
+      const envelope = resolved.get(ordinal);
+      if (envelope === undefined) {
+        throw new RustCoreError(`missing ingestion envelope for ordinal ${ordinal}`);
+      }
+      yield envelope;
     }
   }
 }

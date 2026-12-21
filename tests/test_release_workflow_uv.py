@@ -468,6 +468,7 @@ def test_wave6_workflow_state_machine_invariants() -> None:
     assert conformance.index("fetch_libduckdb.py --github-env --runtime") < conformance.index(
         "uv sync --frozen"
     )
+    assert "OKF_CORE: ${{ github.workspace }}/.venv/bin/okf-parser" in conformance
     assert "resume_run_id:" in publish
     assert "resume_missing)" in _job(publish, "publish")
     assert "install -m 600 /dev/null" in _job(publish, "publish-npm")

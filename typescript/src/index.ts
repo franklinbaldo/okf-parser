@@ -32,6 +32,7 @@ export type {
   JsonArray,
   JsonObject,
   JsonValue,
+  LinkOrigin,
   LinkRecord,
   LoadOptions,
   MarkdownFacts,
@@ -52,9 +53,12 @@ export {
 export type { GitCommitMessage, GitCommitOptions } from "./git-commit.js";
 export { ingestDocuments } from "./ingestion.js";
 export type {
+  DocumentClassification,
   DocumentEnvelope,
   IngestionCapability,
   IngestionOptions,
+  InvalidDocumentEnvelope,
+  ValidDocumentEnvelope,
 } from "./ingestion.js";
 export {
   formatMarkdown,
@@ -68,7 +72,12 @@ export type {
   SkippedDocument,
 } from "./formatting.js";
 export { mcpServerArgs, spawnMcpServer } from "./mcp.js";
-export type { McpServerOptions } from "./mcp.js";
+export type {
+  HttpMcpServerOptions,
+  McpCommonOptions,
+  McpServerOptions,
+  StdioMcpServerOptions,
+} from "./mcp.js";
 export {
   GraphqlNameCollisionError,
   ProjectionError,
@@ -82,6 +91,7 @@ export {
   exportZod,
 } from "./schema.js";
 export type {
+  GraphqlSchemaOptions,
   JsonSchema,
   RefsMode,
   SchemaOptions,

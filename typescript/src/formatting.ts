@@ -1,15 +1,15 @@
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-
 import { OkfParserError } from "./core.js";
-import { callRustProtocol } from "./rust-core.js";
+import { callRustProtocol, requireRustCore } from "./rust-core.js";
 import {
+  RustCoreError,
   expectArray,
   expectBoolean,
   expectNonNegativeInt,
   expectObject,
+  expectSingleKey,
   expectString,
   expectStringArray,
+  resolveRoot,
 } from "./wire.js";
 
 export interface FormatOptions {
@@ -48,26 +48,34 @@ export async function formatMarkdownBatch(
   documents: readonly string[],
   options: { readonly rustCore?: string; readonly signal?: AbortSignal } = {},
 ): Promise<readonly FormatTextOutcome[]> {
+  options.signal?.throwIfAborted();
+  if (documents.length === 0) {
+    if (options.rustCore !== undefined) {
+      requireRustCore({ explicit: options.rustCore });
+    }
+    return Object.freeze([]);
+  }
   const result = await callRustProtocol("__format-text", { documents }, protocolOptions(options));
   const items = expectArray(result.documents, "documents");
   if (items.length !== documents.length) {
-    throw new OkfParserError(
-      "OKF_PROTOCOL",
+    throw new RustCoreError(
       `__format-text returned ${items.length} results for ${documents.length} documents`,
     );
   }
   return Object.freeze(
     items.map((entry, index): FormatTextOutcome => {
-      const item = expectObject(entry, `documents[${index}]`);
-      if (Object.hasOwn(item, "error")) {
+      const label = `documents[${index}]`;
+      const item = expectObject(entry, label);
+      const variant = expectSingleKey(item, ["text", "error"] as const, label);
+      if (variant === "error") {
         return Object.freeze({
           kind: "skipped",
-          error: expectString(item.error, `documents[${index}].error`),
+          error: expectString(item.error, `${label}.error`),
         });
       }
       return Object.freeze({
         kind: "formatted",
-        text: expectString(item.text, `documents[${index}].text`),
+        text: expectString(item.text, `${label}.text`),
       });
     }),
   );
@@ -79,7 +87,7 @@ export async function formatMarkdown(
 ): Promise<string> {
   const [outcome] = await formatMarkdownBatch([text], options);
   if (outcome === undefined) {
-    throw new OkfParserError("OKF_PROTOCOL", "__format-text returned an empty response");
+    throw new RustCoreError("__format-text returned an empty response");
   }
   if (outcome.kind === "skipped") {
     throw new OkfParserError("OKF_FORMAT_SKIPPED", outcome.error);
@@ -91,13 +99,14 @@ export async function formatPath(
   rootInput: string | URL,
   options: FormatOptions = {},
 ): Promise<FormatReport> {
-  const root = path.resolve(rootInput instanceof URL ? fileURLToPath(rootInput) : rootInput);
+  const root = resolveRoot(rootInput);
+  const requestedWrite = options.write ?? false;
   const result = await callRustProtocol(
     "__format",
     {
       path: root,
       exclude: [...(options.exclude ?? [])],
-      write: options.write ?? false,
+      write: requestedWrite,
     },
     protocolOptions(options),
   );
@@ -116,17 +125,25 @@ export async function formatPath(
   const succeeded = expectBoolean(result.succeeded, "succeeded");
   const written = expectBoolean(result.written, "written");
 
+  if (written !== requestedWrite) {
+    throw new RustCoreError(
+      `format report written (${written}) does not match requested write (${requestedWrite})`,
+    );
+  }
+  if (changedPaths.length + skipped.length > markdownCount) {
+    throw new RustCoreError(
+      `format report changed_paths (${changedPaths.length}) + skipped (${skipped.length}) exceeds markdown_count (${markdownCount})`,
+    );
+  }
   const expectedClean = changedPaths.length === 0 && skipped.length === 0;
   if (clean !== expectedClean) {
-    throw new OkfParserError(
-      "OKF_PROTOCOL",
+    throw new RustCoreError(
       `format report clean (${clean}) contradicts changed_paths/skipped`,
     );
   }
   const expectedSucceeded = skipped.length === 0 && (written || changedPaths.length === 0);
   if (succeeded !== expectedSucceeded) {
-    throw new OkfParserError(
-      "OKF_PROTOCOL",
+    throw new RustCoreError(
       `format report succeeded (${succeeded}) contradicts skipped/written/changed_paths`,
     );
   }

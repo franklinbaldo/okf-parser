@@ -194,7 +194,7 @@ const rounds = Number(values.rounds);
 if (!Number.isSafeInteger(rounds) || rounds < 1) {
   throw new Error("--rounds must be a positive integer");
 }
-const rustCore = values["rust-core"] || undefined;
+const rustCore = values["rust-core"];
 const rustBinary = requireRustCore(rustCore === undefined ? {} : { explicit: rustCore });
 const readConcurrencies = values["read-concurrencies"]
   .split(",")

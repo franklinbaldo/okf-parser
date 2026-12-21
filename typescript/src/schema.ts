@@ -1,15 +1,14 @@
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-
 import { RelationalSchemaError, SpecTemplateError } from "./duckdb.js";
 import { callRustProtocol } from "./rust-core.js";
 import {
+  RustCoreError,
   expectArray,
   expectBoolean,
   expectNonNegativeInt,
   expectObject,
   expectString,
   expectStringArray,
+  resolveRoot,
 } from "./wire.js";
 
 export type ZodImport = "zod" | "astro";
@@ -27,6 +26,8 @@ export interface SchemaOptions {
   readonly signal?: AbortSignal;
 }
 
+export type GraphqlSchemaOptions = Omit<SchemaOptions, "relationalSchema" | "refs">;
+
 export interface ZodOptions extends SchemaOptions {
   readonly zodImport?: ZodImport;
 }
@@ -37,6 +38,7 @@ export interface SchemaReport {
   readonly inferred_types: boolean;
   readonly casts: readonly string[];
   readonly schemas: Readonly<Record<string, JsonSchema>>;
+  readonly defs?: Readonly<Record<string, JsonSchema>>;
 }
 
 export class SchemaCastError extends Error {
@@ -82,6 +84,7 @@ export class ProjectionError extends Error {
 }
 
 const SCHEMA_ERROR_MAPPERS = {
+  io: (message: string) => new SchemaExportError(message),
   schema_cast: (message: string) => new SchemaCastError(message),
   schema_export: (message: string) => new SchemaExportError(message),
   schema_name_collision: (message: string) => new SchemaNameCollisionError(message),
@@ -92,8 +95,35 @@ const SCHEMA_ERROR_MAPPERS = {
   relational_schema: (message: string) => new RelationalSchemaError(message),
 };
 
-function resolveRoot(rootInput: string | URL): string {
-  return path.resolve(rootInput instanceof URL ? fileURLToPath(rootInput) : rootInput);
+function validateSchemaOptions(
+  target: "contracts" | "json" | "zod" | "graphql",
+  options: SchemaOptions & { readonly zodImport?: ZodImport },
+): void {
+  if (target === "graphql") {
+    if (options.relationalSchema !== undefined || options.refs !== undefined) {
+      throw new SchemaExportError(
+        "GraphQL schema export does not accept a relational schema or refs",
+      );
+    }
+    if (options.zodImport !== undefined) {
+      throw new SchemaExportError("zod_import is only valid for Zod schema output");
+    }
+    return;
+  }
+  if (target !== "zod" && options.zodImport !== undefined) {
+    throw new SchemaExportError("zod_import is only valid for Zod schema output");
+  }
+  const refs = options.refs ?? "key";
+  const zodImport = options.zodImport ?? "zod";
+  if (refs !== "key" && refs !== "embed") {
+    throw new SchemaExportError(`unsupported refs mode: ${JSON.stringify(refs)}`);
+  }
+  if (zodImport !== "zod" && zodImport !== "astro") {
+    throw new SchemaExportError(`unsupported zod_import: ${JSON.stringify(zodImport)}`);
+  }
+  if (refs === "embed" && options.relationalSchema === undefined) {
+    throw new SchemaExportError("refs='embed' requires a relational schema");
+  }
 }
 
 function buildSchemaRequest(
@@ -101,6 +131,7 @@ function buildSchemaRequest(
   target: "contracts" | "json" | "zod" | "graphql",
   options: SchemaOptions & { readonly zodImport?: ZodImport },
 ): Record<string, unknown> {
+  validateSchemaOptions(target, options);
   return {
     path: resolveRoot(rootInput),
     target,
@@ -142,6 +173,8 @@ export async function exportJsonSchema(
   rootInput: string | URL,
   options: SchemaOptions = {},
 ): Promise<SchemaReport> {
+  const inferTypes = options.inferTypes ?? false;
+  const refs = options.refs ?? "key";
   const result = await callRustProtocol(
     "__schema",
     buildSchemaRequest(rootInput, "json", options),
@@ -150,15 +183,62 @@ export async function exportJsonSchema(
   const rawSchemas = expectObject(result.schemas, "schemas");
   const schemas: Record<string, JsonSchema> = {};
   for (const [key, value] of Object.entries(rawSchemas)) {
-    schemas[key] = Object.freeze({ ...expectObject(value, `schemas.${key}`) });
+    Object.defineProperty(schemas, key, {
+      value: Object.freeze({ ...expectObject(value, `schemas.${key}`) }),
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
   }
-  return Object.freeze({
+  const totalTypes = expectNonNegativeInt(result.total_types, "total_types");
+  const schemaCount = Object.keys(schemas).length;
+  if (totalTypes !== schemaCount) {
+    throw new RustCoreError(
+      `__schema report total_types (${totalTypes}) does not match schemas count (${schemaCount})`,
+    );
+  }
+  const inferredTypes = expectBoolean(result.inferred_types, "inferred_types");
+  if (inferredTypes !== inferTypes) {
+    throw new RustCoreError(
+      `__schema report inferred_types (${inferredTypes}) does not match inferTypes (${inferTypes})`,
+    );
+  }
+  const report: {
+    root: string;
+    total_types: number;
+    inferred_types: boolean;
+    casts: readonly string[];
+    schemas: Readonly<Record<string, JsonSchema>>;
+    defs?: Readonly<Record<string, JsonSchema>>;
+  } = {
     root: expectString(result.root, "root"),
-    total_types: expectNonNegativeInt(result.total_types, "total_types"),
-    inferred_types: expectBoolean(result.inferred_types, "inferred_types"),
+    total_types: totalTypes,
+    inferred_types: inferredTypes,
     casts: expectStringArray(result.casts, "casts"),
     schemas: Object.freeze(schemas),
-  });
+  };
+  if (Object.hasOwn(result, "defs")) {
+    if (refs !== "embed") {
+      throw new RustCoreError("__schema returned defs without refs='embed'");
+    }
+    const rawDefs = expectObject(result.defs, "defs");
+    const defs: Record<string, JsonSchema> = {};
+    for (const [key, value] of Object.entries(rawDefs)) {
+      Object.defineProperty(defs, key, {
+        value: Object.freeze({ ...expectObject(value, `defs.${key}`) }),
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    }
+    if (Object.keys(defs).length !== schemaCount) {
+      throw new RustCoreError(
+        `__schema report defs count (${Object.keys(defs).length}) does not match schemas count (${schemaCount})`,
+      );
+    }
+    report.defs = Object.freeze(defs);
+  }
+  return Object.freeze(report);
 }
 
 export async function exportZod(
@@ -175,7 +255,7 @@ export async function exportZod(
 
 export async function exportGraphql(
   rootInput: string | URL,
-  options: SchemaOptions = {},
+  options: GraphqlSchemaOptions = {},
 ): Promise<string> {
   const result = await callRustProtocol(
     "__schema",
