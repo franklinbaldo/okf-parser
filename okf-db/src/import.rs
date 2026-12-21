@@ -335,35 +335,41 @@ pub fn import_typed(request: &TypedImportRequest<'_>) -> Result<ImportOutcome, I
     let mut matched_existing = Vec::new();
     let mut conflicting_existing = Vec::new();
     let mut to_write: Vec<PlannedWrite> = Vec::new();
-    for (relative, row) in &plan {
+    let inspected_rows: Vec<(&str, Row<'_>, DestinationState)> = plan
+        .iter()
+        .map(|(relative, row)| {
+            let state = destinations
+                .remove(relative.as_str())
+                .expect("every planned destination was inspected once");
+            (relative.as_str(), *row, state)
+        })
+        .collect();
+    for (relative, row, state) in inspected_rows {
         let candidate = render(request.concept_type, &columns, row)?;
         let destination = request.root.join(relative);
-        let state = destinations
-            .remove(relative.as_str())
-            .unwrap_or_else(|| inspect_destination(&destination));
         match (state, request.existing) {
             (DestinationState::Absent, _) => to_write.push(PlannedWrite {
-                relative: relative.clone(),
+                relative: relative.to_owned(),
                 destination,
                 candidate,
-                backup: None,
+                disposition: WriteDisposition::CreateNew,
             }),
             (DestinationState::File { bytes, .. }, ExistingPolicy::Overwrite) => {
                 to_write.push(PlannedWrite {
-                    relative: relative.clone(),
+                    relative: relative.to_owned(),
                     destination,
                     candidate,
-                    backup: Some(bytes),
+                    disposition: WriteDisposition::Overwrite { backup: bytes },
                 });
             }
             (DestinationState::File { .. }, ExistingPolicy::Skip) => {
-                skipped_existing.push(relative.clone());
+                skipped_existing.push(relative.to_owned());
             }
             (DestinationState::File { bytes, .. }, ExistingPolicy::VerifyIdentical) => {
                 if same_document_bytes(&bytes, &candidate) {
-                    matched_existing.push(relative.clone());
+                    matched_existing.push(relative.to_owned());
                 } else {
-                    conflicting_existing.push(relative.clone());
+                    conflicting_existing.push(relative.to_owned());
                 }
             }
             (DestinationState::Symlink { target }, _) => {
@@ -411,7 +417,9 @@ pub fn import_typed(request: &TypedImportRequest<'_>) -> Result<ImportOutcome, I
             preview_token,
         });
     }
-    commit_writes(request.root, to_write, |from, to| fs::rename(from, to))?;
+    commit_writes(request.root, to_write, write_new_exclusive, |from, to| {
+        fs::rename(from, to)
+    })?;
     Ok(ImportOutcome::Written {
         created: planned,
         skipped_existing,
@@ -609,11 +617,29 @@ fn preview_token(
     format!("{:x}", Sha256::digest(payload.to_string().as_bytes()))
 }
 
+enum WriteDisposition {
+    CreateNew,
+    Overwrite { backup: Vec<u8> },
+}
+
 struct PlannedWrite {
     relative: String,
     destination: PathBuf,
     candidate: String,
-    backup: Option<Vec<u8>>,
+    disposition: WriteDisposition,
+}
+
+fn write_new_exclusive(destination: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(destination);
+        return Err(error);
+    }
+    Ok(())
 }
 
 struct StagedTemp(PathBuf);
@@ -661,7 +687,7 @@ impl Drop for StagedTemp {
 }
 
 struct RollbackGuard {
-    committed: Vec<(PathBuf, Option<Vec<u8>>)>,
+    committed: Vec<(PathBuf, WriteDisposition)>,
     created_dirs: Vec<PathBuf>,
 }
 
@@ -686,17 +712,18 @@ impl RollbackGuard {
             }
             cur = dir.parent();
         }
-        fs::create_dir_all(parent)?;
         for dir in missing.into_iter().rev() {
-            if !self.created_dirs.contains(&dir) {
-                self.created_dirs.push(dir);
+            match fs::create_dir(&dir) {
+                Ok(()) => self.created_dirs.push(dir),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => {}
+                Err(error) => return Err(error),
             }
         }
         Ok(())
     }
 
-    fn record_committed(&mut self, destination: PathBuf, backup: Option<Vec<u8>>) {
-        self.committed.push((destination, backup));
+    fn record_committed(&mut self, destination: PathBuf, disposition: WriteDisposition) {
+        self.committed.push((destination, disposition));
     }
 
     fn disarm(mut self) {
@@ -707,13 +734,13 @@ impl RollbackGuard {
 
 impl Drop for RollbackGuard {
     fn drop(&mut self) {
-        for (destination, backup) in self.committed.drain(..).rev() {
-            match backup {
-                None => {
+        for (destination, disposition) in self.committed.drain(..).rev() {
+            match disposition {
+                WriteDisposition::CreateNew => {
                     let _ = fs::remove_file(&destination);
                 }
-                Some(bytes) => {
-                    if let Ok(staged) = StagedTemp::stage(&destination, &bytes) {
+                WriteDisposition::Overwrite { backup } => {
+                    if let Ok(staged) = StagedTemp::stage(&destination, &backup) {
                         let _ = staged.commit(&destination, &|from, to| fs::rename(from, to));
                     }
                 }
@@ -725,17 +752,25 @@ impl Drop for RollbackGuard {
     }
 }
 
-struct PreparedWrite {
-    destination: PathBuf,
-    staged: StagedTemp,
-    backup: Option<Vec<u8>>,
+enum PreparedWrite {
+    CreateNew {
+        destination: PathBuf,
+        bytes: Vec<u8>,
+    },
+    Overwrite {
+        destination: PathBuf,
+        staged: StagedTemp,
+        backup: Vec<u8>,
+    },
 }
 
-/// Stage all temporary files before replacing any destination, and roll back
-/// already-written destinations on mid-loop failure.
+/// Stage overwrite temporaries before modifying any destination, create new
+/// destinations exclusively, and roll back already-written destinations and
+/// directories on mid-loop failure.
 fn commit_writes(
     root: &Path,
     writes: Vec<PlannedWrite>,
+    write_new: impl Fn(&Path, &[u8]) -> io::Result<()>,
     rename: impl Fn(&Path, &Path) -> io::Result<()>,
 ) -> Result<(), ImportError> {
     if writes.is_empty() {
@@ -751,23 +786,47 @@ fn commit_writes(
         if let Some(parent) = entry.destination.parent() {
             rollback.ensure_parent(root, parent).map_err(&failed)?;
         }
-        let staged =
-            StagedTemp::stage(&entry.destination, entry.candidate.as_bytes()).map_err(&failed)?;
-        prepared.push(PreparedWrite {
-            destination: entry.destination,
-            staged,
-            backup: entry.backup,
-        });
+        match entry.disposition {
+            WriteDisposition::CreateNew => prepared.push(PreparedWrite::CreateNew {
+                destination: entry.destination,
+                bytes: entry.candidate.into_bytes(),
+            }),
+            WriteDisposition::Overwrite { backup } => {
+                let staged = StagedTemp::stage(&entry.destination, entry.candidate.as_bytes())
+                    .map_err(&failed)?;
+                prepared.push(PreparedWrite::Overwrite {
+                    destination: entry.destination,
+                    staged,
+                    backup,
+                });
+            }
+        }
     }
     for entry in prepared {
-        let destination = entry.destination;
-        if let Err(error) = entry.staged.commit(&destination, &rename) {
-            return Err(ImportError::Write {
-                path: destination,
-                error,
-            });
+        match entry {
+            PreparedWrite::CreateNew { destination, bytes } => {
+                if let Err(error) = write_new(&destination, &bytes) {
+                    return Err(ImportError::Write {
+                        path: destination,
+                        error,
+                    });
+                }
+                rollback.record_committed(destination, WriteDisposition::CreateNew);
+            }
+            PreparedWrite::Overwrite {
+                destination,
+                staged,
+                backup,
+            } => {
+                if let Err(error) = staged.commit(&destination, &rename) {
+                    return Err(ImportError::Write {
+                        path: destination,
+                        error,
+                    });
+                }
+                rollback.record_committed(destination, WriteDisposition::Overwrite { backup });
+            }
         }
-        rollback.record_committed(destination, entry.backup);
     }
     rollback.disarm();
     Ok(())
@@ -1010,29 +1069,39 @@ mod tests {
                 relative: "customer-account/r1.md".into(),
                 destination: first_dest.clone(),
                 candidate: "new-r1".into(),
-                backup: Some(b"original-r1".to_vec()),
+                disposition: WriteDisposition::Overwrite {
+                    backup: b"original-r1".to_vec(),
+                },
             },
             PlannedWrite {
                 relative: "customer-account/r2.md".into(),
                 destination: second_dest.clone(),
                 candidate: "new-r2".into(),
-                backup: None,
+                disposition: WriteDisposition::CreateNew,
             },
             PlannedWrite {
                 relative: "customer-account/r3.md".into(),
                 destination: third_dest.clone(),
                 candidate: "new-r3".into(),
-                backup: None,
+                disposition: WriteDisposition::CreateNew,
             },
         ];
 
-        let err = commit_writes(&root, writes, |from, to| {
-            if to == third_dest {
-                Err(io::Error::other("injected failure"))
-            } else {
-                fs::rename(from, to)
-            }
-        })
+        let err = commit_writes(
+            &root,
+            writes,
+            |destination, bytes| {
+                if destination == third_dest {
+                    Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "created concurrently",
+                    ))
+                } else {
+                    write_new_exclusive(destination, bytes)
+                }
+            },
+            |from, to| fs::rename(from, to),
+        )
         .unwrap_err();
         assert!(matches!(err, ImportError::Write { .. }));
         assert_eq!(fs::read(&first_dest).unwrap(), b"original-r1");
@@ -1044,6 +1113,48 @@ mod tests {
             .filter(|name| name.ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_writes_rolls_back_created_directories_and_refuses_concurrent_file() {
+        let dir =
+            std::env::temp_dir().join(format!("okf-import-create-new-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("bundle");
+        fs::create_dir_all(&root).unwrap();
+        let nested = root.join("customer-account/sub");
+        let first_dest = nested.join("r1.md");
+        let second_dest = nested.join("r2.md");
+        let writes = vec![
+            PlannedWrite {
+                relative: "customer-account/sub/r1.md".into(),
+                destination: first_dest.clone(),
+                candidate: "new-r1".into(),
+                disposition: WriteDisposition::CreateNew,
+            },
+            PlannedWrite {
+                relative: "customer-account/sub/r2.md".into(),
+                destination: second_dest.clone(),
+                candidate: "new-r2".into(),
+                disposition: WriteDisposition::CreateNew,
+            },
+        ];
+        let err = commit_writes(
+            &root,
+            writes,
+            |destination, bytes| {
+                if destination == second_dest {
+                    fs::write(destination, b"concurrent-winner")?;
+                }
+                write_new_exclusive(destination, bytes)
+            },
+            |from, to| fs::rename(from, to),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ImportError::Write { .. }));
+        assert!(!first_dest.exists());
+        assert_eq!(fs::read(&second_dest).unwrap(), b"concurrent-winner");
         let _ = fs::remove_dir_all(&dir);
     }
 }

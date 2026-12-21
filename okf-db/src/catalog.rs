@@ -23,21 +23,44 @@ pub enum TypeFamily {
     Unsupported,
 }
 
+/// Paired decimal precision and scale reported by DuckDB or parsed from type SQL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecimalParams {
+    pub precision: u32,
+    pub scale: u32,
+}
+
+/// How an authored value is carried into DuckDB before casting into its declared column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawCarrier {
+    ScalarText,
+    FlatListJson,
+    StructuredJson,
+}
+
+/// Whether a catalog entry in `information_schema.tables` is a base table or a view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemaRelationKind {
+    Table,
+    View,
+}
+
+/// One table or view present inside a [`Schema`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaRelation {
+    pub name: String,
+    pub kind: SchemaRelationKind,
+}
+
 /// A scalar catalog type with typed integer width/signedness and decimal
 /// parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScalarType {
     String,
     Boolean,
-    Integer {
-        signed: bool,
-        bits: u8,
-    },
+    Integer { signed: bool, bits: u8 },
     Float,
-    Decimal {
-        precision: Option<u32>,
-        scale: Option<u32>,
-    },
+    Decimal(Option<DecimalParams>),
     Date,
     Timestamp,
     Timestamptz,
@@ -52,7 +75,7 @@ impl ScalarType {
             Self::Boolean => TypeFamily::Boolean,
             Self::Integer { .. } => TypeFamily::Integer,
             Self::Float => TypeFamily::Float,
-            Self::Decimal { .. } => TypeFamily::Decimal,
+            Self::Decimal(_) => TypeFamily::Decimal,
             Self::Date => TypeFamily::Date,
             Self::Timestamp => TypeFamily::Timestamp,
             Self::Timestamptz => TypeFamily::Timestamptz,
@@ -156,26 +179,24 @@ fn scalar_type(key: &str) -> ScalarType {
 }
 
 /// `DECIMAL(p,s)` or `DECIMAL(p)` spelled out in a type name.
-fn decimal_parameters(key: &str) -> (Option<u32>, Option<u32>) {
-    let Some(rest) = key.strip_prefix("DECIMAL") else {
-        return (None, None);
-    };
-    let Some(inner) = rest
+fn decimal_parameters(key: &str) -> Option<DecimalParams> {
+    let rest = key.strip_prefix("DECIMAL")?;
+    let inner = rest
         .trim_start()
         .strip_prefix('(')
-        .and_then(|rest| rest.strip_suffix(')'))
-    else {
-        return (None, None);
-    };
+        .and_then(|rest| rest.strip_suffix(')'))?;
     if let Some((precision, scale)) = inner.split_once(',') {
         match (precision.trim().parse().ok(), scale.trim().parse().ok()) {
-            (Some(p), Some(s)) => (Some(p), Some(s)),
-            _ => (None, None),
+            (Some(precision), Some(scale)) => Some(DecimalParams { precision, scale }),
+            _ => None,
         }
-    } else if let Ok(p) = inner.trim().parse() {
-        (Some(p), Some(0))
+    } else if let Ok(precision) = inner.trim().parse() {
+        Some(DecimalParams {
+            precision,
+            scale: 0,
+        })
     } else {
-        (None, None)
+        None
     }
 }
 
@@ -187,7 +208,7 @@ fn is_decimal_spelling(key: &str) -> bool {
 
 impl LogicalType {
     /// Classify a normalized catalog type; the catalog's own precision and
-    /// scale win over the ones spelled in the name.
+    /// scale win as a unit over the ones spelled in the name.
     pub fn from_catalog(data_type: &str, precision: Option<u32>, scale: Option<u32>) -> Self {
         let sql = data_type.split_whitespace().collect::<Vec<_>>().join(" ");
         let key = sql.to_uppercase();
@@ -196,13 +217,13 @@ impl LogicalType {
             return Self { sql, kind };
         }
         if is_decimal_spelling(&key) {
-            let (parsed_precision, parsed_scale) = decimal_parameters(&key);
+            let params = match (precision, scale) {
+                (Some(precision), Some(scale)) => Some(DecimalParams { precision, scale }),
+                _ => decimal_parameters(&key),
+            };
             return Self {
                 sql,
-                kind: LogicalKind::Scalar(ScalarType::Decimal {
-                    precision: precision.or(parsed_precision),
-                    scale: scale.or(parsed_scale),
-                }),
+                kind: LogicalKind::Scalar(ScalarType::Decimal(params)),
             };
         }
         Self {
@@ -220,14 +241,14 @@ impl LogicalType {
 
     pub fn precision(&self) -> Option<u32> {
         match &self.kind {
-            LogicalKind::Scalar(ScalarType::Decimal { precision, .. }) => *precision,
+            LogicalKind::Scalar(ScalarType::Decimal(Some(params))) => Some(params.precision),
             _ => None,
         }
     }
 
     pub fn scale(&self) -> Option<u32> {
         match &self.kind {
-            LogicalKind::Scalar(ScalarType::Decimal { scale, .. }) => *scale,
+            LogicalKind::Scalar(ScalarType::Decimal(Some(params))) => Some(params.scale),
             _ => None,
         }
     }
@@ -243,12 +264,40 @@ impl LogicalType {
         matches!(self.kind, LogicalKind::List(_))
     }
 
+    /// Whether this type is a single-level list whose element is a scalar type.
+    pub fn is_flat_list(&self) -> bool {
+        matches!(&self.kind, LogicalKind::List(inner) if matches!(inner.kind, LogicalKind::Scalar(_)))
+    }
+
+    /// How authored frontmatter values are serialized into this type's raw carrier column.
+    pub fn raw_carrier(&self) -> RawCarrier {
+        match &self.kind {
+            LogicalKind::List(inner) if matches!(inner.kind, LogicalKind::Scalar(scalar) if !matches!(scalar, ScalarType::Unsupported)) => {
+                RawCarrier::FlatListJson
+            }
+            LogicalKind::List(_) => RawCarrier::StructuredJson,
+            LogicalKind::Scalar(ScalarType::Unsupported) => {
+                let upper = self.sql.to_ascii_uppercase();
+                if upper == "JSON"
+                    || upper.starts_with("STRUCT(")
+                    || upper.starts_with("MAP(")
+                    || upper.starts_with("UNION(")
+                    || upper.ends_with(']')
+                {
+                    RawCarrier::StructuredJson
+                } else {
+                    RawCarrier::ScalarText
+                }
+            }
+            LogicalKind::Scalar(_) => RawCarrier::ScalarText,
+        }
+    }
+
     /// The raw column that carries authored text losslessly beside this type.
     pub fn raw_sql_type(&self) -> &'static str {
-        if self.is_list() {
-            "VARCHAR[]"
-        } else {
-            "VARCHAR"
+        match self.raw_carrier() {
+            RawCarrier::FlatListJson => "VARCHAR[]",
+            RawCarrier::ScalarText | RawCarrier::StructuredJson => "VARCHAR",
         }
     }
 }
@@ -289,15 +338,37 @@ impl Schema {
         format!("{}.{}", self.sql(), quote_ident(table))
     }
 
-    /// The names of its tables, sorted.
-    pub fn tables(&self, connection: &duckdb::Connection) -> duckdb::Result<Vec<String>> {
+    /// Tables and views in this schema, matched ASCII case-insensitively.
+    pub fn relations(
+        &self,
+        connection: &duckdb::Connection,
+    ) -> duckdb::Result<Vec<SchemaRelation>> {
         let mut statement = connection.prepare(
-            "SELECT table_name FROM information_schema.tables \
-             WHERE table_catalog = ? AND table_schema = ? ORDER BY table_name",
+            "SELECT table_name, table_type FROM information_schema.tables \
+             WHERE lower(table_catalog) = lower(?) AND lower(table_schema) = lower(?) \
+             ORDER BY table_name",
         )?;
         statement
-            .query_map([&self.catalog, &self.name], |row| row.get(0))?
+            .query_map([&self.catalog, &self.name], |row| {
+                let name: String = row.get(0)?;
+                let table_type: String = row.get(1)?;
+                let kind = if table_type.eq_ignore_ascii_case("VIEW") {
+                    SchemaRelationKind::View
+                } else {
+                    SchemaRelationKind::Table
+                };
+                Ok(SchemaRelation { name, kind })
+            })?
             .collect()
+    }
+
+    /// The names of its tables and views, sorted.
+    pub fn tables(&self, connection: &duckdb::Connection) -> duckdb::Result<Vec<String>> {
+        Ok(self
+            .relations(connection)?
+            .into_iter()
+            .map(|relation| relation.name)
+            .collect())
     }
 }
 
@@ -329,6 +400,11 @@ mod tests {
         );
         let catalog = LogicalType::from_catalog("DECIMAL(18,3)", Some(9), Some(2));
         assert_eq!((catalog.precision(), catalog.scale()), (Some(9), Some(2)));
+        let partial_catalog = LogicalType::from_catalog("DECIMAL(18,3)", Some(9), None);
+        assert_eq!(
+            (partial_catalog.precision(), partial_catalog.scale()),
+            (Some(18), Some(3))
+        );
         let bare = LogicalType::from_catalog("DECIMAL", Some(18), Some(3));
         assert_eq!(
             (bare.family(), bare.precision(), bare.scale()),
@@ -345,19 +421,47 @@ mod tests {
         );
         let odd = LogicalType::from_catalog("STRUCT(a  INTEGER)", None, None);
         assert_eq!(
-            (odd.sql.as_str(), odd.family()),
-            ("STRUCT(a INTEGER)", TypeFamily::Unsupported)
+            (odd.sql.as_str(), odd.family(), odd.raw_carrier()),
+            (
+                "STRUCT(a INTEGER)",
+                TypeFamily::Unsupported,
+                RawCarrier::StructuredJson
+            )
+        );
+        assert_eq!(
+            LogicalType::from_catalog("JSON", None, None).raw_carrier(),
+            RawCarrier::StructuredJson
+        );
+        assert_eq!(
+            LogicalType::from_catalog("TIME", None, None).raw_carrier(),
+            RawCarrier::ScalarText
+        );
+        assert_eq!(
+            LogicalType::from_catalog("INTEGER[2]", None, None).raw_carrier(),
+            RawCarrier::StructuredJson
         );
     }
 
     #[test]
-    fn lists_recurse_and_carry_a_list_raw_column() {
+    fn lists_recurse_and_distinguish_flat_from_nested_carriers() {
+        let flat = LogicalType::from_catalog("DATE[]", None, None);
+        assert!(flat.is_flat_list());
+        assert_eq!(flat.raw_carrier(), RawCarrier::FlatListJson);
+        assert_eq!(flat.raw_sql_type(), "VARCHAR[]");
+
+        let json_list = LogicalType::from_catalog("JSON[]", None, None);
+        assert!(json_list.is_flat_list());
+        assert_eq!(json_list.raw_carrier(), RawCarrier::StructuredJson);
+        assert_eq!(json_list.raw_sql_type(), "VARCHAR");
+
         let list = LogicalType::from_catalog("DATE[][]", None, None);
         assert_eq!(list.family(), TypeFamily::List);
+        assert!(!list.is_flat_list());
+        assert_eq!(list.raw_carrier(), RawCarrier::StructuredJson);
+        assert_eq!(list.raw_sql_type(), "VARCHAR");
         let inner = list.element().unwrap();
         assert_eq!(inner.family(), TypeFamily::List);
         assert_eq!(inner.element().unwrap().family(), TypeFamily::Date);
-        assert_eq!(list.raw_sql_type(), "VARCHAR[]");
         assert_eq!(
             LogicalType::from_catalog("timestamp with time zone", None, None).family(),
             TypeFamily::Timestamptz

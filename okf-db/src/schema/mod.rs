@@ -21,15 +21,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 pub use contract::{
-    CastKind, Contract, Field, ForeignKeyMeta, Node, Reference, ScalarNode, TypeSource,
-    classify_lexemes, model_name, py_repr,
+    CastKind, Contract, DeclaredList, DeclaredScalar, Field, ForeignKeyMeta, Node, Reference,
+    ScalarNode, TypeSource, classify_lexemes, model_name, py_repr,
 };
 pub use graphql::{GraphqlSdl, render_graphql};
 pub use json::render_json_schema;
 pub use relations::PROJECTION_TYPE;
 pub use zod::{ZodImport, render_zod};
 
-use crate::declared::{DeclaredSchemaError, declared_schema_relative_path, parse_declared_schema};
+use crate::declared::{
+    DeclaredSchemaError, declared_schema_relative_path, discover_declared_schemas,
+};
 use crate::relational::{RelationalSchemaError, load_relational_schema};
 
 /// How a declared foreign key appears in flat exports.
@@ -217,41 +219,24 @@ fn declared_types(
     concept_types: &[&str],
     template: SpecTemplate<'_>,
 ) -> Result<DeclaredTypes, SchemaError> {
-    let mut owners: BTreeMap<String, Vec<&str>> = BTreeMap::new();
-    for concept_type in concept_types {
-        if let Some(relative) = declared_schema_relative_path(template, concept_type) {
-            owners.entry(relative).or_default().push(concept_type);
-        }
-    }
+    let schemas = discover_declared_schemas(root, concept_types.iter().copied(), template)
+        .map_err(|error| match error {
+            DeclaredSchemaError::PathCollision { path, mut types } => {
+                types.sort();
+                let names: Vec<String> = types.iter().map(|t| py_repr(t)).collect();
+                SchemaError::Export(format!(
+                    "declared schema path collision at {}: {}",
+                    py_repr(&path),
+                    names.join(", ")
+                ))
+            }
+            other => SchemaError::Export(format!("invalid declared schema: {other}")),
+        })?;
     let mut declared = BTreeMap::new();
-    for (relative, types) in owners {
-        let path = root.join(&relative);
-        if !path.is_file() {
-            continue;
-        }
-        if types.len() > 1 {
-            let mut names: Vec<String> = types.iter().map(|t| py_repr(t)).collect();
-            names.sort();
-            return Err(SchemaError::Export(format!(
-                "declared schema path collision at {}: {}",
-                py_repr(&relative),
-                names.join(", ")
-            )));
-        }
-        let concept_type = types[0];
-        let failed = |error: &dyn fmt::Display| {
-            SchemaError::Export(format!(
-                "invalid declared schema for {} at {}: {error}",
-                py_repr(concept_type),
-                py_repr(&relative)
-            ))
-        };
-        let sql = std::fs::read_to_string(&path).map_err(|error| failed(&error))?;
-        let schema = parse_declared_schema(&sql, concept_type)
-            .map_err(|error: DeclaredSchemaError| failed(&error))?;
+    for (concept_type, schema) in schemas {
         if !schema.columns.is_empty() {
             declared.insert(
-                concept_type.to_owned(),
+                concept_type,
                 schema
                     .columns
                     .into_iter()
@@ -356,10 +341,12 @@ pub fn build_contracts(root: &Path, options: &SchemaOptions) -> Result<Vec<Contr
         &relational.foreign_keys,
         &concept_types,
     )?;
-    let keyed = relations::apply_references(&contracts, &relational.foreign_keys, false)?;
+    let keyed = relations::apply_references(&contracts, &relational.foreign_keys, RefsMode::Key)?;
     let mut flat = match refs {
         RefsMode::Key => keyed.clone(),
-        RefsMode::Embed => relations::apply_references(&contracts, &relational.foreign_keys, true)?,
+        RefsMode::Embed => {
+            relations::apply_references(&contracts, &relational.foreign_keys, RefsMode::Embed)?
+        }
     };
     flat.extend(relations::compile_projections(&projections, &keyed)?);
     Ok(flat)

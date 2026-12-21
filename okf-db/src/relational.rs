@@ -112,19 +112,17 @@ pub fn parse_relational_schema(sql_text: &str) -> Result<RelationalSchema, Relat
     connection
         .execute_batch(sql_text)
         .map_err(RelationalSchemaError::Script)?;
-    let tables: HashSet<String> = connection
-        .prepare("SELECT table_name FROM duckdb_tables() WHERE NOT temporary")
-        .and_then(|mut statement| {
-            statement
-                .query_map([], |row| row.get(0))?
-                .collect::<Result<_, _>>()
-        })
-        .map_err(RelationalSchemaError::Catalog)?;
     let rows = connection
         .prepare(
-            "SELECT table_name, constraint_type, constraint_column_names, constraint_name, \
-             referenced_table, referenced_column_names \
-             FROM duckdb_constraints() ORDER BY table_name, constraint_index",
+            "SELECT c.table_name, c.constraint_type, c.constraint_column_names, c.constraint_name, \
+             c.referenced_table, c.referenced_column_names \
+             FROM duckdb_constraints() c \
+             JOIN duckdb_tables() t \
+               ON c.database_oid = t.database_oid \
+              AND c.schema_oid = t.schema_oid \
+              AND c.table_oid = t.table_oid \
+             WHERE NOT t.temporary \
+             ORDER BY c.table_name, c.constraint_index",
         )
         .and_then(|mut statement| {
             statement
@@ -143,9 +141,6 @@ pub fn parse_relational_schema(sql_text: &str) -> Result<RelationalSchema, Relat
         .map_err(RelationalSchemaError::Catalog)?;
     let mut schema = RelationalSchema::default();
     for row in rows {
-        if !tables.contains(&row.table) {
-            continue;
-        }
         let name = row.name.filter(|name| !name.is_empty()).unwrap_or_else(|| {
             format!(
                 "{}_{}",
@@ -155,18 +150,29 @@ pub fn parse_relational_schema(sql_text: &str) -> Result<RelationalSchema, Relat
         });
         let columns = row.columns.unwrap_or_default();
         match row.kind.as_str() {
-            "PRIMARY KEY" | "UNIQUE" => schema.keys.push(KeyConstraint {
-                primary: row.kind == "PRIMARY KEY",
-                table: row.table,
-                columns,
-                name,
-            }),
+            "PRIMARY KEY" | "UNIQUE" => {
+                if columns.is_empty() {
+                    return Err(RelationalSchemaError::IncompleteForeignKey { name });
+                }
+                schema.keys.push(KeyConstraint {
+                    primary: row.kind == "PRIMARY KEY",
+                    table: row.table,
+                    columns,
+                    name,
+                });
+            }
             "FOREIGN KEY" => {
                 let (Some(referenced_table), Some(referenced_columns)) =
                     (row.referenced_table, row.referenced_columns)
                 else {
                     return Err(RelationalSchemaError::IncompleteForeignKey { name });
                 };
+                if columns.is_empty()
+                    || referenced_columns.is_empty()
+                    || columns.len() != referenced_columns.len()
+                {
+                    return Err(RelationalSchemaError::IncompleteForeignKey { name });
+                }
                 schema.foreign_keys.push(ForeignKeyConstraint {
                     table: row.table,
                     columns,
@@ -224,7 +230,7 @@ enum Cell {
 }
 
 struct Checker<'a> {
-    concepts: BTreeMap<&'a str, Vec<Concept<'a>>>,
+    concepts: BTreeMap<String, Vec<Concept<'a>>>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -237,14 +243,14 @@ enum KeyValue {
 
 impl<'a> Checker<'a> {
     fn new(data: &'a BundleData) -> Self {
-        let mut concepts: BTreeMap<&str, Vec<Concept<'_>>> = BTreeMap::new();
+        let mut concepts: BTreeMap<String, Vec<Concept<'_>>> = BTreeMap::new();
         for record in &data.concepts {
             let Ok(Value::Object(frontmatter)) = serde_json::from_str(&record.frontmatter_json)
             else {
                 continue;
             };
             concepts
-                .entry(record.concept_type.as_str())
+                .entry(identifier_key(&record.concept_type))
                 .or_default()
                 .push(Concept {
                     path: &record.path,
@@ -258,7 +264,9 @@ impl<'a> Checker<'a> {
     }
 
     fn of_type(&self, table: &str) -> &[Concept<'a>] {
-        self.concepts.get(table).map_or(&[], Vec::as_slice)
+        self.concepts
+            .get(&identifier_key(table))
+            .map_or(&[], Vec::as_slice)
     }
 
     /// Evaluate all columns of `columns` in `concept`, collecting `OKF020`
@@ -583,5 +591,27 @@ mod tests {
         let found = messages(&data);
         assert!(found.iter().any(|(code, _, message)| *code == Code::Okf020
             && message.contains("`ISBN` and `isbn` are the same DuckDB identifier")));
+    }
+
+    #[test]
+    fn temp_table_constraints_do_not_leak_and_types_match_case_insensitively() {
+        let schema = parse_relational_schema(
+            "CREATE TABLE book (isbn VARCHAR PRIMARY KEY);\n\
+             CREATE TEMP TABLE book (other VARCHAR PRIMARY KEY);",
+        )
+        .unwrap();
+        assert_eq!(schema.keys.len(), 1);
+        assert_eq!(schema.keys[0].columns, ["isbn"]);
+
+        let data = bundle(vec![
+            concept("a.md", "Book", serde_json::json!({"isbn": "1"})),
+            concept("b.md", "Book", serde_json::json!({"isbn": "1"})),
+        ]);
+        let found = validate_relations(&data, &schema);
+        assert!(
+            found
+                .iter()
+                .any(|d| d.code == Code::Okf021 && d.path == "b.md")
+        );
     }
 }

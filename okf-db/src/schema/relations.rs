@@ -10,10 +10,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
 
-use super::SchemaError;
 use super::contract::{
     Contract, Field, ForeignKeyMeta, Node, Reference, py_repr, unique_model_names,
 };
+use super::{RefsMode, SchemaError};
+use crate::catalog::identifier_key;
 use crate::relational::ForeignKeyConstraint;
 
 /// The authored `type` of a projection document.
@@ -28,9 +29,9 @@ fn reference_error(message: String) -> SchemaError {
 pub fn apply_references(
     contracts: &[Contract],
     foreign_keys: &[ForeignKeyConstraint],
-    embed: bool,
+    refs: RefsMode,
 ) -> Result<Vec<Contract>, SchemaError> {
-    if embed {
+    if refs == RefsMode::Embed {
         let composite: Vec<String> = foreign_keys
             .iter()
             .filter(|key| key.columns.len() > 1)
@@ -45,17 +46,29 @@ pub fn apply_references(
             )));
         }
     }
-    let mut by_table: BTreeMap<&str, Vec<&ForeignKeyConstraint>> = BTreeMap::new();
+    let canonical_types: BTreeMap<String, &str> = contracts
+        .iter()
+        .map(|contract| {
+            (
+                identifier_key(&contract.concept_type),
+                contract.concept_type.as_str(),
+            )
+        })
+        .collect();
+    let mut by_table: BTreeMap<String, Vec<&ForeignKeyConstraint>> = BTreeMap::new();
     let mut sorted: Vec<&ForeignKeyConstraint> = foreign_keys.iter().collect();
     sorted.sort_by(|a, b| (&a.table, &a.name).cmp(&(&b.table, &b.name)));
     for key in sorted {
-        by_table.entry(key.table.as_str()).or_default().push(key);
+        by_table
+            .entry(identifier_key(&key.table))
+            .or_default()
+            .push(key);
     }
     contracts
         .iter()
         .map(
-            |contract| match by_table.get(contract.concept_type.as_str()) {
-                Some(keys) => referenced(contract, keys, embed),
+            |contract| match by_table.get(&identifier_key(&contract.concept_type)) {
+                Some(keys) => referenced(contract, keys, refs, &canonical_types),
                 None => Ok(contract.clone()),
             },
         )
@@ -65,12 +78,16 @@ pub fn apply_references(
 fn referenced(
     contract: &Contract,
     foreign_keys: &[&ForeignKeyConstraint],
-    embed: bool,
+    refs: RefsMode,
+    canonical_types: &BTreeMap<String, &str>,
 ) -> Result<Contract, SchemaError> {
-    let mut positions: BTreeMap<&str, (&ForeignKeyConstraint, usize)> = BTreeMap::new();
+    let mut positions: BTreeMap<String, (&ForeignKeyConstraint, usize)> = BTreeMap::new();
     for key in foreign_keys {
         for (position, column) in key.columns.iter().enumerate() {
-            if positions.insert(column.as_str(), (key, position)).is_some() {
+            if positions
+                .insert(identifier_key(column), (key, position))
+                .is_some()
+            {
                 return Err(reference_error(format!(
                     "{}.{} participates in more than one declared foreign key; a column can carry \
                      only one reference",
@@ -79,11 +96,15 @@ fn referenced(
             }
         }
     }
-    let present: BTreeSet<&str> = contract.fields.iter().map(|f| f.name.as_str()).collect();
+    let present: BTreeSet<String> = contract
+        .fields
+        .iter()
+        .map(|f| identifier_key(&f.name))
+        .collect();
     let missing: Vec<String> = positions
-        .keys()
-        .filter(|column| !present.contains(*column))
-        .map(|column| format!("{}.{column}", contract.concept_type))
+        .iter()
+        .filter(|(column_key, _)| !present.contains(*column_key))
+        .map(|(_, (key, pos))| format!("{}.{}", contract.concept_type, key.columns[*pos]))
         .collect();
     if !missing.is_empty() {
         return Err(reference_error(format!(
@@ -92,26 +113,40 @@ fn referenced(
             missing.join(", ")
         )));
     }
+    if refs == RefsMode::Embed {
+        for key in foreign_keys {
+            if !canonical_types.contains_key(&identifier_key(&key.referenced_table)) {
+                return Err(reference_error(format!(
+                    "cannot embed reference from `{}` to `{}`: target concept type has no contract",
+                    contract.concept_type, key.referenced_table
+                )));
+            }
+        }
+    }
     let mut fields = Vec::with_capacity(contract.fields.len());
     for field in &contract.fields {
-        let Some((key, position)) = positions.get(field.name.as_str()) else {
+        let Some((key, position)) = positions.get(&identifier_key(&field.name)) else {
             fields.push(field.clone());
             continue;
         };
+        let target_type = canonical_types
+            .get(&identifier_key(&key.referenced_table))
+            .copied()
+            .unwrap_or(key.referenced_table.as_str())
+            .to_owned();
         let meta = ForeignKeyMeta {
-            concept_type: key.referenced_table.clone(),
+            concept_type: target_type,
             columns: key.columns.clone(),
             referenced_columns: key.referenced_columns.clone(),
         };
         fields.push(Field {
-            value: Node::Ref(if embed {
-                Reference::Embedded { meta }
-            } else {
-                Reference::Keyed {
+            value: Node::Ref(match refs {
+                RefsMode::Embed => Reference::Embedded { meta },
+                RefsMode::Key => Reference::Keyed {
                     meta,
                     position: *position,
                     value: Box::new(field.value.clone()),
-                }
+                },
             }),
             ..field.clone()
         });
@@ -189,6 +224,7 @@ fn member(
     name: &str,
     root: &str,
     foreign_keys: &[ForeignKeyConstraint],
+    types_by_key: &BTreeMap<String, &str>,
 ) -> Result<Member, SchemaError> {
     let unrecognized: Vec<&str> = entry
         .keys()
@@ -228,9 +264,14 @@ fn member(
                 py_repr(relation)
             ))
         })?;
+    let from_key = identifier_key(from_type);
+    let column_key = identifier_key(column);
     let matches: Vec<&ForeignKeyConstraint> = foreign_keys
         .iter()
-        .filter(|key| key.table == from_type && key.columns.iter().any(|c| c == column))
+        .filter(|key| {
+            identifier_key(&key.table) == from_key
+                && key.columns.iter().any(|c| identifier_key(c) == column_key)
+        })
         .collect();
     let key = match matches.as_slice() {
         [] => {
@@ -278,12 +319,15 @@ fn member(
             )));
         }
     };
+    let root_key = identifier_key(root);
+    let key_table_matches = identifier_key(&key.table) == root_key;
+    let key_ref_matches = identifier_key(&key.referenced_table) == root_key;
     // RFC 0007 defaults N:1 by key ownership (a key on the root, including a
     // self-reference, is ToOne; a key pointing at the root is ToMany). An
     // explicit `direction` overrides that default for incoming self-references.
     let direction = match explicit_direction {
         Some(RelationDirection::ToOne) => {
-            if key.table != root {
+            if !key_table_matches {
                 return Err(projection_error(format!(
                     "projection {}: {} connects {} to {}, so direction cannot be outgoing from \
                      {root}",
@@ -296,7 +340,7 @@ fn member(
             RelationDirection::ToOne
         }
         Some(RelationDirection::ToMany) => {
-            if key.referenced_table != root {
+            if !key_ref_matches {
                 return Err(projection_error(format!(
                     "projection {}: {} connects {} to {}, so direction cannot be incoming to \
                      {root}",
@@ -309,9 +353,9 @@ fn member(
             RelationDirection::ToMany
         }
         None => {
-            if key.table == root {
+            if key_table_matches {
                 RelationDirection::ToOne
-            } else if key.referenced_table == root {
+            } else if key_ref_matches {
                 RelationDirection::ToMany
             } else {
                 return Err(projection_error(format!(
@@ -324,6 +368,20 @@ fn member(
             }
         }
     };
+    let raw_target = match direction {
+        RelationDirection::ToOne => key.referenced_table.as_str(),
+        RelationDirection::ToMany => key.table.as_str(),
+    };
+    let canonical_target = types_by_key
+        .get(&identifier_key(raw_target))
+        .copied()
+        .ok_or_else(|| {
+            projection_error(format!(
+                "projection {}: target concept type {} has no contract",
+                py_repr(name),
+                py_repr(raw_target)
+            ))
+        })?;
     let optional = match entry.get("optional") {
         None => false,
         Some(Value::Bool(flag)) => *flag,
@@ -340,10 +398,7 @@ fn member(
     };
     Ok(Member {
         alias: alias.to_owned(),
-        concept_type: match direction {
-            RelationDirection::ToOne => key.referenced_table.clone(),
-            RelationDirection::ToMany => key.table.clone(),
-        },
+        concept_type: canonical_target.to_owned(),
         columns: key.columns.clone(),
         referenced_columns: key.referenced_columns.clone(),
         direction,
@@ -354,14 +409,14 @@ fn member(
 fn projection(
     document: &Map<String, Value>,
     foreign_keys: &[ForeignKeyConstraint],
-    concept_types: &[&str],
+    types_by_key: &BTreeMap<String, &str>,
 ) -> Result<Projection, SchemaError> {
     let name = text(
         document,
         "name",
         "projection document has no name".to_owned(),
     )?;
-    if concept_types.contains(&name) {
+    if types_by_key.contains_key(&identifier_key(name)) {
         return Err(projection_error(format!(
             "projection name {0} collides with concept type {0}; a projection is not a concept type",
             py_repr(name)
@@ -372,13 +427,13 @@ fn projection(
         "root",
         format!("projection {} has no root", py_repr(name)),
     )?;
-    if !concept_types.contains(&root) {
+    let Some(&canonical_root) = types_by_key.get(&identifier_key(root)) else {
         return Err(projection_error(format!(
             "projection {}: root {} is an unknown concept type",
             py_repr(name),
             py_repr(root)
         )));
-    }
+    };
     let entries: Vec<&Map<String, Value>> = match document.get("include") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(items)) => items
@@ -402,7 +457,7 @@ fn projection(
     };
     let members = entries
         .into_iter()
-        .map(|entry| member(entry, name, root, foreign_keys))
+        .map(|entry| member(entry, name, canonical_root, foreign_keys, types_by_key))
         .collect::<Result<Vec<_>, _>>()?;
     let mut seen = BTreeSet::new();
     for member in &members {
@@ -416,7 +471,7 @@ fn projection(
     }
     Ok(Projection {
         name: name.to_owned(),
-        root: root.to_owned(),
+        root: canonical_root.to_owned(),
         members,
     })
 }
@@ -427,9 +482,13 @@ pub fn parse_projections(
     foreign_keys: &[ForeignKeyConstraint],
     concept_types: &[&str],
 ) -> Result<Vec<Projection>, SchemaError> {
+    let types_by_key: BTreeMap<String, &str> = concept_types
+        .iter()
+        .map(|&name| (identifier_key(name), name))
+        .collect();
     let mut projections = documents
         .iter()
-        .map(|document| projection(document, foreign_keys, concept_types))
+        .map(|document| projection(document, foreign_keys, &types_by_key))
         .collect::<Result<Vec<_>, _>>()?;
     projections.sort_by(|a, b| a.name.cmp(&b.name));
     for pair in projections.windows(2) {
@@ -449,23 +508,38 @@ pub fn compile_projections(
     projections: &[Projection],
     contracts: &[Contract],
 ) -> Result<Vec<Contract>, SchemaError> {
-    let by_type: BTreeMap<&str, &Contract> = contracts
+    let by_type: BTreeMap<String, &Contract> = contracts
         .iter()
-        .map(|contract| (contract.concept_type.as_str(), contract))
+        .map(|contract| (identifier_key(&contract.concept_type), contract))
         .collect();
     let names = unique_model_names(projections.iter().map(|p| p.name.as_str()), "Projection")?;
     let mut compiled = Vec::with_capacity(projections.len());
     for projection in projections {
-        let root = by_type.get(projection.root.as_str()).ok_or_else(|| {
-            projection_error(format!(
-                "projection {}: root contract {} was not compiled",
-                py_repr(&projection.name),
-                py_repr(&projection.root)
-            ))
-        })?;
+        let root = by_type
+            .get(&identifier_key(&projection.root))
+            .ok_or_else(|| {
+                projection_error(format!(
+                    "projection {}: root contract {} was not compiled",
+                    py_repr(&projection.name),
+                    py_repr(&projection.root)
+                ))
+            })?;
         let mut fields = root.fields.clone();
         for member in &projection.members {
-            if root.fields.iter().any(|field| field.name == member.alias) {
+            let target = by_type
+                .get(&identifier_key(&member.concept_type))
+                .ok_or_else(|| {
+                    projection_error(format!(
+                        "projection {}: target concept type {} has no contract",
+                        py_repr(&projection.name),
+                        py_repr(&member.concept_type)
+                    ))
+                })?;
+            if root
+                .fields
+                .iter()
+                .any(|field| identifier_key(&field.name) == identifier_key(&member.alias))
+            {
                 return Err(projection_error(format!(
                     "projection {}: member {} collides with a field of the root contract",
                     py_repr(&projection.name),
@@ -474,7 +548,7 @@ pub fn compile_projections(
             }
             let reference = Node::Ref(Reference::Embedded {
                 meta: ForeignKeyMeta {
-                    concept_type: member.concept_type.clone(),
+                    concept_type: target.concept_type.clone(),
                     columns: member.columns.clone(),
                     referenced_columns: member.referenced_columns.clone(),
                 },
@@ -552,11 +626,61 @@ mod tests {
             },
         ];
 
-        let err = apply_references(&contracts, &fks, false)
+        let err = apply_references(&contracts, &fks, RefsMode::Key)
             .expect_err("column in two FKs must be rejected");
         assert!(
             matches!(err, SchemaError::Reference(ref msg) if msg.contains("more than one declared foreign key")),
             "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn embed_rejects_missing_target_and_resolves_case_insensitively() {
+        let contracts = [order_contract()];
+        let missing_fks = vec![ForeignKeyConstraint {
+            table: "Order".to_owned(),
+            columns: vec!["CUSTOMER_ID".to_owned()],
+            referenced_table: "customer".to_owned(),
+            referenced_columns: vec!["id".to_owned()],
+            name: "fk_customer".to_owned(),
+        }];
+        let err = apply_references(&contracts, &missing_fks, RefsMode::Embed).unwrap_err();
+        assert!(
+            matches!(err, SchemaError::Reference(ref msg) if msg.contains("customer")),
+            "{err:?}"
+        );
+
+        let customer = Contract {
+            concept_type: "Customer".to_owned(),
+            model_name: "Customer".to_owned(),
+            fields: vec![Field {
+                name: "id".to_owned(),
+                required: true,
+                nullable: false,
+                value: Node::Scalar(ScalarNode::Inferred(CastKind::String)),
+            }],
+        };
+        let embedded =
+            apply_references(&[order_contract(), customer], &missing_fks, RefsMode::Embed).unwrap();
+        match &embedded[0].fields[1].value {
+            Node::Ref(Reference::Embedded { meta }) => assert_eq!(meta.concept_type, "Customer"),
+            other => panic!("expected embedded ref, got {other:?}"),
+        }
+
+        let docs = vec![
+            json!({
+                "name": "order_view",
+                "root": "ORDER",
+                "include": [{ "relation": "order.customer_id", "as": "customer" }]
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        ];
+        let err = parse_projections(&docs, &missing_fks, &["order"]).unwrap_err();
+        assert!(
+            matches!(err, SchemaError::Projection(ref msg) if msg.contains("customer")),
+            "{err:?}"
         );
     }
 

@@ -11,7 +11,6 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
-use chrono::{DateTime, NaiveDate, NaiveTime};
 use duckdb::Connection;
 use duckdb::types::{TimeUnit, Value as DbValue};
 use okf_engine::BundleData;
@@ -178,10 +177,10 @@ pub(crate) struct VerifiedReadOnlyQuery<'c> {
 
 impl VerifiedReadOnlyQuery<'_> {
     pub(crate) fn execute(mut self, limit: Option<usize>) -> Result<QueryResult, QueryError> {
-        let zoned: Vec<bool> = self
+        let encode_types: Vec<EncodeType> = self
             .columns
             .iter()
-            .map(|column| column.sql_type.contains("WITH TIME ZONE"))
+            .map(|column| parse_encode_type(&column.sql_type))
             .collect();
         let mut rows = self.prepared.query([]).map_err(QueryError::Query)?;
         let mut out = Vec::new();
@@ -192,9 +191,9 @@ impl VerifiedReadOnlyQuery<'_> {
                 break;
             }
             let mut cells = Vec::with_capacity(self.columns.len());
-            for (index, zoned) in zoned.iter().enumerate() {
+            for (index, encode_type) in encode_types.iter().enumerate() {
                 let value: DbValue = row.get(index).map_err(QueryError::Query)?;
-                cells.push(encode(value, *zoned));
+                cells.push(encode(value, encode_type));
             }
             out.push(cells);
         }
@@ -213,6 +212,7 @@ fn materialize(
 ) -> Result<LockedSandbox, QueryError> {
     let declared = declarations(data, spec_template)?;
     let db = MaterializingDb::open_in_memory()?;
+    db.connection().execute_batch("SET TimeZone = 'UTC';")?;
     let base = Schema::current(db.connection(), "okf")?;
     let typed = base.sibling("okf_types");
     db.connection().execute_batch(&format!(
@@ -264,12 +264,217 @@ pub fn query_bundle(
     verified.execute(options.limit)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EncodeType {
+    Timestamp {
+        zoned: bool,
+    },
+    List(Box<EncodeType>),
+    Struct(BTreeMap<String, EncodeType>),
+    Map {
+        key: Box<EncodeType>,
+        value: Box<EncodeType>,
+    },
+    Union(Vec<EncodeType>),
+    Other,
+}
+
+fn strip_call<'a>(sql: &'a str, prefix: &str) -> Option<&'a str> {
+    if sql.len() < prefix.len() + 2 || !sql.ends_with(')') {
+        return None;
+    }
+    let head = sql.get(..prefix.len())?;
+    if !head.eq_ignore_ascii_case(prefix) || sql.as_bytes().get(prefix.len()) != Some(&b'(') {
+        return None;
+    }
+    Some(&sql[prefix.len() + 1..sql.len() - 1])
+}
+
+fn split_top_level(input: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut in_quotes = false;
+    let mut start = 0usize;
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                if in_quotes && bytes.get(i + 1) == Some(&b'"') {
+                    i += 2;
+                    continue;
+                }
+                in_quotes = !in_quotes;
+            }
+            b'(' if !in_quotes => depth += 1,
+            b')' if !in_quotes => depth = depth.saturating_sub(1),
+            b',' if !in_quotes && depth == 0 => {
+                parts.push(input[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = input[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn parse_named_field(entry: &str) -> Option<(String, &str)> {
+    let trimmed = entry.trim();
+    if let Some(after_quote) = trimmed.strip_prefix('"') {
+        let mut name = String::new();
+        let bytes = after_quote.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                if bytes.get(i + 1) == Some(&b'"') {
+                    name.push('"');
+                    i += 2;
+                    continue;
+                }
+                let rest = after_quote[i + 1..].trim();
+                return Some((name, rest));
+            }
+            let ch = after_quote[i..].chars().next()?;
+            name.push(ch);
+            i += ch.len_utf8();
+        }
+        None
+    } else {
+        let split = trimmed.find(char::is_whitespace)?;
+        Some((trimmed[..split].to_owned(), trimmed[split..].trim()))
+    }
+}
+
+fn parse_encode_type(sql_type: &str) -> EncodeType {
+    let trimmed = sql_type.trim();
+    if trimmed.ends_with(']')
+        && let Some(open) = trimmed.rfind('[')
+        && trimmed[open + 1..trimmed.len() - 1]
+            .bytes()
+            .all(|byte| byte.is_ascii_digit())
+    {
+        return EncodeType::List(Box::new(parse_encode_type(&trimmed[..open])));
+    }
+    if let Some(inner) = strip_call(trimmed, "STRUCT") {
+        let mut fields = BTreeMap::new();
+        for entry in split_top_level(inner) {
+            if let Some((name, field_sql)) = parse_named_field(entry) {
+                fields.insert(name, parse_encode_type(field_sql));
+            }
+        }
+        return EncodeType::Struct(fields);
+    }
+    if let Some(inner) = strip_call(trimmed, "MAP") {
+        let parts = split_top_level(inner);
+        if let [key, value] = parts.as_slice() {
+            return EncodeType::Map {
+                key: Box::new(parse_encode_type(key)),
+                value: Box::new(parse_encode_type(value)),
+            };
+        }
+        return EncodeType::Other;
+    }
+    if let Some(inner) = strip_call(trimmed, "UNION") {
+        let members = split_top_level(inner)
+            .into_iter()
+            .filter_map(parse_named_field)
+            .map(|(_, member_sql)| parse_encode_type(member_sql))
+            .collect();
+        return EncodeType::Union(members);
+    }
+    let normalized = trimmed
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_uppercase();
+    match normalized.as_str() {
+        "TIMESTAMPTZ" | "TIMESTAMP WITH TIME ZONE" => EncodeType::Timestamp { zoned: true },
+        "TIMESTAMP"
+        | "TIMESTAMP_S"
+        | "TIMESTAMP_MS"
+        | "TIMESTAMP_NS"
+        | "TIMESTAMP WITHOUT TIME ZONE" => EncodeType::Timestamp { zoned: false },
+        _ => EncodeType::Other,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TemporalValue<T> {
+    NegInfinity,
+    PosInfinity,
+    Finite(T),
+}
+
+fn classify_date(days: i32) -> TemporalValue<i32> {
+    if days == i32::MAX {
+        TemporalValue::PosInfinity
+    } else if days == i32::MIN || days == -i32::MAX {
+        TemporalValue::NegInfinity
+    } else {
+        TemporalValue::Finite(days)
+    }
+}
+
+fn classify_timestamp(unit: TimeUnit, value: i64) -> TemporalValue<i128> {
+    if value == i64::MAX {
+        return TemporalValue::PosInfinity;
+    }
+    if value == i64::MIN || value == -i64::MAX {
+        return TemporalValue::NegInfinity;
+    }
+    let micros = match unit {
+        TimeUnit::Second => i128::from(value) * 1_000_000,
+        TimeUnit::Millisecond => i128::from(value) * 1_000,
+        TimeUnit::Microsecond => i128::from(value),
+        TimeUnit::Nanosecond => i128::from(value.div_euclid(1_000)),
+    };
+    TemporalValue::Finite(micros)
+}
+
+/// Howard Hinnant's proleptic Gregorian calendar conversion from days since 1970-01-01.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m, d)
+}
+
+fn format_date_days(days: i64) -> String {
+    let (year, month, day) = civil_from_days(days);
+    if year < 0 {
+        format!("-{:04}-{month:02}-{day:02}", year.unsigned_abs())
+    } else {
+        format!("{year:04}-{month:02}-{day:02}")
+    }
+}
+
+fn format_time_micros(total_micros: i64) -> String {
+    let total_seconds = total_micros.div_euclid(1_000_000);
+    let frac = total_micros.rem_euclid(1_000_000);
+    let hours = total_seconds / 3_600;
+    let minutes = (total_seconds % 3_600) / 60;
+    let seconds = total_seconds % 60;
+    format!("{hours:02}:{minutes:02}:{seconds:02}.{frac:06}")
+}
+
 fn micros(unit: TimeUnit, value: i64) -> i64 {
     match unit {
         TimeUnit::Second => value.saturating_mul(1_000_000),
         TimeUnit::Millisecond => value.saturating_mul(1_000),
         TimeUnit::Microsecond => value,
-        TimeUnit::Nanosecond => value / 1_000,
+        TimeUnit::Nanosecond => value.div_euclid(1_000),
     }
 }
 
@@ -289,41 +494,81 @@ fn float(value: f64) -> Value {
 }
 
 fn timestamp(unit: TimeUnit, value: i64, zoned: bool) -> Value {
-    let Some(moment) = DateTime::from_timestamp_micros(micros(unit, value)) else {
-        // DuckDB's `infinity` and `-infinity` are the extreme values.
-        return Value::String(if value > 0 { "infinity" } else { "-infinity" }.into());
+    let total_micros = match classify_timestamp(unit, value) {
+        TemporalValue::NegInfinity => return Value::String("-infinity".into()),
+        TemporalValue::PosInfinity => return Value::String("infinity".into()),
+        TemporalValue::Finite(micros) => micros,
     };
-    let text = moment
-        .naive_utc()
-        .format("%Y-%m-%dT%H:%M:%S%.6f")
-        .to_string();
+    const DAY_MICROS: i128 = 86_400_000_000;
+    let days = total_micros.div_euclid(DAY_MICROS) as i64;
+    let time_micros = total_micros.rem_euclid(DAY_MICROS) as i64;
+    let text = format!(
+        "{}T{}",
+        format_date_days(days),
+        format_time_micros(time_micros)
+    );
     Value::String(if zoned { text + "+00:00" } else { text })
 }
 
 fn date(days: i32) -> Value {
-    NaiveDate::from_ymd_opt(1970, 1, 1)
-        .and_then(|epoch| epoch.checked_add_signed(chrono::Duration::days(days.into())))
-        .map_or_else(
-            || Value::String(if days > 0 { "infinity" } else { "-infinity" }.into()),
-            |date| Value::String(date.format("%Y-%m-%d").to_string()),
-        )
+    match classify_date(days) {
+        TemporalValue::NegInfinity => Value::String("-infinity".into()),
+        TemporalValue::PosInfinity => Value::String("infinity".into()),
+        TemporalValue::Finite(days) => Value::String(format_date_days(i64::from(days))),
+    }
 }
 
 fn time(unit: TimeUnit, value: i64) -> Value {
     let total = micros(unit, value);
-    let seconds = u32::try_from(total.div_euclid(1_000_000)).unwrap_or(0);
-    let nanos = u32::try_from(total.rem_euclid(1_000_000) * 1_000).unwrap_or(0);
-    NaiveTime::from_num_seconds_from_midnight_opt(seconds, nanos).map_or(Value::Null, |time| {
-        Value::String(time.format("%H:%M:%S%.6f").to_string())
-    })
+    if total == 86_400_000_000 {
+        return Value::String("24:00:00.000000".into());
+    }
+    if !(0..86_400_000_000).contains(&total) {
+        return Value::Null;
+    }
+    Value::String(format_time_micros(total))
 }
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+fn union_member_type(value: &DbValue, members: &[EncodeType]) -> EncodeType {
+    match value {
+        DbValue::Timestamp(_, _) => {
+            let mut saw_ts = false;
+            let mut all_zoned = true;
+            for member in members {
+                if let EncodeType::Timestamp { zoned } = member {
+                    saw_ts = true;
+                    all_zoned &= *zoned;
+                }
+            }
+            EncodeType::Timestamp {
+                zoned: saw_ts && all_zoned,
+            }
+        }
+        DbValue::List(_) | DbValue::Array(_) => members
+            .iter()
+            .find(|member| matches!(member, EncodeType::List(_)))
+            .cloned()
+            .unwrap_or(EncodeType::Other),
+        DbValue::Struct(_) => members
+            .iter()
+            .find(|member| matches!(member, EncodeType::Struct(_)))
+            .cloned()
+            .unwrap_or(EncodeType::Other),
+        DbValue::Map(_) => members
+            .iter()
+            .find(|member| matches!(member, EncodeType::Map { .. }))
+            .cloned()
+            .unwrap_or(EncodeType::Other),
+        _ => EncodeType::Other,
+    }
+}
+
 /// One DuckDB value as JSON (see [`QueryResult`]).
-fn encode(value: DbValue, zoned: bool) -> Value {
+fn encode(value: DbValue, encode_type: &EncodeType) -> Value {
     match value {
         DbValue::Null => Value::Null,
         DbValue::Boolean(value) => Value::Bool(value),
@@ -339,7 +584,11 @@ fn encode(value: DbValue, zoned: bool) -> Value {
         DbValue::Float(value) => float(value.into()),
         DbValue::Double(value) => float(value),
         DbValue::Decimal(value) => Value::String(value.to_string()),
-        DbValue::Timestamp(unit, value) => timestamp(unit, value, zoned),
+        DbValue::Timestamp(unit, value) => timestamp(
+            unit,
+            value,
+            matches!(encode_type, EncodeType::Timestamp { zoned: true }),
+        ),
         DbValue::Text(value) | DbValue::Enum(value) => Value::String(value),
         DbValue::Blob(value) => Value::String(hex(&value)),
         DbValue::Date32(days) => date(days),
@@ -350,26 +599,58 @@ fn encode(value: DbValue, zoned: bool) -> Value {
             nanos,
         } => serde_json::json!({"months": months, "days": days, "micros": nanos / 1_000}),
         DbValue::List(items) | DbValue::Array(items) => {
-            Value::Array(items.into_iter().map(|item| encode(item, zoned)).collect())
+            let item_type = match encode_type {
+                EncodeType::List(inner) => inner.as_ref(),
+                _ => &EncodeType::Other,
+            };
+            Value::Array(
+                items
+                    .into_iter()
+                    .map(|item| encode(item, item_type))
+                    .collect(),
+            )
         }
-        DbValue::Struct(fields) => Value::Object(
-            fields
-                .iter()
-                .map(|(name, item)| (name.clone(), encode(item.clone(), zoned)))
-                .collect::<Map<_, _>>(),
-        ),
-        DbValue::Map(entries) => Value::Array(
-            entries
-                .iter()
-                .map(|(key, item)| {
-                    Value::Array(vec![
-                        encode(key.clone(), zoned),
-                        encode(item.clone(), zoned),
-                    ])
-                })
-                .collect(),
-        ),
-        DbValue::Union(inner) => encode(*inner, zoned),
+        DbValue::Struct(fields) => {
+            let field_types = match encode_type {
+                EncodeType::Struct(map) => Some(map),
+                _ => None,
+            };
+            Value::Object(
+                fields
+                    .iter()
+                    .map(|(name, item)| {
+                        let child_type = field_types
+                            .and_then(|map| map.get(name))
+                            .unwrap_or(&EncodeType::Other);
+                        (name.clone(), encode(item.clone(), child_type))
+                    })
+                    .collect::<Map<_, _>>(),
+            )
+        }
+        DbValue::Map(entries) => {
+            let (key_type, value_type) = match encode_type {
+                EncodeType::Map { key, value } => (key.as_ref(), value.as_ref()),
+                _ => (&EncodeType::Other, &EncodeType::Other),
+            };
+            Value::Array(
+                entries
+                    .iter()
+                    .map(|(key, item)| {
+                        Value::Array(vec![
+                            encode(key.clone(), key_type),
+                            encode(item.clone(), value_type),
+                        ])
+                    })
+                    .collect(),
+            )
+        }
+        DbValue::Union(inner) => {
+            let member_type = match encode_type {
+                EncodeType::Union(members) => union_member_type(&inner, members),
+                other => other.clone(),
+            };
+            encode(*inner, &member_type)
+        }
     }
 }
 
@@ -452,6 +733,57 @@ mod tests {
             ]
         );
         assert_eq!(result.columns[4].sql_type, "TIMESTAMP WITH TIME ZONE");
+    }
+
+    #[test]
+    fn nested_timestamps_and_temporal_extremes_encode_accurately() {
+        let result = run(
+            "SELECT \
+               {'local': TIMESTAMP '2026-01-15 09:30:00', 'utc': TIMESTAMPTZ '2026-01-15 09:30:00+00'} AS s, \
+               {'a, b': TIMESTAMPTZ '2026-01-15 09:30:00+00', 'c\"d': TIMESTAMP '2026-01-15 09:30:00'} AS q, \
+               MAP {TIMESTAMP '2026-01-15 09:30:00': TIMESTAMPTZ '2026-01-15 09:30:00+00'} AS m, \
+               DATE 'infinity' AS dpos, \
+               DATE '-infinity' AS dneg, \
+               DATE '500000-01-01' AS dfar, \
+               TIMESTAMP 'infinity' AS tpos, \
+               TIMESTAMP '-infinity' AS tneg, \
+               TIME '24:00:00' AS t24",
+        )
+        .unwrap();
+        let row = &result.rows[0];
+        assert_eq!(
+            row[0],
+            serde_json::json!({
+                "local": "2026-01-15T09:30:00.000000",
+                "utc": "2026-01-15T09:30:00.000000+00:00"
+            })
+        );
+        assert_eq!(
+            row[1],
+            serde_json::json!({
+                "a, b": "2026-01-15T09:30:00.000000+00:00",
+                "c\"d": "2026-01-15T09:30:00.000000"
+            })
+        );
+        assert_eq!(
+            row[2],
+            serde_json::json!([[
+                "2026-01-15T09:30:00.000000",
+                "2026-01-15T09:30:00.000000+00:00"
+            ]])
+        );
+        assert_eq!(row[3], Value::from("infinity"));
+        assert_eq!(row[4], Value::from("-infinity"));
+        assert_eq!(row[5], Value::from("500000-01-01"));
+        assert_eq!(row[6], Value::from("infinity"));
+        assert_eq!(row[7], Value::from("-infinity"));
+        assert_eq!(row[8], Value::from("24:00:00.000000"));
+
+        // Pre-1970 nanosecond timestamp floors to previous microsecond rather than 1970-01-01.
+        assert_eq!(
+            timestamp(TimeUnit::Nanosecond, -500, false),
+            Value::from("1969-12-31T23:59:59.999999")
+        );
     }
 
     #[test]

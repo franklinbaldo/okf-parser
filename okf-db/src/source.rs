@@ -78,9 +78,16 @@ pub fn read_source(source: &str) -> Result<SourceRows, SourceError> {
         error: SourceErrorKind::DuckDb(error),
     };
     let connection = Connection::open_in_memory().map_err(failed)?;
-    let from = format!("FROM {}", quote_literal(source));
+    connection
+        .execute_batch("SET TimeZone = 'UTC'")
+        .map_err(failed)?;
+    let temp_sql = format!(
+        "CREATE TEMP TABLE __okf_src AS SELECT * FROM {}",
+        quote_literal(source)
+    );
+    connection.execute_batch(&temp_sql).map_err(failed)?;
     let columns: Vec<SourceColumn> = connection
-        .prepare(&format!("DESCRIBE {from}"))
+        .prepare("DESCRIBE __okf_src")
         .and_then(|mut statement| {
             statement
                 .query_map([], |row| {
@@ -93,7 +100,7 @@ pub fn read_source(source: &str) -> Result<SourceRows, SourceError> {
         })
         .map_err(failed)?;
     let raw_rows: Vec<Vec<Option<String>>> = connection
-        .prepare(&format!("SELECT to_json(COLUMNS(*)) {from}"))
+        .prepare("SELECT to_json(COLUMNS(*)) FROM __okf_src")
         .and_then(|mut statement| {
             statement
                 .query_map([], |row| {
@@ -108,15 +115,19 @@ pub fn read_source(source: &str) -> Result<SourceRows, SourceError> {
         .into_iter()
         .map(|row| {
             row.into_iter()
-                .map(|value| {
-                    value
-                        .map(|json| {
+                .map(|value| match value {
+                    None => Ok(None),
+                    Some(json) => {
+                        let parsed: Value =
                             serde_json::from_str(&json).map_err(|error| SourceError {
                                 source: source.to_owned(),
                                 error: SourceErrorKind::Json(error),
-                            })
+                            })?;
+                        Ok(match parsed {
+                            Value::Null => None,
+                            other => Some(other),
                         })
-                        .transpose()
+                    }
                 })
                 .collect::<Result<Vec<_>, _>>()
         })
@@ -157,6 +168,16 @@ mod tests {
                 ],
             ]
         );
+    }
+
+    #[test]
+    fn json_null_values_normalize_to_none_and_timestamps_use_utc() {
+        let path =
+            std::env::temp_dir().join(format!("okf-source-null-{}.json", std::process::id()));
+        std::fs::write(&path, r#"[{"id":"a","note":null}]"#).unwrap();
+        let read = read_source(&path.display().to_string()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(read.rows, [vec![Some(serde_json::json!("a")), None]]);
     }
 
     #[test]

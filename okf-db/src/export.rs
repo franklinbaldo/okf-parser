@@ -4,7 +4,7 @@
 //! with a spec template, every declared type in `{schema}_types`. Everything
 //! is written in one transaction: an export either lands whole or not at all.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -14,9 +14,11 @@ use okf_engine::specs::{SpecTemplate, SpecTemplateError};
 use okf_engine::{BundleData, LoadError, Severity, load_bundle};
 use serde::Serialize;
 
-use crate::catalog::{Schema, quote_ident};
+use crate::catalog::{Schema, SchemaRelation, SchemaRelationKind, identifier_key, quote_ident};
 use crate::declared::{DeclaredSchemaError, discover_declared_schemas};
-use crate::typed::{TypedTableError, materialize_typed_tables_in_tx};
+use crate::typed::{
+    PlannedTypedTables, TypedTableError, materialize_planned_typed_tables_in_tx, plan_typed_tables,
+};
 
 /// The base tables, in creation order, with their columns.
 pub(crate) const TABLES: [(&str, &[(&str, &str)]); 4] = [
@@ -134,36 +136,42 @@ impl From<TypedTableError> for ExportError {
     }
 }
 
-/// An active DuckDB transaction that automatically rolls back on drop unless
-/// [`ExportTx::commit`] succeeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TxState {
+    Active,
+    Committed,
+}
+
+/// An active DuckDB transaction holding exclusive access to its connection and
+/// automatically rolling back on drop unless [`ExportTx::commit`] succeeds.
 pub struct ExportTx<'a> {
-    connection: &'a Connection,
-    committed: bool,
+    connection: &'a mut Connection,
+    state: TxState,
 }
 
 impl<'a> ExportTx<'a> {
-    pub fn begin(connection: &'a Connection) -> Result<Self, duckdb::Error> {
+    pub fn begin(connection: &'a mut Connection) -> Result<Self, duckdb::Error> {
         connection.execute_batch("BEGIN TRANSACTION")?;
         Ok(Self {
             connection,
-            committed: false,
+            state: TxState::Active,
         })
     }
 
-    pub fn connection(&self) -> &'a Connection {
+    pub fn connection(&self) -> &Connection {
         self.connection
     }
 
     pub fn commit(mut self) -> Result<(), duckdb::Error> {
         self.connection.execute_batch("COMMIT")?;
-        self.committed = true;
+        self.state = TxState::Committed;
         Ok(())
     }
 }
 
 impl Drop for ExportTx<'_> {
     fn drop(&mut self) {
-        if !self.committed {
+        if self.state == TxState::Active {
             let _ = self.connection.execute_batch("ROLLBACK");
         }
     }
@@ -212,14 +220,21 @@ fn is_identifier(name: &str) -> bool {
         && characters.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn existing_tables(connection: &Connection, schema: &Schema) -> Result<Vec<String>, duckdb::Error> {
-    let present = schema.tables(connection)?;
-    Ok(TABLES
-        .iter()
-        .map(|(name, _)| *name)
-        .filter(|name| present.iter().any(|table| table == name))
-        .map(str::to_owned)
-        .collect())
+fn existing_tables(
+    connection: &Connection,
+    schema: &Schema,
+) -> Result<Vec<SchemaRelation>, duckdb::Error> {
+    let present = schema.relations(connection)?;
+    let mut matched = Vec::new();
+    for (name, _) in TABLES {
+        let wanted = identifier_key(name);
+        for relation in &present {
+            if identifier_key(&relation.name) == wanted {
+                matched.push(relation.clone());
+            }
+        }
+    }
+    Ok(matched)
 }
 
 fn replace_table(
@@ -227,14 +242,25 @@ fn replace_table(
     schema: &Schema,
     table: &str,
     columns: &[(&str, &str)],
+    existing: &[SchemaRelation],
 ) -> Result<(), duckdb::Error> {
     let qualified = schema.table(table);
     let definition: Vec<String> = columns
         .iter()
         .map(|(name, kind)| format!("{} {kind}", quote_ident(name)))
         .collect();
+    for relation in existing {
+        let drop_keyword = match relation.kind {
+            SchemaRelationKind::Table => "TABLE",
+            SchemaRelationKind::View => "VIEW",
+        };
+        connection.execute_batch(&format!(
+            "DROP {drop_keyword} IF EXISTS {}",
+            schema.table(&relation.name)
+        ))?;
+    }
     connection.execute_batch(&format!(
-        "DROP TABLE IF EXISTS {qualified}; CREATE TABLE {qualified} ({})",
+        "CREATE TABLE {qualified} ({})",
         definition.join(", ")
     ))
 }
@@ -244,8 +270,18 @@ pub(crate) fn fill_tables(
     schema: &Schema,
     data: &BundleData,
 ) -> Result<(), duckdb::Error> {
+    let mut by_key: HashMap<String, Vec<SchemaRelation>> = HashMap::new();
+    for relation in existing_tables(connection, schema)? {
+        by_key
+            .entry(identifier_key(&relation.name))
+            .or_default()
+            .push(relation);
+    }
     for (table, columns) in TABLES {
-        replace_table(connection, schema, table, columns)?;
+        let existing = by_key
+            .get(&identifier_key(table))
+            .map_or(&[][..], Vec::as_slice);
+        replace_table(connection, schema, table, columns, existing)?;
     }
     let mut concepts =
         connection.appender_to_catalog_and_db("concepts", &schema.catalog, &schema.name)?;
@@ -339,17 +375,24 @@ pub fn export_bundle(
         }
         None => None,
     };
-    let connection = Connection::open(options.database)?;
-    let tx = ExportTx::begin(&connection)?;
+    let planned_typed = declarations
+        .as_ref()
+        .map(|decls| plan_typed_tables(&data, decls))
+        .transpose()?;
+    let mut connection = Connection::open(options.database)?;
+    let tx = ExportTx::begin(&mut connection)?;
     let schema = Schema::current(tx.connection(), options.schema)?;
-    let collisions = existing_tables(tx.connection(), &schema)?;
+    let collisions: Vec<String> = existing_tables(tx.connection(), &schema)?
+        .into_iter()
+        .map(|relation| relation.name)
+        .collect();
     if !collisions.is_empty() && !options.overwrite {
         return Err(ExportError::Collision {
             schema: options.schema.to_owned(),
             tables: collisions,
         });
     }
-    let typed = write(&tx, &data, &schema, options, declarations.as_ref())?;
+    let typed = write(&tx, &data, &schema, options, planned_typed)?;
     tx.commit()?;
     Ok(ExportReport {
         database: resolved(options.database),
@@ -372,17 +415,21 @@ fn write(
     data: &BundleData,
     schema: &Schema,
     options: &ExportOptions<'_>,
-    declarations: Option<&BTreeMap<String, crate::declared::DeclaredSchema>>,
+    planned_typed: Option<PlannedTypedTables<'_>>,
 ) -> Result<Option<TypedSummary>, ExportError> {
     let connection = tx.connection();
     connection.execute_batch(&format!("CREATE SCHEMA IF NOT EXISTS {}", schema.sql()))?;
     fill_tables(connection, schema, data)?;
-    let Some(declarations) = declarations else {
+    let Some(planned_typed) = planned_typed else {
         return Ok(None);
     };
     let typed_schema = schema.sibling(&format!("{}_types", schema.name));
-    let typed =
-        materialize_typed_tables_in_tx(tx, data, &typed_schema, declarations, options.overwrite)?;
+    let typed = materialize_planned_typed_tables_in_tx(
+        tx,
+        planned_typed,
+        &typed_schema,
+        options.overwrite,
+    )?;
     Ok(Some(TypedSummary {
         typed_schema: typed.schema,
         typed_table_count: typed.tables.len(),
@@ -397,9 +444,9 @@ mod tests {
 
     #[test]
     fn export_tx_rolls_back_on_drop_unless_committed() {
-        let connection = Connection::open_in_memory().unwrap();
+        let mut connection = Connection::open_in_memory().unwrap();
         {
-            let tx = ExportTx::begin(&connection).unwrap();
+            let tx = ExportTx::begin(&mut connection).unwrap();
             tx.connection()
                 .execute_batch(
                     "CREATE TABLE rolled_back (x INTEGER); INSERT INTO rolled_back VALUES (1);",
@@ -416,7 +463,7 @@ mod tests {
         assert_eq!(count, 0);
 
         {
-            let tx = ExportTx::begin(&connection).unwrap();
+            let tx = ExportTx::begin(&mut connection).unwrap();
             tx.connection()
                 .execute_batch("CREATE TABLE committed (x INTEGER);")
                 .unwrap();
@@ -430,5 +477,112 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn export_refuses_case_insensitive_schema_and_view_collisions() {
+        let dir = std::env::temp_dir().join(format!("okf-export-collision-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bundle")).unwrap();
+        std::fs::write(dir.join("bundle/a.md"), "---\ntype: Note\n---\n").unwrap();
+        let db = dir.join("out.duckdb");
+        let db_str = db.display().to_string();
+
+        export_bundle(
+            &dir.join("bundle"),
+            &ExportOptions {
+                database: &db_str,
+                schema: "okf",
+                overwrite: false,
+                exclude: &[],
+                spec_template: None,
+            },
+        )
+        .unwrap();
+
+        let err = export_bundle(
+            &dir.join("bundle"),
+            &ExportOptions {
+                database: &db_str,
+                schema: "OKF",
+                overwrite: false,
+                exclude: &[],
+                spec_template: None,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ExportError::Collision { .. }), "{err:?}");
+
+        {
+            let con = Connection::open(&db).unwrap();
+            con.execute_batch("CREATE SCHEMA views; CREATE VIEW views.concepts AS SELECT 1 AS x;")
+                .unwrap();
+        }
+        let err = export_bundle(
+            &dir.join("bundle"),
+            &ExportOptions {
+                database: &db_str,
+                schema: "views",
+                overwrite: false,
+                exclude: &[],
+                spec_template: None,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ExportError::Collision { .. }), "{err:?}");
+
+        export_bundle(
+            &dir.join("bundle"),
+            &ExportOptions {
+                database: &db_str,
+                schema: "views",
+                overwrite: true,
+                exclude: &[],
+                spec_template: None,
+            },
+        )
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_does_not_create_database_file_on_pre_open_planning_error() {
+        let dir = std::env::temp_dir().join(format!("okf-export-preopen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bundle/docs/types")).unwrap();
+        std::fs::write(
+            dir.join("bundle/a.md"),
+            "---\ntype: Note\ncode: a\nCODE: b\n---\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("bundle/docs/types/note.schema.sql"),
+            "CREATE TABLE \"Note\" (code VARCHAR);",
+        )
+        .unwrap();
+        let db = dir.join("should-not-exist.duckdb");
+        let db_str = db.display().to_string();
+
+        let err = export_bundle(
+            &dir.join("bundle"),
+            &ExportOptions {
+                database: &db_str,
+                schema: "okf",
+                overwrite: false,
+                exclude: &[],
+                spec_template: Some("docs/types/{slug}.md"),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ExportError::Typed(TypedTableError::DeclaredAlias { .. })
+            ),
+            "{err:?}"
+        );
+        assert!(!db.exists(), "database file should not have been created");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

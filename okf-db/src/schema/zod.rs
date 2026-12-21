@@ -6,9 +6,9 @@ use serde::Deserialize;
 
 use super::SchemaError;
 use super::contract::{
-    CastKind, Contract, Node, Reference, ScalarNode, model_name, unique_model_names,
+    CastKind, Contract, DeclaredScalar, Node, Reference, ScalarNode, py_repr, unique_model_names,
 };
-use crate::catalog::{LogicalKind, LogicalType, ScalarType};
+use crate::catalog::ScalarType;
 
 /// Where `z` is imported from.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -25,26 +25,23 @@ fn literal(value: &str) -> String {
     serde_json::to_string(value).unwrap_or_default()
 }
 
-fn declared_scalar(declared: &LogicalType) -> &'static str {
-    match &declared.kind {
-        LogicalKind::Scalar(scalar) => match scalar {
-            ScalarType::Integer { bits, .. } => {
-                if *bits <= 32 {
-                    "z.number().int()"
-                } else {
-                    "z.union([z.number().int(), z.bigint()])"
-                }
+fn declared_scalar(declared: &DeclaredScalar) -> &'static str {
+    match &declared.scalar {
+        ScalarType::Integer { bits, .. } => {
+            if *bits <= 32 {
+                "z.number().int()"
+            } else {
+                "z.union([z.number().int(), z.bigint()])"
             }
-            ScalarType::String => "z.string()",
-            ScalarType::Boolean => "z.boolean()",
-            ScalarType::Float => "z.number()",
-            ScalarType::Decimal { .. } | ScalarType::Timestamp => "z.string()",
-            ScalarType::Date => "z.iso.date()",
-            ScalarType::Timestamptz => "z.iso.datetime({ offset: true })",
-            ScalarType::Uuid => "z.uuid()",
-            ScalarType::Unsupported => "z.unknown()",
-        },
-        LogicalKind::List(_) => "z.unknown()",
+        }
+        ScalarType::String => "z.string()",
+        ScalarType::Boolean => "z.boolean()",
+        ScalarType::Float => "z.number()",
+        ScalarType::Decimal(_) | ScalarType::Timestamp => "z.string()",
+        ScalarType::Date => "z.iso.date()",
+        ScalarType::Timestamptz => "z.iso.datetime({ offset: true })",
+        ScalarType::Uuid => "z.uuid()",
+        ScalarType::Unsupported => "z.unknown()",
     }
 }
 
@@ -65,34 +62,39 @@ struct Renderer<'a> {
 }
 
 impl Renderer<'_> {
-    fn variable(&self, concept_type: &str) -> String {
+    fn variable(&self, concept_type: &str) -> Result<&str, SchemaError> {
         self.names
             .get(concept_type)
-            .cloned()
-            .unwrap_or_else(|| model_name(concept_type, "Schema"))
+            .map(String::as_str)
+            .ok_or_else(|| {
+                SchemaError::Reference(format!(
+                    "embedded reference targets unknown concept type {}",
+                    py_repr(concept_type)
+                ))
+            })
     }
 
-    fn reference(&self, reference: &Reference, indent: &str) -> String {
-        match reference {
+    fn reference(&self, reference: &Reference, indent: &str) -> Result<String, SchemaError> {
+        Ok(match reference {
             Reference::Embedded { meta } => {
-                let name = self.variable(&meta.concept_type);
+                let name = self.variable(&meta.concept_type)?;
                 if self.lazy.contains(&meta.concept_type) {
                     format!("z.lazy(() => {name})")
                 } else {
-                    name
+                    name.to_owned()
                 }
             }
             Reference::Keyed { value, .. } => format!(
                 "{}.describe({})",
-                self.node(value, indent),
+                self.node(value, indent)?,
                 literal(&reference.description())
             ),
-        }
+        })
     }
 
-    fn node(&self, node: &Node, indent: &str) -> String {
-        match node {
-            Node::Ref(reference) => self.reference(reference, indent),
+    fn node(&self, node: &Node, indent: &str) -> Result<String, SchemaError> {
+        Ok(match node {
+            Node::Ref(reference) => self.reference(reference, indent)?,
             Node::Scalar(scalar_node) => match scalar_node {
                 ScalarNode::Declared(declared) => declared_scalar(declared),
                 ScalarNode::Inferred(kind) => scalar(*kind),
@@ -105,7 +107,7 @@ impl Renderer<'_> {
                 item_nullable,
                 ..
             } => {
-                let mut item = self.node(item, indent);
+                let mut item = self.node(item, indent)?;
                 if *item_nullable {
                     item.push_str(".nullable()");
                 }
@@ -113,22 +115,20 @@ impl Renderer<'_> {
             }
             Node::Object { fields } => {
                 let child = format!("{indent}  ");
-                let rows: Vec<String> = fields
-                    .iter()
-                    .map(|field| {
-                        let mut rendered = self.node(&field.value, &child);
-                        if field.nullable {
-                            rendered.push_str(".nullable()");
-                        }
-                        if !field.required {
-                            rendered.push_str(".optional()");
-                        }
-                        format!("{child}{}: {rendered}", literal(&field.name))
-                    })
-                    .collect();
+                let mut rows = Vec::with_capacity(fields.len());
+                for field in fields {
+                    let mut rendered = self.node(&field.value, &child)?;
+                    if field.nullable {
+                        rendered.push_str(".nullable()");
+                    }
+                    if !field.required {
+                        rendered.push_str(".optional()");
+                    }
+                    rows.push(format!("{child}{}: {rendered}", literal(&field.name)));
+                }
                 format!("z.object({{\n{}\n{indent}}})", rows.join(",\n"))
             }
-        }
+        })
     }
 }
 
@@ -154,7 +154,9 @@ fn embedded_targets<'a>(node: &'a Node, out: &mut Vec<&'a str>) {
 
 /// Declarations ordered so each embedded target precedes its user; the
 /// targets a cycle makes impossible to order are closed with `z.lazy`.
-fn declaration_order(contracts: &[Contract]) -> (Vec<&Contract>, BTreeSet<String>) {
+fn declaration_order(
+    contracts: &[Contract],
+) -> Result<(Vec<&Contract>, BTreeSet<String>), SchemaError> {
     let by_type: BTreeMap<&str, &Contract> = contracts
         .iter()
         .map(|contract| (contract.concept_type.as_str(), contract))
@@ -169,15 +171,18 @@ fn declaration_order(contracts: &[Contract]) -> (Vec<&Contract>, BTreeSet<String
         ordered: &mut Vec<&'a Contract>,
         states: &mut BTreeMap<&'a str, VisitState>,
         lazy: &mut BTreeSet<String>,
-    ) {
+    ) -> Result<(), SchemaError> {
         let Some(contract) = by_type.get(concept_type) else {
-            return;
+            return Err(SchemaError::Reference(format!(
+                "embedded reference targets unknown concept type {}",
+                py_repr(concept_type)
+            )));
         };
         match states.get(concept_type) {
-            Some(VisitState::Emitted) => return,
+            Some(VisitState::Emitted) => return Ok(()),
             Some(VisitState::Visiting) => {
                 lazy.insert(concept_type.to_owned());
-                return;
+                return Ok(());
             }
             None => {}
         }
@@ -187,10 +192,11 @@ fn declaration_order(contracts: &[Contract]) -> (Vec<&Contract>, BTreeSet<String
             embedded_targets(&field.value, &mut targets);
         }
         for target in targets {
-            visit(target, by_type, ordered, states, lazy);
+            visit(target, by_type, ordered, states, lazy)?;
         }
         states.insert(concept_type, VisitState::Emitted);
         ordered.push(contract);
+        Ok(())
     }
 
     for contract in contracts {
@@ -200,15 +206,15 @@ fn declaration_order(contracts: &[Contract]) -> (Vec<&Contract>, BTreeSet<String
             &mut ordered,
             &mut states,
             &mut lazy,
-        );
+        )?;
     }
-    (ordered, lazy)
+    Ok((ordered, lazy))
 }
 
 /// Every contract as an exported Zod schema.
 pub fn render_zod(contracts: &[Contract], import: ZodImport) -> Result<String, SchemaError> {
     let names = unique_model_names(contracts.iter().map(|c| c.concept_type.as_str()), "Schema")?;
-    let (ordered, lazy) = declaration_order(contracts);
+    let (ordered, lazy) = declaration_order(contracts)?;
     let renderer = Renderer {
         names: &names,
         lazy: &lazy,
@@ -229,7 +235,7 @@ pub fn render_zod(contracts: &[Contract], import: ZodImport) -> Result<String, S
         lines.push(format!(
             "export const {} = {};",
             names[&contract.concept_type],
-            renderer.node(&root, "")
+            renderer.node(&root, "")?
         ));
         lines.push(String::new());
     }
@@ -339,6 +345,31 @@ mod tests {
         assert!(
             rendered.contains("z.lazy(() => AlphaSchema)"),
             "expected z.lazy(() => AlphaSchema) in:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn missing_embedded_target_is_rejected() {
+        let broken = Contract {
+            concept_type: "book".to_owned(),
+            model_name: "Book".to_owned(),
+            fields: vec![Field {
+                name: "author".to_owned(),
+                required: true,
+                nullable: false,
+                value: Node::Ref(Reference::Embedded {
+                    meta: ForeignKeyMeta {
+                        concept_type: "missing_author".to_owned(),
+                        columns: vec!["author".to_owned()],
+                        referenced_columns: vec!["id".to_owned()],
+                    },
+                }),
+            }],
+        };
+        let err = render_zod(&[broken], ZodImport::Zod).unwrap_err();
+        assert!(
+            matches!(err, SchemaError::Reference(ref msg) if msg.contains("missing_author")),
+            "{err:?}"
         );
     }
 }
