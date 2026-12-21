@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::{fmt, io};
 
 use okf_db::apply::{plan_apply, sugar_sql};
+use okf_db::declared::DeclaredSchemaError;
 use okf_db::export::{ExportError, ExportOptions, ExportReport, export_bundle};
 use okf_db::import::{ImportError, ImportOutcome, TypedImportRequest, import_typed};
 use okf_db::infer::{InferError, StarterSchemaPlan, commit_starter_schemas, plan_starter_schemas};
@@ -16,6 +17,7 @@ use okf_db::schema::{
     Contract, GraphqlSdl, RefsMode, SchemaError, SchemaOptions, ZodImport, build_contracts,
     render_graphql, render_json_schema, render_zod,
 };
+use okf_db::typed::TypedTableError;
 use okf_engine::check::{
     self, CheckError, CheckReport, Inventory, READ_CONCURRENCY, SpecPolicy, SpecRules,
     check_loaded_with_policy,
@@ -23,7 +25,8 @@ use okf_engine::check::{
 use okf_engine::format::{FormatReport, FormatTreeError, Skipped, format_tree};
 use okf_engine::search::{SearchError, SearchOutput, SearchRequest};
 use okf_engine::specs::{
-    Scaffold, ScaffoldPlan, SpecTemplate, SpecTemplateError, commit_scaffold, plan_scaffold,
+    Collision, Scaffold, ScaffoldPlan, SpecTemplate, SpecTemplateError, commit_scaffold,
+    plan_scaffold,
 };
 use okf_engine::write::{
     ApplyOutcome, ApplyReport, ApplyRequest, ValidationItem, WriteError, apply_commit,
@@ -33,6 +36,24 @@ use okf_engine::{ConceptGraph, GraphSummary, LoadError, Severity, load_bundle};
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// A vector guaranteed to contain at least one element.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NonEmpty<T>(Vec<T>);
+
+impl<T> NonEmpty<T> {
+    pub fn from_vec(items: Vec<T>) -> Option<Self> {
+        (!items.is_empty()).then_some(Self(items))
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        &self.0
+    }
+
+    pub fn into_vec(self) -> Vec<T> {
+        self.0
+    }
+}
 
 /// Why `check` could not produce a report.
 #[derive(Debug)]
@@ -70,14 +91,36 @@ impl From<CheckError> for CheckFailure {
     }
 }
 
-/// The check options beyond the bundle itself.
+/// The validated check options beyond the bundle itself.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CheckOptions<'a> {
-    pub require_spec: Option<&'a str>,
-    pub normative_spec: bool,
+    pub spec_policy: SpecPolicy<'a>,
     pub classify: bool,
     /// The bundle's relational schema (`okf.schema.sql`), relative to its root.
     pub relational_schema: Option<&'a Path>,
+}
+
+impl<'a> CheckOptions<'a> {
+    pub fn from_parts(
+        require_spec: Option<&'a str>,
+        normative_spec: bool,
+        classify: bool,
+        relational_schema: Option<&'a Path>,
+    ) -> Result<Self, CheckFailure> {
+        if normative_spec && require_spec.is_none() {
+            return Err(CheckFailure::NormativeRequiresSpec);
+        }
+        let spec_policy = SpecPolicy::from_rules(SpecRules {
+            require_spec,
+            normative: normative_spec,
+        })
+        .map_err(CheckError::from)?;
+        Ok(Self {
+            spec_policy,
+            classify,
+            relational_schema,
+        })
+    }
 }
 
 pub fn check(
@@ -85,17 +128,9 @@ pub fn check(
     exclude: &[String],
     options: CheckOptions<'_>,
 ) -> Result<CheckReport, CheckFailure> {
-    if options.normative_spec && options.require_spec.is_none() {
-        return Err(CheckFailure::NormativeRequiresSpec);
-    }
-    let policy = SpecPolicy::from_rules(SpecRules {
-        require_spec: options.require_spec,
-        normative: options.normative_spec,
-    })
-    .map_err(CheckError::from)?;
     let data = load_bundle(path, exclude, READ_CONCURRENCY).map_err(CheckError::from)?;
-    let mut report =
-        check_loaded_with_policy(&data, policy, options.classify).map_err(CheckError::from)?;
+    let mut report = check_loaded_with_policy(&data, options.spec_policy, options.classify)
+        .map_err(CheckError::from)?;
     if let Some(relational) = options.relational_schema {
         let schema = load_relational_schema(&Path::new(&data.root).join(relational))
             .map_err(CheckFailure::Relational)?;
@@ -164,35 +199,131 @@ impl std::error::Error for InitError {
     }
 }
 
+/// State of the companion starter-schema scaffold when specs collided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockedScaffold {
+    Collided(NonEmpty<Collision>),
+    HeldBack { would_create: Vec<String> },
+}
+
+impl BlockedScaffold {
+    fn to_scaffold(&self) -> Scaffold {
+        match self {
+            Self::Collided(collisions) => Scaffold {
+                created: Vec::new(),
+                would_create: Vec::new(),
+                collisions: collisions.as_slice().to_vec(),
+                written: false,
+            },
+            Self::HeldBack { would_create } => Scaffold {
+                created: Vec::new(),
+                would_create: would_create.clone(),
+                collisions: Vec::new(),
+                written: false,
+            },
+        }
+    }
+}
+
+/// Which scaffold(s) collided and blocked writing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockedInit {
+    SpecsCollided {
+        spec_collisions: NonEmpty<Collision>,
+        schemas: Option<BlockedScaffold>,
+    },
+    SchemasCollided {
+        spec_would_create: Vec<String>,
+        schema_collisions: NonEmpty<Collision>,
+    },
+}
+
 /// Outcome of `init`: `{"specs": ...}`, plus `"schemas"` with `--infer-schema`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InitOutcome {
-    Blocked {
-        specs: Scaffold,
-        schemas: Option<Scaffold>,
-    },
+    Blocked(BlockedInit),
     Previewed {
-        specs: Scaffold,
-        schemas: Option<Scaffold>,
+        spec_would_create: Vec<String>,
+        schema_would_create: Option<Vec<String>>,
     },
     Written {
-        specs: Scaffold,
-        schemas: Option<Scaffold>,
+        spec_created: Vec<String>,
+        schema_created: Option<Vec<String>>,
     },
 }
 
 impl InitOutcome {
-    pub const fn parts(&self) -> (&Scaffold, Option<&Scaffold>) {
+    pub fn scaffolds(&self) -> (Scaffold, Option<Scaffold>) {
         match self {
-            Self::Blocked { specs, schemas }
-            | Self::Previewed { specs, schemas }
-            | Self::Written { specs, schemas } => (specs, schemas.as_ref()),
+            Self::Blocked(BlockedInit::SpecsCollided {
+                spec_collisions,
+                schemas,
+            }) => (
+                Scaffold {
+                    created: Vec::new(),
+                    would_create: Vec::new(),
+                    collisions: spec_collisions.as_slice().to_vec(),
+                    written: false,
+                },
+                schemas.as_ref().map(BlockedScaffold::to_scaffold),
+            ),
+            Self::Blocked(BlockedInit::SchemasCollided {
+                spec_would_create,
+                schema_collisions,
+            }) => (
+                Scaffold {
+                    created: Vec::new(),
+                    would_create: spec_would_create.clone(),
+                    collisions: Vec::new(),
+                    written: false,
+                },
+                Some(Scaffold {
+                    created: Vec::new(),
+                    would_create: Vec::new(),
+                    collisions: schema_collisions.as_slice().to_vec(),
+                    written: false,
+                }),
+            ),
+            Self::Previewed {
+                spec_would_create,
+                schema_would_create,
+            } => (
+                Scaffold {
+                    created: Vec::new(),
+                    would_create: spec_would_create.clone(),
+                    collisions: Vec::new(),
+                    written: false,
+                },
+                schema_would_create.as_ref().map(|would_create| Scaffold {
+                    created: Vec::new(),
+                    would_create: would_create.clone(),
+                    collisions: Vec::new(),
+                    written: false,
+                }),
+            ),
+            Self::Written {
+                spec_created,
+                schema_created,
+            } => (
+                Scaffold {
+                    created: spec_created.clone(),
+                    would_create: Vec::new(),
+                    collisions: Vec::new(),
+                    written: true,
+                },
+                schema_created.as_ref().map(|created| Scaffold {
+                    created: created.clone(),
+                    would_create: Vec::new(),
+                    collisions: Vec::new(),
+                    written: true,
+                }),
+            ),
         }
     }
 
     /// Whether a derived-path collision blocked the scaffold.
     pub const fn collided(&self) -> bool {
-        matches!(self, Self::Blocked { .. })
+        matches!(self, Self::Blocked(_))
     }
 }
 
@@ -201,12 +332,12 @@ impl Serialize for InitOutcome {
     where
         S: serde::Serializer,
     {
-        let (specs, schemas) = self.parts();
+        let (specs, schemas) = self.scaffolds();
         let len = 1 + usize::from(schemas.is_some());
         let mut state = serializer.serialize_struct("InitOutcome", len)?;
-        state.serialize_field("specs", specs)?;
+        state.serialize_field("specs", &specs)?;
         if let Some(schemas) = schemas {
-            state.serialize_field("schemas", schemas)?;
+            state.serialize_field("schemas", &schemas)?;
         }
         state.end()
     }
@@ -232,13 +363,54 @@ pub fn init(
         .then(|| plan_starter_schemas(&data, template))
         .transpose()
         .map_err(InitError::Infer)?;
-    let blocked = matches!(&specs_plan, ScaffoldPlan::Blocked(c) if !c.is_empty())
-        || matches!(&schemas_plan, Some(StarterSchemaPlan::Blocked(c)) if !c.is_empty());
-    let commit_write = write && !blocked;
-    let specs = commit_scaffold(root, specs_plan, commit_write).map_err(InitError::Io)?;
-    let schemas = match schemas_plan {
-        Some(plan) => match commit_starter_schemas(root, plan, commit_write) {
-            Ok(scaffold) => Some(scaffold),
+
+    let (spec_ready, spec_collisions) = match specs_plan {
+        ScaffoldPlan::Blocked(collisions) => match NonEmpty::from_vec(collisions) {
+            Some(non_empty) => (Vec::new(), Some(non_empty)),
+            None => (Vec::new(), None),
+        },
+        ScaffoldPlan::Ready(items) => (items, None),
+    };
+    let (schema_ready, schema_collisions) = match schemas_plan {
+        Some(StarterSchemaPlan::Blocked(collisions)) => {
+            (Some(Vec::new()), NonEmpty::from_vec(collisions))
+        }
+        Some(StarterSchemaPlan::Ready(items)) => (Some(items), None),
+        None => (None, None),
+    };
+
+    if let Some(spec_collisions) = spec_collisions {
+        let schemas = match (schema_collisions, schema_ready) {
+            (Some(collisions), _) => Some(BlockedScaffold::Collided(collisions)),
+            (None, Some(items)) => Some(BlockedScaffold::HeldBack {
+                would_create: items.into_iter().map(|(relative, _)| relative).collect(),
+            }),
+            (None, None) => None,
+        };
+        return Ok(InitOutcome::Blocked(BlockedInit::SpecsCollided {
+            spec_collisions,
+            schemas,
+        }));
+    }
+    if let Some(schema_collisions) = schema_collisions {
+        return Ok(InitOutcome::Blocked(BlockedInit::SchemasCollided {
+            spec_would_create: spec_ready.into_iter().map(|(_, path)| path).collect(),
+            schema_collisions,
+        }));
+    }
+    if !write {
+        return Ok(InitOutcome::Previewed {
+            spec_would_create: spec_ready.into_iter().map(|(_, path)| path).collect(),
+            schema_would_create: schema_ready
+                .map(|items| items.into_iter().map(|(relative, _)| relative).collect()),
+        });
+    }
+
+    let specs =
+        commit_scaffold(root, ScaffoldPlan::Ready(spec_ready), true).map_err(InitError::Io)?;
+    let schema_created = match schema_ready {
+        Some(items) => match commit_starter_schemas(root, StarterSchemaPlan::Ready(items), true) {
+            Ok(scaffold) => Some(scaffold.created),
             Err(error) => {
                 for relative in &specs.created {
                     let _ = std::fs::remove_file(root.join(relative));
@@ -248,12 +420,9 @@ pub fn init(
         },
         None => None,
     };
-    Ok(if blocked {
-        InitOutcome::Blocked { specs, schemas }
-    } else if commit_write {
-        InitOutcome::Written { specs, schemas }
-    } else {
-        InitOutcome::Previewed { specs, schemas }
+    Ok(InitOutcome::Written {
+        spec_created: specs.created,
+        schema_created,
     })
 }
 
@@ -276,8 +445,46 @@ impl ExportAnswer {
     }
 }
 
+/// Why `commands::export` failed (excluding table collisions, which are returned
+/// as [`ExportAnswer::Refused`]).
+#[derive(Debug)]
+pub enum ExportFailure {
+    InvalidSchema(String),
+    Load(LoadError),
+    SpecTemplate(SpecTemplateError),
+    Declared(DeclaredSchemaError),
+    Typed(TypedTableError),
+    Db(Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl fmt::Display for ExportFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSchema(schema) => ExportError::InvalidSchema(schema.clone()).fmt(f),
+            Self::Load(error) => error.fmt(f),
+            Self::SpecTemplate(error) => error.fmt(f),
+            Self::Declared(error) => error.fmt(f),
+            Self::Typed(error) => error.fmt(f),
+            Self::Db(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ExportFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidSchema(_) => None,
+            Self::Load(error) => Some(error),
+            Self::SpecTemplate(error) => Some(error),
+            Self::Declared(error) => Some(error),
+            Self::Typed(error) => Some(error),
+            Self::Db(error) => Some(error.as_ref()),
+        }
+    }
+}
+
 /// `okf-parser duckdb`: the bundle as tables in a DuckDB database.
-pub fn export(path: &Path, options: &ExportOptions<'_>) -> Result<ExportAnswer, ExportError> {
+pub fn export(path: &Path, options: &ExportOptions<'_>) -> Result<ExportAnswer, ExportFailure> {
     match export_bundle(path, options) {
         Ok(report) => Ok(ExportAnswer::Exported(report)),
         Err(ExportError::Collision { schema, tables }) => {
@@ -291,7 +498,12 @@ pub fn export(path: &Path, options: &ExportOptions<'_>) -> Result<ExportAnswer, 
                 existing_tables: tables,
             })
         }
-        Err(error) => Err(error),
+        Err(ExportError::InvalidSchema(schema)) => Err(ExportFailure::InvalidSchema(schema)),
+        Err(ExportError::Load(error)) => Err(ExportFailure::Load(error)),
+        Err(ExportError::SpecTemplate(error)) => Err(ExportFailure::SpecTemplate(error)),
+        Err(ExportError::Declared(error)) => Err(ExportFailure::Declared(error)),
+        Err(ExportError::Typed(error)) => Err(ExportFailure::Typed(error)),
+        Err(ExportError::Db(error)) => Err(ExportFailure::Db(Box::new(error))),
     }
 }
 
@@ -723,21 +935,34 @@ pub fn sorted(value: Value) -> Value {
     }
 }
 
+/// Why a format check did not pass cleanly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UncleanCheck {
+    NeedsRewrite {
+        changed_paths: NonEmpty<String>,
+    },
+    SkippedOnly {
+        skipped: NonEmpty<Skipped>,
+    },
+    NeedsRewriteAndSkipped {
+        changed_paths: NonEmpty<String>,
+        skipped: NonEmpty<Skipped>,
+    },
+}
+
 /// What formatting found and did; `clean`, `succeeded`, and `written` are
 /// derived from this state during serialization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FormatOutcome {
     CheckedClean,
-    CheckedNeedsFormat {
-        changed_paths: Vec<String>,
-        skipped: Vec<Skipped>,
-    },
-    Written {
-        changed_paths: Vec<String>,
+    CheckedUnclean(UncleanCheck),
+    WrittenClean,
+    WrittenChanged {
+        changed_paths: NonEmpty<String>,
     },
     WriteSkipped {
         changed_paths: Vec<String>,
-        skipped: Vec<Skipped>,
+        skipped: NonEmpty<Skipped>,
     },
 }
 
@@ -752,7 +977,9 @@ impl FormatAnswer {
     pub const fn succeeded(&self) -> bool {
         matches!(
             self.outcome,
-            FormatOutcome::CheckedClean | FormatOutcome::Written { .. }
+            FormatOutcome::CheckedClean
+                | FormatOutcome::WrittenClean
+                | FormatOutcome::WrittenChanged { .. }
         )
     }
 }
@@ -772,23 +999,26 @@ impl Serialize for FormatAnswer {
             bool,
         ) = match &self.outcome {
             FormatOutcome::CheckedClean => (true, empty_paths, empty_skipped, true, false),
-            FormatOutcome::CheckedNeedsFormat {
+            FormatOutcome::CheckedUnclean(UncleanCheck::NeedsRewrite { changed_paths }) => {
+                (false, changed_paths.as_slice(), empty_skipped, false, false)
+            }
+            FormatOutcome::CheckedUnclean(UncleanCheck::SkippedOnly { skipped }) => {
+                (false, empty_paths, skipped.as_slice(), false, false)
+            }
+            FormatOutcome::CheckedUnclean(UncleanCheck::NeedsRewriteAndSkipped {
                 changed_paths,
                 skipped,
-            } => (
+            }) => (
                 false,
                 changed_paths.as_slice(),
                 skipped.as_slice(),
                 false,
                 false,
             ),
-            FormatOutcome::Written { changed_paths } => (
-                changed_paths.is_empty(),
-                changed_paths.as_slice(),
-                empty_skipped,
-                true,
-                true,
-            ),
+            FormatOutcome::WrittenClean => (true, empty_paths, empty_skipped, true, true),
+            FormatOutcome::WrittenChanged { changed_paths } => {
+                (false, changed_paths.as_slice(), empty_skipped, true, true)
+            }
             FormatOutcome::WriteSkipped {
                 changed_paths,
                 skipped,
@@ -813,22 +1043,27 @@ impl Serialize for FormatAnswer {
 
 impl From<FormatReport> for FormatAnswer {
     fn from(report: FormatReport) -> Self {
-        let outcome = match (
-            report.written,
-            report.changed_paths.is_empty(),
-            report.skipped.is_empty(),
-        ) {
-            (false, true, true) => FormatOutcome::CheckedClean,
-            (false, ..) => FormatOutcome::CheckedNeedsFormat {
-                changed_paths: report.changed_paths,
-                skipped: report.skipped,
-            },
-            (true, _, true) => FormatOutcome::Written {
-                changed_paths: report.changed_paths,
-            },
-            (true, _, false) => FormatOutcome::WriteSkipped {
-                changed_paths: report.changed_paths,
-                skipped: report.skipped,
+        let changed = NonEmpty::from_vec(report.changed_paths);
+        let skipped = NonEmpty::from_vec(report.skipped);
+        let outcome = match (report.written, changed, skipped) {
+            (false, None, None) => FormatOutcome::CheckedClean,
+            (false, Some(changed_paths), None) => {
+                FormatOutcome::CheckedUnclean(UncleanCheck::NeedsRewrite { changed_paths })
+            }
+            (false, None, Some(skipped)) => {
+                FormatOutcome::CheckedUnclean(UncleanCheck::SkippedOnly { skipped })
+            }
+            (false, Some(changed_paths), Some(skipped)) => {
+                FormatOutcome::CheckedUnclean(UncleanCheck::NeedsRewriteAndSkipped {
+                    changed_paths,
+                    skipped,
+                })
+            }
+            (true, None, None) => FormatOutcome::WrittenClean,
+            (true, Some(changed_paths), None) => FormatOutcome::WrittenChanged { changed_paths },
+            (true, changed_paths, Some(skipped)) => FormatOutcome::WriteSkipped {
+                changed_paths: changed_paths.map(NonEmpty::into_vec).unwrap_or_default(),
+                skipped,
             },
         };
         Self {
@@ -871,80 +1106,151 @@ pub enum SchemaFormat {
     Graphql,
 }
 
-/// Validated target of a `schema` invocation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SchemaRequestTarget {
-    Contracts,
-    Json,
-    Zod { zod_import: ZodImport },
-    Pydantic,
+/// Optional relational schema reference configuration for schema export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelationalSpec {
+    None,
+    Schema { path: String, refs: RefsMode },
+}
+
+impl RelationalSpec {
+    pub fn from_parts(
+        relational_schema: Option<String>,
+        refs: Option<RefsMode>,
+    ) -> Result<Self, SchemaFailure> {
+        match (relational_schema, refs) {
+            (Some(path), refs) => Ok(Self::Schema {
+                path,
+                refs: refs.unwrap_or_default(),
+            }),
+            (None, Some(RefsMode::Embed)) => Err(SchemaFailure::Schema(SchemaError::Export(
+                "--refs=embed needs a relational schema to know what to embed".to_owned(),
+            ))),
+            (None, None | Some(RefsMode::Key)) => Ok(Self::None),
+        }
+    }
+
+    fn into_parts(self) -> (Option<String>, RefsMode) {
+        match self {
+            Self::None => (None, RefsMode::Key),
+            Self::Schema { path, refs } => (Some(path), refs),
+        }
+    }
+}
+
+/// Options shared across every schema target.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SchemaCommonOptions {
+    pub exclude: Vec<String>,
+    pub infer_types: bool,
+    pub casts: Vec<String>,
+    pub spec_template: Option<String>,
+}
+
+/// Validated rendered target (excludes raw contracts).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenderTarget {
+    Json {
+        relational: RelationalSpec,
+    },
+    Zod {
+        zod_import: ZodImport,
+        relational: RelationalSpec,
+    },
+    Pydantic {
+        relational: RelationalSpec,
+    },
     Graphql,
 }
 
-impl SchemaRequestTarget {
+impl RenderTarget {
     pub fn from_parts(
         format: SchemaFormat,
         zod_import: Option<ZodImport>,
-        options: &SchemaOptions,
+        relational_schema: Option<String>,
+        refs: Option<RefsMode>,
     ) -> Result<Self, SchemaFailure> {
-        if options.refs == RefsMode::Embed && options.relational_schema.is_none() {
-            return Err(SchemaFailure::Schema(SchemaError::Export(
-                "--refs=embed needs a relational schema to know what to embed".to_owned(),
-            )));
-        }
         if format == SchemaFormat::Graphql {
-            if options.relational_schema.is_some() {
+            if zod_import.is_some() {
+                return Err(SchemaFailure::Schema(SchemaError::Export(
+                    "--zod-import is only valid for Zod schema output".to_owned(),
+                )));
+            }
+            if relational_schema.is_some() {
                 return Err(SchemaFailure::Schema(SchemaError::Export(
                     "GraphQL schema export does not accept --relational-schema".to_owned(),
                 )));
             }
-            if options.refs == RefsMode::Embed {
+            if let Some(mode) = refs {
+                let message = match mode {
+                    RefsMode::Embed => "GraphQL schema export does not accept --refs=embed",
+                    RefsMode::Key => "GraphQL schema export does not accept --refs",
+                };
                 return Err(SchemaFailure::Schema(SchemaError::Export(
-                    "GraphQL schema export does not accept --refs=embed".to_owned(),
+                    message.to_owned(),
                 )));
             }
+            return Ok(Self::Graphql);
         }
         if format != SchemaFormat::Zod && zod_import.is_some() {
             return Err(SchemaFailure::Schema(SchemaError::Export(
                 "--zod-import is only valid for Zod schema output".to_owned(),
             )));
         }
+        let relational = RelationalSpec::from_parts(relational_schema, refs)?;
         Ok(match format {
-            SchemaFormat::Json => Self::Json,
+            SchemaFormat::Json => Self::Json { relational },
             SchemaFormat::Zod => Self::Zod {
                 zod_import: zod_import.unwrap_or_default(),
+                relational,
             },
-            SchemaFormat::Pydantic => Self::Pydantic,
-            SchemaFormat::Graphql => Self::Graphql,
+            SchemaFormat::Pydantic => Self::Pydantic { relational },
+            SchemaFormat::Graphql => unreachable!("handled before RelationalSpec::from_parts"),
         })
-    }
-
-    pub fn validate_options(self, options: &SchemaOptions) -> Result<(), SchemaFailure> {
-        if options.refs == RefsMode::Embed && options.relational_schema.is_none() {
-            return Err(SchemaFailure::Schema(SchemaError::Export(
-                "--refs=embed needs a relational schema to know what to embed".to_owned(),
-            )));
-        }
-        if matches!(self, Self::Graphql) {
-            if options.relational_schema.is_some() {
-                return Err(SchemaFailure::Schema(SchemaError::Export(
-                    "GraphQL schema export does not accept --relational-schema".to_owned(),
-                )));
-            }
-            if options.refs == RefsMode::Embed {
-                return Err(SchemaFailure::Schema(SchemaError::Export(
-                    "GraphQL schema export does not accept --refs=embed".to_owned(),
-                )));
-            }
-        }
-        Ok(())
     }
 }
 
-/// A rendered schema across all schema targets.
+/// Validated target of a `schema` invocation (raw contracts or one rendering).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SchemaTarget {
+    Contracts { relational: RelationalSpec },
+    Render(RenderTarget),
+}
+
+impl SchemaTarget {
+    pub fn from_contracts_parts(
+        zod_import: Option<ZodImport>,
+        relational_schema: Option<String>,
+        refs: Option<RefsMode>,
+    ) -> Result<Self, SchemaFailure> {
+        if zod_import.is_some() {
+            return Err(SchemaFailure::Schema(SchemaError::Export(
+                "--zod-import is only valid for Zod schema output".to_owned(),
+            )));
+        }
+        Ok(Self::Contracts {
+            relational: RelationalSpec::from_parts(relational_schema, refs)?,
+        })
+    }
+}
+
+/// Validated plan for rendering a schema (CLI and MCP).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderSchemaPlan {
+    pub common: SchemaCommonOptions,
+    pub target: RenderTarget,
+}
+
+/// Validated plan for any schema request (protocol).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaPlan {
+    pub common: SchemaCommonOptions,
+    pub target: SchemaTarget,
+}
+
+/// A rendered schema (never raw contracts).
 #[derive(Debug)]
-pub enum SchemaAnswer {
-    Contracts(Vec<Contract>),
+pub enum RenderedSchema {
     Json(Value),
     Zod(String),
     Pydantic(String),
@@ -952,6 +1258,13 @@ pub enum SchemaAnswer {
         sdl: GraphqlSdl,
         contracts: Vec<Contract>,
     },
+}
+
+/// Raw contracts or one rendered schema.
+#[derive(Debug)]
+pub enum SchemaAnswer {
+    Contracts(Vec<Contract>),
+    Rendered(RenderedSchema),
 }
 
 /// Why no schema was rendered.
@@ -980,52 +1293,78 @@ impl std::error::Error for SchemaFailure {
     }
 }
 
-/// `okf-parser schema`: the bundle's contracts in one validated target.
-pub fn schema_target(
+fn build_schema_options(
+    common: &SchemaCommonOptions,
+    relational: &RelationalSpec,
+) -> SchemaOptions {
+    let (relational_schema, refs) = relational.clone().into_parts();
+    SchemaOptions {
+        exclude: common.exclude.clone(),
+        infer_types: common.infer_types,
+        casts: common.casts.clone(),
+        spec_template: common.spec_template.clone(),
+        relational_schema,
+        refs,
+    }
+}
+
+/// `okf-parser schema`: render one validated schema target.
+pub fn render_schema(
     path: &Path,
-    target: SchemaRequestTarget,
-    options: &SchemaOptions,
-) -> Result<SchemaAnswer, SchemaFailure> {
-    target.validate_options(options)?;
+    plan: &RenderSchemaPlan,
+) -> Result<RenderedSchema, SchemaFailure> {
     let failed = SchemaFailure::Schema;
-    let contracts = build_contracts(path, options).map_err(failed)?;
-    Ok(match target {
-        SchemaRequestTarget::Contracts => SchemaAnswer::Contracts(contracts),
-        SchemaRequestTarget::Json => {
+    let relational = match &plan.target {
+        RenderTarget::Json { relational }
+        | RenderTarget::Zod { relational, .. }
+        | RenderTarget::Pydantic { relational } => relational,
+        RenderTarget::Graphql => &RelationalSpec::None,
+    };
+    let options = build_schema_options(&plan.common, relational);
+    let contracts = build_contracts(path, &options).map_err(failed)?;
+    Ok(match &plan.target {
+        RenderTarget::Json { .. } => {
             let root = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-            SchemaAnswer::Json(render_json_schema(
+            RenderedSchema::Json(render_json_schema(
                 &root.display().to_string(),
                 &contracts,
                 options.infer_types,
                 &options.casts,
             ))
         }
-        SchemaRequestTarget::Zod { zod_import } => {
-            SchemaAnswer::Zod(render_zod(&contracts, zod_import).map_err(failed)?)
+        RenderTarget::Zod { zod_import, .. } => {
+            RenderedSchema::Zod(render_zod(&contracts, *zod_import).map_err(failed)?)
         }
-        SchemaRequestTarget::Graphql => {
+        RenderTarget::Graphql => {
             let sdl = render_graphql(&contracts).map_err(failed)?;
-            SchemaAnswer::Graphql { sdl, contracts }
+            RenderedSchema::Graphql { sdl, contracts }
         }
-        SchemaRequestTarget::Pydantic => {
+        RenderTarget::Pydantic { .. } => {
             let contracts = serde_json::to_value(&contracts)
                 .map_err(|error| SchemaFailure::Python(io::Error::other(error.to_string())))?;
-            SchemaAnswer::Pydantic(
+            RenderedSchema::Pydantic(
                 crate::python::render_pydantic(&contracts).map_err(SchemaFailure::Python)?,
             )
         }
     })
 }
 
-/// `okf-parser schema`: convenience wrapper accepting a `SchemaFormat`.
-pub fn schema(
-    path: &Path,
-    format: SchemaFormat,
-    options: &SchemaOptions,
-    zod_import: Option<ZodImport>,
-) -> Result<SchemaAnswer, SchemaFailure> {
-    let target = SchemaRequestTarget::from_parts(format, zod_import, options)?;
-    schema_target(path, target, options)
+/// `okf-parser __schema`: compile raw contracts or render one validated target.
+pub fn schema_plan(path: &Path, plan: &SchemaPlan) -> Result<SchemaAnswer, SchemaFailure> {
+    match &plan.target {
+        SchemaTarget::Contracts { relational } => {
+            let options = build_schema_options(&plan.common, relational);
+            let contracts = build_contracts(path, &options).map_err(SchemaFailure::Schema)?;
+            Ok(SchemaAnswer::Contracts(contracts))
+        }
+        SchemaTarget::Render(target) => {
+            let render_plan = RenderSchemaPlan {
+                common: plan.common.clone(),
+                target: target.clone(),
+            };
+            render_schema(path, &render_plan).map(SchemaAnswer::Rendered)
+        }
+    }
 }
 
 /// Why `search` found nothing to answer.
@@ -1125,7 +1464,7 @@ mod tests {
 
         let outcome = init(&dir.0, &[], "docs/{slug}.md", true, true).unwrap();
         assert!(outcome.collided());
-        let (specs, schemas) = outcome.parts();
+        let (specs, schemas) = outcome.scaffolds();
         let schemas = schemas.expect("infer_schema=true produces schemas scaffold");
         assert!(!specs.collisions.is_empty());
         assert!(!schemas.collisions.is_empty());
@@ -1141,16 +1480,7 @@ mod tests {
 
     #[test]
     fn check_rejects_normative_spec_without_require_spec() {
-        let dir = TempDir::new("check-normative");
-        let err = check(
-            &dir.0,
-            &[],
-            CheckOptions {
-                normative_spec: true,
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
+        let err = CheckOptions::from_parts(None, true, false, None).unwrap_err();
         assert!(matches!(err, CheckFailure::NormativeRequiresSpec));
     }
 
@@ -1190,45 +1520,57 @@ mod tests {
 
     #[test]
     fn schema_rejects_invalid_target_option_combinations() {
-        let dir = TempDir::new("schema-invalid");
-        let graphql_with_rel = SchemaOptions {
-            relational_schema: Some("okf.schema.sql".into()),
-            ..Default::default()
-        };
+        let graphql_with_rel = RenderTarget::from_parts(
+            SchemaFormat::Graphql,
+            None,
+            Some("okf.schema.sql".into()),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(
+            graphql_with_rel.to_string(),
+            "GraphQL schema export does not accept --relational-schema"
+        );
+
+        let graphql_with_embed =
+            RenderTarget::from_parts(SchemaFormat::Graphql, None, None, Some(RefsMode::Embed))
+                .unwrap_err();
+        assert_eq!(
+            graphql_with_embed.to_string(),
+            "GraphQL schema export does not accept --refs=embed"
+        );
+
+        let graphql_with_key =
+            RenderTarget::from_parts(SchemaFormat::Graphql, None, None, Some(RefsMode::Key))
+                .unwrap_err();
+        assert_eq!(
+            graphql_with_key.to_string(),
+            "GraphQL schema export does not accept --refs"
+        );
+
+        let json_with_astro =
+            RenderTarget::from_parts(SchemaFormat::Json, Some(ZodImport::Astro), None, None)
+                .unwrap_err();
         assert!(matches!(
-            schema(&dir.0, SchemaFormat::Graphql, &graphql_with_rel, None),
-            Err(SchemaFailure::Schema(SchemaError::Export(_)))
+            json_with_astro,
+            SchemaFailure::Schema(SchemaError::Export(_))
         ));
 
-        let graphql_with_embed = SchemaOptions {
-            refs: RefsMode::Embed,
-            ..Default::default()
-        };
+        let json_with_zod =
+            RenderTarget::from_parts(SchemaFormat::Json, Some(ZodImport::Zod), None, None)
+                .unwrap_err();
         assert!(matches!(
-            schema(&dir.0, SchemaFormat::Graphql, &graphql_with_embed, None),
-            Err(SchemaFailure::Schema(SchemaError::Export(_)))
+            json_with_zod,
+            SchemaFailure::Schema(SchemaError::Export(_))
         ));
 
-        let json_with_astro = SchemaOptions::default();
-        assert!(matches!(
-            schema(
-                &dir.0,
-                SchemaFormat::Json,
-                &json_with_astro,
-                Some(ZodImport::Astro)
-            ),
-            Err(SchemaFailure::Schema(SchemaError::Export(_)))
-        ));
-
-        let embed_without_rel = SchemaOptions {
-            refs: RefsMode::Embed,
-            relational_schema: None,
-            ..Default::default()
-        };
-        assert!(matches!(
-            schema(&dir.0, SchemaFormat::Json, &embed_without_rel, None),
-            Err(SchemaFailure::Schema(SchemaError::Export(_)))
-        ));
+        let embed_without_rel =
+            RenderTarget::from_parts(SchemaFormat::Json, None, None, Some(RefsMode::Embed))
+                .unwrap_err();
+        assert_eq!(
+            embed_without_rel.to_string(),
+            "--refs=embed needs a relational schema to know what to embed"
+        );
     }
 
     #[test]
@@ -1252,20 +1594,28 @@ mod tests {
 
         let dirty = serde_json::to_value(FormatAnswer {
             markdown_count: 1,
-            outcome: FormatOutcome::CheckedNeedsFormat {
-                changed_paths: vec!["a.md".into()],
-                skipped: vec![],
-            },
+            outcome: FormatOutcome::CheckedUnclean(UncleanCheck::NeedsRewrite {
+                changed_paths: NonEmpty::from_vec(vec!["a.md".into()]).unwrap(),
+            }),
         })
         .unwrap();
         assert_eq!(dirty["clean"], false);
         assert_eq!(dirty["succeeded"], false);
         assert_eq!(dirty["written"], false);
 
+        let written_clean = serde_json::to_value(FormatAnswer {
+            markdown_count: 1,
+            outcome: FormatOutcome::WrittenClean,
+        })
+        .unwrap();
+        assert_eq!(written_clean["clean"], true);
+        assert_eq!(written_clean["succeeded"], true);
+        assert_eq!(written_clean["written"], true);
+
         let written = serde_json::to_value(FormatAnswer {
             markdown_count: 1,
-            outcome: FormatOutcome::Written {
-                changed_paths: vec!["a.md".into()],
+            outcome: FormatOutcome::WrittenChanged {
+                changed_paths: NonEmpty::from_vec(vec!["a.md".into()]).unwrap(),
             },
         })
         .unwrap();
@@ -1277,10 +1627,11 @@ mod tests {
             markdown_count: 1,
             outcome: FormatOutcome::WriteSkipped {
                 changed_paths: vec![],
-                skipped: vec![Skipped {
+                skipped: NonEmpty::from_vec(vec![Skipped {
                     path: "bad.md".into(),
                     reason: "not UTF-8".into(),
-                }],
+                }])
+                .unwrap(),
             },
         })
         .unwrap();

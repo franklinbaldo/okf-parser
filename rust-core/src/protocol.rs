@@ -12,11 +12,12 @@ use serde_json::{Map, Value};
 use std::path::PathBuf;
 
 use okf_db::declared::{DeclaredSchema, parse_declared_schema};
-use okf_db::export::{ExportError, ExportOptions};
+use okf_db::export::ExportOptions;
 use okf_db::import::{ConflictPolicy, ImportReport, TypedImportRequest};
 use okf_db::query::{QueryError, QueryOptions, QueryResult, query_bundle};
 use okf_db::relational::{RelationalSchema, RelationalSchemaError, parse_relational_schema};
 use okf_db::source::SourceRows;
+use okf_db::typed::TypedTableError;
 use okf_engine::check::{CheckError, CheckReport};
 use okf_engine::format::FormatTreeError;
 use okf_engine::search::{Detail, Mode, SearchError, SearchOutput, SearchRequest, SearchResults};
@@ -25,8 +26,9 @@ use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize};
 
 use crate::commands::{
-    ApplyAnswer, ApplyFailure, ApplyInput, CheckFailure, CheckOptions, ExportAnswer, InitError,
-    InitOutcome, SchemaAnswer, SchemaFailure, SchemaRequestTarget, TypedApplyRequest,
+    self, ApplyAnswer, ApplyFailure, ApplyInput, CheckFailure, CheckOptions, ExportAnswer,
+    ExportFailure, InitError, InitOutcome, RenderedSchema, SchemaAnswer, SchemaCommonOptions,
+    SchemaFailure, SchemaPlan, TypedApplyRequest,
 };
 
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -80,6 +82,9 @@ impl ProtocolError {
     /// `kind` says whether the request (`request`) or the environment (`io`)
     /// is at fault; only this layer turns errors into prose.
     fn from_write(error: &WriteError, command: &str) -> Self {
+        if let WriteError::Load(load) = error {
+            return Self::from_load(load);
+        }
         let kind = if error.is_request() {
             ErrorKind::Request
         } else {
@@ -92,6 +97,30 @@ impl ProtocolError {
             other => other.to_string(),
         };
         Self { kind, message }
+    }
+
+    fn from_query(error: &QueryError) -> Self {
+        match error {
+            QueryError::SpecTemplate(_) => Self::spec_template(error),
+            QueryError::Declared(_) => Self::declared_schema(error),
+            QueryError::Query(_) | QueryError::NotAQuery => Self {
+                kind: ErrorKind::Query,
+                message: error.to_string(),
+            },
+            QueryError::Typed(TypedTableError::Db(_)) | QueryError::Db(_) => Self::io(error),
+            QueryError::Typed(_) => Self::request(error),
+        }
+    }
+
+    fn from_export(error: &ExportFailure) -> Self {
+        match error {
+            ExportFailure::SpecTemplate(_) => Self::spec_template(error),
+            ExportFailure::Load(load) => Self::from_load(load),
+            ExportFailure::Declared(_) => Self::declared_schema(error),
+            ExportFailure::InvalidSchema(_) => Self::request(error),
+            ExportFailure::Typed(TypedTableError::Db(_)) | ExportFailure::Db(_) => Self::io(error),
+            ExportFailure::Typed(_) => Self::request(error),
+        }
     }
 }
 
@@ -280,14 +309,14 @@ impl ProtocolError {
 /// `__check`: the native check report, for the Python shell's `validate_path`.
 pub fn check(request: &str) -> Result<Response<CheckReport>, serde_json::Error> {
     let request: CheckRequest = serde_json::from_str(request)?;
-    let options = CheckOptions {
-        require_spec: request.require_spec.as_deref(),
-        normative_spec: request.normative_spec,
-        classify: request.classify,
-        relational_schema: request.relational_schema.as_deref(),
-    };
-    let outcome = crate::commands::check(&request.path, &request.exclude, options)
-        .map_err(|error| ProtocolError::from_check(&error));
+    let outcome = CheckOptions::from_parts(
+        request.require_spec.as_deref(),
+        request.normative_spec,
+        request.classify,
+        request.relational_schema.as_deref(),
+    )
+    .and_then(|options| crate::commands::check(&request.path, &request.exclude, options))
+    .map_err(|error| ProtocolError::from_check(&error));
     Ok(outcome.into())
 }
 
@@ -346,13 +375,8 @@ pub fn export_duckdb(request: &str) -> Result<Response<ExportAnswer>, serde_json
         exclude: &request.exclude,
         spec_template: request.spec_template.as_deref(),
     };
-    let outcome = crate::commands::export(&request.path, &options).map_err(|error| match &error {
-        ExportError::SpecTemplate(_) => ProtocolError::spec_template(&error),
-        ExportError::Load(load) => ProtocolError::from_load(load),
-        ExportError::Declared(_) => ProtocolError::declared_schema(&error),
-        ExportError::Db(_) => ProtocolError::io(&error),
-        _ => ProtocolError::request(&error),
-    });
+    let outcome = crate::commands::export(&request.path, &options)
+        .map_err(|error| ProtocolError::from_export(&error));
     Ok(outcome.into())
 }
 
@@ -376,17 +400,8 @@ pub fn sql(request: &str) -> Result<Response<QueryResult>, serde_json::Error> {
         spec_template: request.spec_template.as_deref(),
         limit: request.limit,
     };
-    let outcome =
-        query_bundle(&request.bundle, &request.query, options).map_err(|error| match &error {
-            QueryError::SpecTemplate(_) => ProtocolError::spec_template(&error),
-            QueryError::Declared(_) => ProtocolError::declared_schema(&error),
-            QueryError::Query(_) | QueryError::NotAQuery => ProtocolError {
-                kind: ErrorKind::Query,
-                message: error.to_string(),
-            },
-            QueryError::Typed(_) => ProtocolError::request(&error),
-            QueryError::Db(_) => ProtocolError::io(&error),
-        });
+    let outcome = query_bundle(&request.bundle, &request.query, options)
+        .map_err(|error| ProtocolError::from_query(&error));
     Ok(outcome.into())
 }
 
@@ -544,43 +559,68 @@ fn schema_error(error: &okf_db::schema::SchemaError) -> ProtocolError {
 }
 
 fn run_schema(request: SchemaRequestJson) -> Result<SchemaProtocolAnswer, ProtocolError> {
-    use okf_db::schema::{SchemaError, SchemaOptions, ZodImport};
-    let options = SchemaOptions {
-        exclude: request.exclude,
-        infer_types: request.infer_types,
-        casts: request.casts,
-        spec_template: request.spec_template,
-        relational_schema: request.relational_schema,
-        refs: request.refs,
-    };
-    if !matches!(request.target, SchemaTarget::Zod) && request.zod_import != ZodImport::Zod {
-        return Err(schema_error(&SchemaError::Export(
-            "--zod-import is only valid for Zod schema output".to_owned(),
-        )));
-    }
+    use okf_db::schema::{RefsMode, ZodImport};
+    let explicit_zod_import = (request.zod_import != ZodImport::Zod).then_some(request.zod_import);
+    let explicit_refs = (request.refs != RefsMode::Key).then_some(request.refs);
     let target = match request.target {
-        SchemaTarget::Contracts => SchemaRequestTarget::Contracts,
-        SchemaTarget::Json => SchemaRequestTarget::Json,
-        SchemaTarget::Zod => SchemaRequestTarget::Zod {
-            zod_import: request.zod_import,
+        SchemaTarget::Contracts => commands::SchemaTarget::from_contracts_parts(
+            explicit_zod_import,
+            request.relational_schema,
+            explicit_refs,
+        ),
+        SchemaTarget::Json => commands::RenderTarget::from_parts(
+            commands::SchemaFormat::Json,
+            explicit_zod_import,
+            request.relational_schema,
+            explicit_refs,
+        )
+        .map(commands::SchemaTarget::Render),
+        SchemaTarget::Zod => commands::RenderTarget::from_parts(
+            commands::SchemaFormat::Zod,
+            explicit_zod_import,
+            request.relational_schema,
+            explicit_refs,
+        )
+        .map(commands::SchemaTarget::Render),
+        SchemaTarget::Pydantic => commands::RenderTarget::from_parts(
+            commands::SchemaFormat::Pydantic,
+            explicit_zod_import,
+            request.relational_schema,
+            explicit_refs,
+        )
+        .map(commands::SchemaTarget::Render),
+        SchemaTarget::Graphql => commands::RenderTarget::from_parts(
+            commands::SchemaFormat::Graphql,
+            explicit_zod_import,
+            request.relational_schema,
+            explicit_refs,
+        )
+        .map(commands::SchemaTarget::Render),
+    }
+    .map_err(|failure| match failure {
+        SchemaFailure::Schema(error) => schema_error(&error),
+        SchemaFailure::Python(error) => ProtocolError::io(&error),
+    })?;
+    let plan = SchemaPlan {
+        common: SchemaCommonOptions {
+            exclude: request.exclude,
+            infer_types: request.infer_types,
+            casts: request.casts,
+            spec_template: request.spec_template,
         },
-        SchemaTarget::Pydantic => SchemaRequestTarget::Pydantic,
-        SchemaTarget::Graphql => SchemaRequestTarget::Graphql,
+        target,
     };
-    let answer =
-        crate::commands::schema_target(&request.path, target, &options).map_err(|failure| {
-            match failure {
-                SchemaFailure::Schema(error) => schema_error(&error),
-                SchemaFailure::Python(error) => ProtocolError::io(&error),
-            }
-        })?;
+    let answer = commands::schema_plan(&request.path, &plan).map_err(|failure| match failure {
+        SchemaFailure::Schema(error) => schema_error(&error),
+        SchemaFailure::Python(error) => ProtocolError::io(&error),
+    })?;
     Ok(match answer {
         SchemaAnswer::Contracts(contracts) => SchemaProtocolAnswer::Contracts { contracts },
-        SchemaAnswer::Json(value) => SchemaProtocolAnswer::Json(value),
-        SchemaAnswer::Zod(text) | SchemaAnswer::Pydantic(text) => {
+        SchemaAnswer::Rendered(RenderedSchema::Json(value)) => SchemaProtocolAnswer::Json(value),
+        SchemaAnswer::Rendered(RenderedSchema::Zod(text) | RenderedSchema::Pydantic(text)) => {
             SchemaProtocolAnswer::Text { text }
         }
-        SchemaAnswer::Graphql { sdl, contracts } => {
+        SchemaAnswer::Rendered(RenderedSchema::Graphql { sdl, contracts }) => {
             SchemaProtocolAnswer::Graphql { sdl, contracts }
         }
     })
@@ -1135,6 +1175,66 @@ mod tests {
         let value = serde_json::to_value(import(&token.to_string()).unwrap()).unwrap();
         assert_eq!(value["error"]["kind"], "request");
     }
+
+    #[test]
+    fn write_load_error_preserves_request_and_io_classification() {
+        let request_load =
+            WriteError::Load(LoadError::NotADirectory(PathBuf::from("/tmp/not-a-dir")));
+        assert_eq!(
+            ProtocolError::from_write(&request_load, "edit").kind,
+            ErrorKind::Request
+        );
+        let io_err = WriteError::Io(std::io::Error::other("disk down"));
+        assert_eq!(
+            ProtocolError::from_write(&io_err, "edit").kind,
+            ErrorKind::Io
+        );
+    }
+
+    #[test]
+    fn query_typed_schema_error_maps_to_request_and_export_db_error_to_io() {
+        let alias_err = QueryError::Typed(TypedTableError::TypeAlias {
+            types: ["Note".into(), "note".into()],
+        });
+        assert_eq!(
+            ProtocolError::from_query(&alias_err).kind,
+            ErrorKind::Request
+        );
+        let export_db = ExportFailure::Db(Box::new(std::io::Error::other("db unavailable")));
+        assert_eq!(ProtocolError::from_export(&export_db).kind, ErrorKind::Io);
+        let export_invalid = ExportFailure::InvalidSchema("1x".into());
+        assert_eq!(
+            ProtocolError::from_export(&export_invalid).kind,
+            ErrorKind::Request
+        );
+    }
+
+    #[test]
+    fn schema_graphql_refs_embed_reports_graphql_specific_error() {
+        let req = serde_json::json!({"path": ".", "target": "graphql", "refs": "embed"});
+        let value = serde_json::to_value(schema(&req.to_string()).unwrap()).unwrap();
+        assert_eq!(value["error"]["kind"], "schema_export");
+        assert_eq!(
+            value["error"]["message"],
+            "GraphQL schema export does not accept --refs=embed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_rejects_non_utf8_markdown_path() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = bundle("non-utf8", &[]);
+        let bad_dir = root.join(OsStr::from_bytes(b"bad-\xff"));
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::write(bad_dir.join("note.md"), "---\ntype: Note\n---\n").unwrap();
+        let request = serde_json::json!({"path": root}).to_string();
+        let value = serde_json::to_value(discover(&request).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(value["error"]["kind"], "request");
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1247,14 +1347,11 @@ pub fn discover(request: &str) -> Result<Response<DiscoverAnswer>, serde_json::E
         }
         let paths = okf_engine::discover(&root, &request.exclude)?
             .iter()
-            .filter_map(|path| path.strip_prefix(&root).ok())
             .map(|path| {
-                path.components()
-                    .map(|part| part.as_os_str().to_string_lossy())
-                    .collect::<Vec<_>>()
-                    .join("/")
+                okf_engine::BundlePath::new(&root, path).map(okf_engine::BundlePath::into_string)
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(LoadError::Path)?;
         Ok(DiscoverAnswer { paths })
     })()
     .map_err(|error| ProtocolError::from_load(&error));

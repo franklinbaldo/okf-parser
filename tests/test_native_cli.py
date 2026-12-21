@@ -379,7 +379,9 @@ def test_check_rejects_normative_spec_without_require_spec(tmp_path: Path) -> No
     [
         ("--format", "graphql", "--relational-schema", "okf.schema.sql"),
         ("--format", "graphql", "--refs", "embed"),
+        ("--format", "graphql", "--refs", "key"),
         ("--format", "json", "--zod-import", "astro"),
+        ("--format", "json", "--zod-import", "zod"),
         ("--format", "json", "--refs", "embed"),
     ],
 )
@@ -388,3 +390,5 @@ def test_schema_rejects_invalid_option_combinations(tmp_path: Path, flags: tuple
     completed = _run_raw("schema", str(tmp_path), *flags)
     assert completed.returncode != 0
     assert completed.stderr
+    if flags == ("--format", "graphql", "--refs", "embed"):
+        assert "GraphQL" in completed.stderr

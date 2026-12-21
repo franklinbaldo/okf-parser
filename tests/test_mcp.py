@@ -531,18 +531,57 @@ def test_mcp_rejects_invalid_option_combinations(tmp_path: Path) -> None:
             "schema",
             {"path": str(bundle), "format": "graphql", "refs": "embed"},
         )
+        graphql_key = session.call(
+            "schema",
+            {"path": str(bundle), "format": "graphql", "refs": "key"},
+        )
         json_astro = session.call(
             "schema",
             {"path": str(bundle), "format": "json", "zod_import": "astro"},
         )
+        json_zod = session.call(
+            "schema",
+            {"path": str(bundle), "format": "json", "zod_import": "zod"},
+        )
+        import_preview_skip = session.call(
+            "import_preview",
+            {
+                "source": "missing.csv",
+                "path": str(bundle),
+                "type": "Node",
+                "overwrite": True,
+                "on_conflict": "skip",
+            },
+        )
+        import_write_skip = session.call(
+            "import_write",
+            {
+                "source": "missing.csv",
+                "path": str(bundle),
+                "type": "Node",
+                "overwrite": True,
+                "on_conflict": "skip",
+            },
+        )
+        search_zero = session.call("search", {"path": str(bundle), "query": "a", "limit": 0})
+        sql_zero = session.call("sql", {"path": str(bundle), "query": "SELECT 1", "limit": 0})
 
     for res in (
         both_apply_preview,
         both_apply_write,
         normative_check,
         import_conflict,
+        import_preview_skip,
+        import_write_skip,
         graphql_rel,
         graphql_embed,
+        graphql_key,
         json_astro,
+        json_zod,
+        search_zero,
+        sql_zero,
     ):
         assert res["isError"] is True, res
+    assert "GraphQL" in graphql_embed["content"][0]["text"]
+    assert "mutually exclusive" in import_preview_skip["content"][0]["text"]
+    assert "mutually exclusive" in import_write_skip["content"][0]["text"]
