@@ -128,3 +128,70 @@ def test_extract_rolls_back_first_file_if_second_replace_fails(
         extract(wheel, exe)
     assert exe.read_bytes() == b"old-exe"
     assert lib.read_bytes() == b"old-lib"
+
+
+def _platform_wheel(path: Path, exe_name: str, payload: bytes, lib_name: str, lib: bytes) -> None:
+    with zipfile.ZipFile(path, mode="w") as archive:
+        archive.writestr(f"okf_parser-1.2.3.data/scripts/{exe_name}", payload)
+        archive.writestr(f"okf_parser-1.2.3.data/scripts/{lib_name}", lib)
+
+
+def _platform_npm(
+    path: Path,
+    exe: tuple[str, bytes],
+    lib: tuple[str, bytes],
+    *,
+    executable_mode: int = 0o755,
+) -> None:
+    exe_name, payload = exe
+    lib_name, lib_bytes = lib
+    with tarfile.open(path, mode="w:gz") as archive:
+        for name, data, mode in (
+            (f"package/bin/{exe_name}", payload, executable_mode),
+            (f"package/bin/{lib_name}", lib_bytes, 0o755),
+        ):
+            member = tarfile.TarInfo(name)
+            member.size = len(data)
+            member.mode = mode
+            archive.addfile(member, io.BytesIO(data))
+
+
+def test_extract_and_verify_macos_dylib(tmp_path: Path) -> None:
+    wheel = tmp_path / "macos.whl"
+    destination = tmp_path / "package" / "bin" / "okf-core"
+    tarball = tmp_path / "macos.tgz"
+    _platform_wheel(wheel, "okf-parser", b"macho-core", "libduckdb.dylib", b"macho-duckdb")
+
+    sha256 = extract(wheel, destination)
+    assert destination.read_bytes() == b"macho-core"
+    assert (destination.parent / "libduckdb.dylib").read_bytes() == b"macho-duckdb"
+
+    _platform_npm(tarball, ("okf-core", b"macho-core"), ("libduckdb.dylib", b"macho-duckdb"))
+    assert verify(wheel, tarball) == sha256
+
+
+def test_extract_and_verify_windows_exe_without_exec_bit(tmp_path: Path) -> None:
+    wheel = tmp_path / "win.whl"
+    destination = tmp_path / "package" / "bin" / "okf-core.exe"
+    tarball = tmp_path / "win.tgz"
+    _platform_wheel(wheel, "okf-parser.exe", b"pe-core", "duckdb.dll", b"pe-duckdb")
+
+    sha256 = extract(wheel, destination)
+    assert destination.read_bytes() == b"pe-core"
+    assert (destination.parent / "duckdb.dll").read_bytes() == b"pe-duckdb"
+
+    _platform_npm(
+        tarball,
+        ("okf-core.exe", b"pe-core"),
+        ("duckdb.dll", b"pe-duckdb"),
+        executable_mode=0o644,
+    )
+    assert verify(wheel, tarball) == sha256
+
+
+def test_extract_rejects_mismatched_destination_filename(tmp_path: Path) -> None:
+    wheel = tmp_path / "win.whl"
+    _platform_wheel(wheel, "okf-parser.exe", b"pe-core", "duckdb.dll", b"pe-duckdb")
+
+    with pytest.raises(ArtifactError, match=r"expected destination filename 'okf-core\.exe'"):
+        extract(wheel, tmp_path / "bin" / "okf-core")

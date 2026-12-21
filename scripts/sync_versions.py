@@ -34,7 +34,13 @@ else:
     from pypi_readme import render
 
 PARSER = "@franklinbaldo/okf-parser"
-NATIVE = "@franklinbaldo/okf-parser-native-linux-x64"
+NATIVE_PACKAGES: tuple[tuple[str, str], ...] = (
+    ("native-npm-darwin-arm64", "@franklinbaldo/okf-parser-native-darwin-arm64"),
+    ("native-npm-darwin-x64", "@franklinbaldo/okf-parser-native-darwin-x64"),
+    ("native-npm-linux-arm64", "@franklinbaldo/okf-parser-native-linux-arm64"),
+    ("native-npm-linux-x64", "@franklinbaldo/okf-parser-native-linux-x64"),
+    ("native-npm-win32-x64", "@franklinbaldo/okf-parser-native-win32-x64"),
+)
 CRATES = ("okf-core", "okf-db", "okf-engine")
 ACTION = re.compile(r"(franklinbaldo/okf-parser@v)[^\s`\"'<>()]+")
 
@@ -53,29 +59,32 @@ def _json_field(text: str, key: str, old: str, new: str) -> str:
     return _replace(text, pattern, json.dumps(new))
 
 
-def _manifest(text: str, name: str, version: str, pins: Mapping[str, str]) -> str:
+def _manifest(text: str, name: str, version: str, pins: Mapping[str, tuple[str, ...]]) -> str:
     data = json.loads(text)
     if data["name"] != name:
         message = f"expected npm package {name!r}, found {data['name']!r}"
         raise ValueError(message)
     text = _json_field(text, "version", data["version"], version)
-    for section, dependency in pins.items():
-        old = data[section][dependency]
-        new = f"^{version}" if section == "peerDependencies" else version
-        text = _json_field(text, dependency, old, new)
+    for section, dependencies in pins.items():
+        for dependency in dependencies:
+            old = data[section][dependency]
+            new = f"^{version}" if section == "peerDependencies" else version
+            text = _json_field(text, dependency, old, new)
     return text
 
 
-def _npm_lock(text: str, version: str, local: str) -> str:
+def _npm_lock(text: str, version: str, directory: str) -> str:
     data = json.loads(text)
     data["version"] = version
     # These are local workspace snapshots, never registry tarballs. Keep all
     # node_modules entries, resolved URLs, integrity hashes and links intact.
-    snapshots = (
-        (("", PARSER), (local, NATIVE))
-        if local == "../native-npm-linux-x64"
-        else (("", f"{PARSER}-duckdb"), (local, PARSER))
-    )
+    if directory == "typescript":
+        snapshots: tuple[tuple[str, str], ...] = (
+            ("", PARSER),
+            *((f"../{pkg_dir}", pkg_name) for pkg_dir, pkg_name in NATIVE_PACKAGES),
+        )
+    else:
+        snapshots = (("", f"{PARSER}-duckdb"), ("../typescript", PARSER))
     for key, name in snapshots:
         package = data["packages"][key]
         if package.get("name") != name:
@@ -83,7 +92,9 @@ def _npm_lock(text: str, version: str, local: str) -> str:
             raise ValueError(message)
         package["version"] = version
         if name == PARSER:
-            package.setdefault("optionalDependencies", {})[NATIVE] = version
+            optional = package.setdefault("optionalDependencies", {})
+            for _pkg_dir, pkg_name in NATIVE_PACKAGES:
+                optional[pkg_name] = version
         elif name == f"{PARSER}-duckdb":
             package.setdefault("peerDependencies", {})[PARSER] = f"^{version}"
     return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
@@ -178,20 +189,19 @@ def derived_files(root: Path) -> dict[Path, str]:
             text = _replace(text, pattern, f'"{version}"')
         outputs[root / relative] = text
 
-    for directory, name, pins in (
-        ("typescript", PARSER, {"optionalDependencies": NATIVE}),
-        ("typescript-duckdb", f"{PARSER}-duckdb", {"peerDependencies": PARSER}),
-        ("native-npm-linux-x64", NATIVE, {}),
-    ):
+    native_names = tuple(pkg_name for _pkg_dir, pkg_name in NATIVE_PACKAGES)
+    manifests: list[tuple[str, str, dict[str, tuple[str, ...]]]] = [
+        ("typescript", PARSER, {"optionalDependencies": native_names}),
+        ("typescript-duckdb", f"{PARSER}-duckdb", {"peerDependencies": (PARSER,)}),
+        *((pkg_dir, pkg_name, {}) for pkg_dir, pkg_name in NATIVE_PACKAGES),
+    ]
+    for directory, name, pins in manifests:
         relative = f"{directory}/package.json"
         outputs[root / relative] = _manifest(read(relative), name, version, pins)
 
-    for directory, local in (
-        ("typescript", "../native-npm-linux-x64"),
-        ("typescript-duckdb", "../typescript"),
-    ):
+    for directory in ("typescript", "typescript-duckdb"):
         relative = f"{directory}/package-lock.json"
-        outputs[root / relative] = _npm_lock(read(relative), version, local)
+        outputs[root / relative] = _npm_lock(read(relative), version, directory)
 
     for relative, names in (
         ("Cargo.lock", CRATES),

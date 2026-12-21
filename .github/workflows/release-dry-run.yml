@@ -7,7 +7,7 @@ on:
       - ".github/workflows/publish.yml"
       - "changelog/**"
       - "docs/releasing.md"
-      - "native-npm-linux-x64/**"
+      - "native-npm-*/**"
       - "pyproject.toml"
       - "rfcs/0003-resumable-multi-registry-release.md"
       - "Cargo.toml"
@@ -462,12 +462,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p release/npm release/native-npm native-npm-linux-x64/bin
+          mkdir -p release/npm release/native-npm
           version=$(uv run --script scripts/project_version.py)
-          wheel=$(find release/python -maxdepth 1 -type f -name "okf_parser-${version}-py3-none-manylinux*_x86_64.whl" -print -quit)
-          test -n "$wheel"
-          uv run --script scripts/native_from_wheel.py extract "$wheel" native-npm-linux-x64/bin/okf-core
-          (cd native-npm-linux-x64 && npm pack --pack-destination ../release/native-npm --silent)
+          while IFS='|' read -r wheel_glob pkg_dir exe_name lib_name stem; do
+            wheel=$(find release/python -maxdepth 1 -type f -name "${wheel_glob//\{version\}/$version}" -print -quit)
+            test -n "$wheel"
+            mkdir -p "${pkg_dir}/bin"
+            uv run --script scripts/native_from_wheel.py extract "$wheel" "${pkg_dir}/bin/${exe_name}"
+            (cd "$pkg_dir" && npm pack --pack-destination ../release/native-npm --silent)
+          done <<'EOF'
+          okf_parser-{version}-py3-none-manylinux*_x86_64.whl|native-npm-linux-x64|okf-core|libduckdb.so|franklinbaldo-okf-parser-native-linux-x64
+          okf_parser-{version}-py3-none-manylinux*_aarch64.whl|native-npm-linux-arm64|okf-core|libduckdb.so|franklinbaldo-okf-parser-native-linux-arm64
+          okf_parser-{version}-py3-none-macosx_*_x86_64.whl|native-npm-darwin-x64|okf-core|libduckdb.dylib|franklinbaldo-okf-parser-native-darwin-x64
+          okf_parser-{version}-py3-none-macosx_*_arm64.whl|native-npm-darwin-arm64|okf-core|libduckdb.dylib|franklinbaldo-okf-parser-native-darwin-arm64
+          okf_parser-{version}-py3-none-win_amd64.whl|native-npm-win32-x64|okf-core.exe|duckdb.dll|franklinbaldo-okf-parser-native-win32-x64
+          EOF
           (cd typescript && npm pack --pack-destination ../release/npm --silent)
           (cd typescript-duckdb && npm pack --pack-destination ../release/npm --silent)
 
@@ -478,21 +487,32 @@ jobs:
           expected_version=$(uv run --script scripts/project_version.py)
           wheel_count=$(find release/python -maxdepth 1 -type f -name "okf_parser-${expected_version}-*.whl" | wc -l)
           test "$wheel_count" -eq 5
-          uv run --script scripts/verify_wheel_scripts.py             release/python/okf_parser-"${expected_version}"-*.whl
+          uv run --script scripts/verify_wheel_scripts.py release/python/okf_parser-"${expected_version}"-*.whl
 
-      - name: Verify npm native companion artifact
+      - name: Verify npm native companion artifacts
         shell: bash
         run: |
           set -euo pipefail
           expected_version=$(node -p "require('./typescript/package.json').version")
-          native="release/native-npm/franklinbaldo-okf-parser-native-linux-x64-${expected_version}.tgz"
-          test -f "$native"
-          native_listing="$(tar -tzf "$native")"
-          grep -qx 'package/bin/okf-core' <<<"$native_listing"
-          grep -qx 'package/bin/libduckdb.so' <<<"$native_listing"
-          grep -qx 'package/package.json' <<<"$native_listing"
-          wheel=$(find release/python -maxdepth 1 -type f -name "okf_parser-${expected_version}-py3-none-manylinux*_x86_64.whl" -print -quit)
-          uv run --script scripts/native_from_wheel.py verify "$wheel" "$native"
+          native_count=$(find release/native-npm -maxdepth 1 -type f -name "franklinbaldo-okf-parser-native-*-${expected_version}.tgz" | wc -l)
+          test "$native_count" -eq 5
+          while IFS='|' read -r wheel_glob pkg_dir exe_name lib_name stem; do
+            native="release/native-npm/${stem}-${expected_version}.tgz"
+            test -f "$native"
+            native_listing="$(tar -tzf "$native")"
+            grep -qx "package/bin/${exe_name}" <<<"$native_listing"
+            grep -qx "package/bin/${lib_name}" <<<"$native_listing"
+            grep -qx 'package/package.json' <<<"$native_listing"
+            wheel=$(find release/python -maxdepth 1 -type f -name "${wheel_glob//\{version\}/$expected_version}" -print -quit)
+            test -n "$wheel"
+            uv run --script scripts/native_from_wheel.py verify "$wheel" "$native"
+          done <<'EOF'
+          okf_parser-{version}-py3-none-manylinux*_x86_64.whl|native-npm-linux-x64|okf-core|libduckdb.so|franklinbaldo-okf-parser-native-linux-x64
+          okf_parser-{version}-py3-none-manylinux*_aarch64.whl|native-npm-linux-arm64|okf-core|libduckdb.so|franklinbaldo-okf-parser-native-linux-arm64
+          okf_parser-{version}-py3-none-macosx_*_x86_64.whl|native-npm-darwin-x64|okf-core|libduckdb.dylib|franklinbaldo-okf-parser-native-darwin-x64
+          okf_parser-{version}-py3-none-macosx_*_arm64.whl|native-npm-darwin-arm64|okf-core|libduckdb.dylib|franklinbaldo-okf-parser-native-darwin-arm64
+          okf_parser-{version}-py3-none-win_amd64.whl|native-npm-win32-x64|okf-core.exe|duckdb.dll|franklinbaldo-okf-parser-native-win32-x64
+          EOF
 
       - name: Generate immutable release manifest
         shell: bash

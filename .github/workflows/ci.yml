@@ -72,6 +72,24 @@ jobs:
           uv run python benchmarks/python_parser.py --sizes 10 --rounds 1 --rust-core target/release/okf-parser > "$RUNNER_TEMP/python-rust-benchmark.json"
           node benchmarks/typescript-parser.mjs --sizes=10 --rounds=1 --rust-core=target/release/okf-parser > "$RUNNER_TEMP/typescript-rust-benchmark.json"
 
+      - name: Stage Linux x64 native engine for TypeScript CI
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/ci-okf-core-linux-x64"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          cp target/release/okf-parser "$stage/okf-core"
+          cp "$DUCKDB_LIBRARY" "$stage/libduckdb.so"
+
+      - name: Upload Linux x64 native engine artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ci-okf-core-linux-x64
+          path: ${{ runner.temp }}/ci-okf-core-linux-x64/
+          if-no-files-found: error
+          retention-days: 1
+
   version-bump:
     name: Version bump and changelog
     if: github.event_name == 'pull_request'
@@ -233,6 +251,7 @@ jobs:
 
   typescript-quality:
     name: TypeScript / Node ${{ matrix.node }}
+    needs: [rust-core]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -284,16 +303,26 @@ jobs:
       - name: Exercise the MCP stdio binary
         run: node typescript/scripts/smoke-mcp-stdio.mjs
 
+      - name: Download Linux x64 native engine artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ci-okf-core-linux-x64
+          path: ${{ runner.temp }}/ci-okf-core-linux-x64
+
       - name: Pack and install into a clean project
         shell: bash
         run: |
           set -euo pipefail
           expected_version=$(node -p "require('./typescript/package.json').version")
-          tarball=$(cd typescript && npm pack --pack-destination "$RUNNER_TEMP" --silent)
+          chmod +x "$RUNNER_TEMP/ci-okf-core-linux-x64/okf-core"
+          mkdir -p native-npm-linux-x64/bin
+          cp "$RUNNER_TEMP/ci-okf-core-linux-x64/okf-core" "$RUNNER_TEMP/ci-okf-core-linux-x64/libduckdb.so" native-npm-linux-x64/bin/
+          native_tarball=$(cd native-npm-linux-x64 && npm pack --pack-destination "$RUNNER_TEMP" --silent)
+          parser_tarball=$(cd typescript && npm pack --pack-destination "$RUNNER_TEMP" --silent)
           mkdir "$RUNNER_TEMP/consumer"
           cd "$RUNNER_TEMP/consumer"
           npm init -y >/dev/null
-          npm install --ignore-scripts "$RUNNER_TEMP/$tarball" >/dev/null
+          npm install --ignore-scripts "$RUNNER_TEMP/$native_tarball" "$RUNNER_TEMP/$parser_tarball" >/dev/null
           EXPECTED_VERSION="$expected_version" node --input-type=module -e "import('@franklinbaldo/okf-parser').then(({ capabilityManifest }) => { if (capabilityManifest.protocol_version !== process.env.EXPECTED_VERSION || capabilityManifest.capabilities.format !== 'stable') process.exit(1) })"
           ./node_modules/.bin/okf-parser-ts --help >/dev/null
           mkdir format-fixture
@@ -306,6 +335,10 @@ jobs:
           ./node_modules/.bin/okf-parser-ts format format-fixture >/dev/null
           grep -qx -- '- item' format-fixture/concept.md
           node "$GITHUB_WORKSPACE/typescript/scripts/smoke-mcp-stdio.mjs" ./node_modules/.bin/okf-parser-ts-mcp
+          mkdir rust-fixture
+          printf -- '---\ntype: Note\n---\n\n# Note\n' > rust-fixture/note.md
+          node_bin="$(command -v node)"
+          env -u OKF_CORE PATH="" "$node_bin" --input-type=module -e "import assert from 'node:assert/strict'; import { loadBundle, resolveRustCore } from '@franklinbaldo/okf-parser'; const exe = resolveRustCore({ environment: { PATH: '' } }); assert.ok(exe && exe.includes('@franklinbaldo/okf-parser-native-linux-x64'), 'expected packaged linux-x64 okf-core, got ' + String(exe)); const bundle = await loadBundle('rust-fixture', { engine: 'auto' }); assert.equal(bundle.concepts.length, 1); assert.equal(bundle.concepts[0].conceptType, 'Note');"
 
   typescript-duckdb-quality:
     name: TypeScript DuckDB / Node ${{ matrix.node }}

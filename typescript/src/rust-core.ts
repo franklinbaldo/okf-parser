@@ -45,11 +45,30 @@ function binaryName(): string {
   return process.platform === "win32" ? "okf-core.exe" : "okf-core";
 }
 
-function nativePackageName(): string | undefined {
-  if (process.platform === "linux" && process.arch === "x64") {
+export function nativePackageNameFor(
+  platform: NodeJS.Platform,
+  arch: string,
+): string | undefined {
+  if (platform === "linux" && arch === "x64") {
     return "@franklinbaldo/okf-parser-native-linux-x64";
   }
+  if (platform === "linux" && arch === "arm64") {
+    return "@franklinbaldo/okf-parser-native-linux-arm64";
+  }
+  if (platform === "darwin" && arch === "x64") {
+    return "@franklinbaldo/okf-parser-native-darwin-x64";
+  }
+  if (platform === "darwin" && arch === "arm64") {
+    return "@franklinbaldo/okf-parser-native-darwin-arm64";
+  }
+  if (platform === "win32" && arch === "x64") {
+    return "@franklinbaldo/okf-parser-native-win32-x64";
+  }
   return undefined;
+}
+
+function nativePackageName(): string | undefined {
+  return nativePackageNameFor(process.platform, process.arch);
 }
 
 function installedNativePackageCore(): string | undefined {

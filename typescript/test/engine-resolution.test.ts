@@ -142,4 +142,22 @@ describe("Rust engine resolution", () => {
     });
     await expect(rustMarkdownFactsBatch(["# ok"], badFacts)).rejects.toBeInstanceOf(RustCoreError);
   });
+
+  test("maps all five supported platform/arch pairs to native companion packages", async () => {
+    const { nativePackageNameFor } = await import("../src/index.js");
+    expect(nativePackageNameFor("linux", "x64")).toBe("@franklinbaldo/okf-parser-native-linux-x64");
+    expect(nativePackageNameFor("linux", "arm64")).toBe(
+      "@franklinbaldo/okf-parser-native-linux-arm64",
+    );
+    expect(nativePackageNameFor("darwin", "x64")).toBe(
+      "@franklinbaldo/okf-parser-native-darwin-x64",
+    );
+    expect(nativePackageNameFor("darwin", "arm64")).toBe(
+      "@franklinbaldo/okf-parser-native-darwin-arm64",
+    );
+    expect(nativePackageNameFor("win32", "x64")).toBe("@franklinbaldo/okf-parser-native-win32-x64");
+    expect(nativePackageNameFor("freebsd", "x64")).toBeUndefined();
+    expect(nativePackageNameFor("win32", "arm64")).toBeUndefined();
+    expect(nativePackageNameFor("linux", "ia32")).toBeUndefined();
+  });
 });
