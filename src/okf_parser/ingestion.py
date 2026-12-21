@@ -16,7 +16,7 @@ from okf_parser.parser import (
     markdown_facts_batch,
     parse_texts,
 )
-from okf_parser.rust_core import native_result
+from okf_parser.rust_core import native_result, normalize_exclude
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
@@ -53,6 +53,37 @@ class DocumentEnvelope:
     parsed_digest: str | None = None
     error: str | None = None
 
+    def __post_init__(self) -> None:
+        """Enforce envelope invariants across ordinal, size, classification, error, and digests."""
+        if self.ordinal < 0:
+            msg = "DocumentEnvelope.ordinal must be non-negative"
+            raise ValueError(msg)
+        if self.size is not None and self.size < 0:
+            msg = "DocumentEnvelope.size must be non-negative"
+            raise ValueError(msg)
+        if self.classification == "invalid":
+            if self.error is None:
+                msg = "invalid DocumentEnvelope requires an error message"
+                raise ValueError(msg)
+            if any(
+                value is not None
+                for value in (
+                    self.body,
+                    self.frontmatter,
+                    self.facts,
+                    self.source_digest,
+                    self.parsed_digest,
+                )
+            ):
+                msg = "invalid DocumentEnvelope must not carry parsed payload fields"
+                raise ValueError(msg)
+        elif self.error is not None:
+            msg = "non-invalid DocumentEnvelope must not carry an error message"
+            raise ValueError(msg)
+        if self.parsed_digest is not None and self.source_digest is None:
+            msg = "DocumentEnvelope with parsed_digest requires source_digest"
+            raise ValueError(msg)
+
 
 def ingest_documents(
     root: Path,
@@ -65,19 +96,14 @@ def ingest_documents(
     decode file contents. Other capabilities read each file once and reuse the same
     decoded text and frontmatter boundary result.
     """
+    patterns = normalize_exclude(exclude)
     root = root.resolve()
     if not root.is_dir():
         msg = f"bundle root is not a directory: {root}"
         raise NotADirectoryError(msg)
 
-    if isinstance(exclude, str):
-        # A bare string is iterable, so it would otherwise become one
-        # single-character pattern per letter and quietly exclude nothing.
-        msg = f"exclude takes a sequence of patterns, not the single string {exclude!r}"
-        raise TypeError(msg)
-
     requested = frozenset(capabilities) | {IngestionCapability.IDENTITY}
-    paths = discover(root, exclude)
+    paths = discover(root, patterns)
 
     for start in range(0, len(paths), _BATCH):
         yield from _ingest_batch(root, paths[start : start + _BATCH], start, requested)
@@ -105,8 +131,27 @@ def discover(root: Path, exclude: Sequence[str] = ()) -> tuple[Path, ...]:
     path decides, so ``!vendor/knowledge`` re-includes below ``vendor``. An
     unreadable ``.okfignore`` is a ``ValueError`` naming it.
     """
-    result = native_result("__discover", _DiscoverRequest(path=str(root), exclude=tuple(exclude)))
+    patterns = normalize_exclude(exclude)
+    result = native_result("__discover", _DiscoverRequest(path=str(root), exclude=patterns))
     return tuple(root / relative for relative in _Discovered.model_validate(result).paths)
+
+
+@dataclass(frozen=True, slots=True)
+class _StagedRead:
+    ordinal: int
+    path: Path
+    relative: str
+    size: int
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class _StagedParsed:
+    ordinal: int
+    path: Path
+    relative: str
+    size: int
+    parsed: ParsedText
 
 
 def _ingest_batch(
@@ -117,64 +162,59 @@ def _ingest_batch(
 ) -> Iterator[DocumentEnvelope]:
     """Stat, and when needed read and parse, one batch in path order."""
     needs_text = bool(requested - {IngestionCapability.IDENTITY})
-    envelopes: list[DocumentEnvelope | None] = []
-    texts: list[tuple[int, int, str]] = []
+    resolved: dict[int, DocumentEnvelope] = {}
+    staged_reads: list[_StagedRead] = []
     for offset, path in enumerate(paths):
+        ordinal = first_ordinal + offset
         relative = path.relative_to(root).as_posix()
         classification = "reserved" if is_reserved_document(path) else "candidate"
         size: int | None = None
         try:
-            size = path.stat().st_size
             if needs_text:
-                texts.append((offset, size, path.read_bytes().decode("utf-8")))
-                envelopes.append(None)
+                raw = path.read_bytes()
+                size = len(raw)
+                staged_reads.append(_StagedRead(ordinal, path, relative, size, raw.decode("utf-8")))
             else:
-                envelopes.append(
-                    DocumentEnvelope(first_ordinal + offset, relative, size, classification)
-                )
+                size = path.stat().st_size
+                resolved[ordinal] = DocumentEnvelope(ordinal, relative, size, classification)
         except (OSError, UnicodeDecodeError) as exc:
-            envelopes.append(_invalid(first_ordinal + offset, relative, exc, size=size))
+            resolved[ordinal] = _invalid(ordinal, relative, exc, size=size)
 
-    parsed = parse_texts([text for _, _, text in texts], optional=True)
-    valid_offsets: list[int] = []
-    bodies: list[str] = []
-    valid_results: dict[int, tuple[int, ParsedText]] = {}
-    for (offset, size, _), result in zip(texts, parsed, strict=True):
+    parsed_items = parse_texts([item.text for item in staged_reads], optional=True)
+    staged_parsed: list[_StagedParsed] = []
+    for item, result in zip(staged_reads, parsed_items, strict=True):
         if isinstance(result, DocumentParseError):
-            path = paths[offset]
-            relative = path.relative_to(root).as_posix()
-            envelopes[offset] = _invalid(first_ordinal + offset, relative, result, size=size)
+            resolved[item.ordinal] = _invalid(item.ordinal, item.relative, result, size=item.size)
             continue
-        valid_offsets.append(offset)
-        bodies.append(result.body)
-        valid_results[offset] = (size, result)
+        staged_parsed.append(
+            _StagedParsed(item.ordinal, item.path, item.relative, item.size, result)
+        )
 
-    facts_by_offset = (
-        dict(zip(valid_offsets, markdown_facts_batch(bodies), strict=True))
-        if IngestionCapability.MARKDOWN_FACTS in requested and valid_offsets
+    facts_by_ordinal = (
+        {
+            item.ordinal: facts
+            for item, facts in zip(
+                staged_parsed,
+                markdown_facts_batch([item.parsed.body for item in staged_parsed]),
+                strict=True,
+            )
+        }
+        if IngestionCapability.MARKDOWN_FACTS in requested and staged_parsed
         else {}
     )
-    for offset in valid_offsets:
-        size, result = valid_results[offset]
-        path = paths[offset]
-        relative = path.relative_to(root).as_posix()
-        envelopes[offset] = _envelope(
-            first_ordinal + offset,
-            path,
-            relative,
-            size,
-            result,
-            facts_by_offset.get(offset),
+    for item in staged_parsed:
+        resolved[item.ordinal] = _envelope(
+            item.ordinal,
+            item.path,
+            item.relative,
+            item.size,
+            item.parsed,
+            facts_by_ordinal.get(item.ordinal),
             requested,
         )
 
-    resolved: list[DocumentEnvelope] = []
-    for envelope in envelopes:
-        if envelope is None:
-            msg = "ingestion batch left an unpopulated document envelope"
-            raise RuntimeError(msg)
-        resolved.append(envelope)
-    yield from resolved
+    for offset in range(len(paths)):
+        yield resolved[first_ordinal + offset]
 
 
 def _invalid(
@@ -202,9 +242,8 @@ def _envelope(  # noqa: PLR0913 - one document's already-computed parts
     classification = "reserved"
     if not is_reserved_document(path):
         concept_type = None if frontmatter is None else frontmatter.get("type")
-        classification = (
-            f"typed:{concept_type}" if isinstance(concept_type, str) and concept_type else "untyped"
-        )
+        stripped = concept_type.strip() if isinstance(concept_type, str) else ""
+        classification = f"typed:{stripped}" if stripped else "untyped"
     wants_digests = IngestionCapability.DIGESTS in requested
     return DocumentEnvelope(
         ordinal=ordinal,

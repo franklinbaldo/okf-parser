@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Self
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
-from okf_parser.rust_core import native_result
+from okf_parser.rust_core import native_result, normalize_exclude
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 class SkippedDocument(BaseModel):
     """A document formatting left alone, and why."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     path: str
     reason: str
@@ -33,7 +33,7 @@ class SkippedDocument(BaseModel):
 class FormatReport(BaseModel):
     """What formatting a Markdown tree found, and did."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     markdown_count: int
     clean: bool
@@ -44,6 +44,9 @@ class FormatReport(BaseModel):
 
     @model_validator(mode="after")
     def _validate_status_flags(self) -> Self:
+        if self.markdown_count < 0:
+            msg = "FormatReport.markdown_count must be non-negative"
+            raise ValueError(msg)
         expected_clean = not self.changed_paths and not self.skipped
         if self.clean != expected_clean:
             msg = f"FormatReport.clean ({self.clean}) contradicts changed_paths/skipped"
@@ -80,5 +83,5 @@ def format_path(
     exclude: Sequence[str] = (),
 ) -> FormatReport:
     """Check, or with ``write`` rewrite, every Markdown file below ``path``."""
-    request = _FormatRequest(path=str(path), exclude=tuple(exclude), write=write)
+    request = _FormatRequest(path=str(path), exclude=normalize_exclude(exclude), write=write)
     return FormatReport.model_validate(native_result("__format", request))

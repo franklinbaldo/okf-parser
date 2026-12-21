@@ -10,11 +10,11 @@ candidate, rechecks freshness and only then replaces the file.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, model_validator
 
-from okf_parser.rust_core import native_result
+from okf_parser.rust_core import native_result, normalize_exclude
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -39,6 +39,52 @@ class _EditRequest(BaseModel):
     write: bool
 
 
+class _ValidationItem(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    code: str
+    path: str
+    message: str
+
+
+class _EditReport(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    concept_id: str
+    path: str
+    source_digest: str
+    candidate_source_digest: str
+    candidate_parsed_digest: str
+    changed: bool
+    succeeded: bool
+    written: bool
+    validation: tuple[_ValidationItem, ...]
+    conflict_paths: tuple[str, ...]
+    error: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_invariants(self) -> Self:
+        if self.written and (
+            not self.succeeded
+            or not self.changed
+            or self.error is not None
+            or self.validation
+            or self.conflict_paths
+        ):
+            msg = (
+                "EditReport cannot be written unless succeeded and changed "
+                "without error/validation/conflicts"
+            )
+            raise ValueError(msg)
+        if self.succeeded and self.error is not None:
+            msg = "EditReport cannot report an error when succeeded is true"
+            raise ValueError(msg)
+        if not self.succeeded and self.error is None:
+            msg = "EditReport must report an error when succeeded is false"
+            raise ValueError(msg)
+        return self
+
+
 def _edit_concept(  # noqa: PLR0913 -- independent edit safety inputs.
     path: str,
     concept_id: str,
@@ -53,18 +99,20 @@ def _edit_concept(  # noqa: PLR0913 -- independent edit safety inputs.
     except UnicodeEncodeError as exc:
         msg = "body must be valid UTF-8 text"
         raise EditError(msg) from exc
-    return native_result(
+    result = native_result(
         "__edit",
         _EditRequest(
             path=str(Path(path)),
             concept_id=concept_id,
             body=body,
             expected_source_digest=expected_source_digest,
-            exclude=list(exclude),
+            exclude=list(normalize_exclude(exclude)),
             write=write,
         ),
         {"request": EditError},
     )
+    _EditReport.model_validate(result)
+    return dict(result)
 
 
 def preview_concept_edit(

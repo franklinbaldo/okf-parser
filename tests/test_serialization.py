@@ -426,3 +426,26 @@ def test_render_documents_routes_errors_through_native_result(
     payload = '{"protocol": 1}'
     with pytest.raises(RustCoreError, match="invalid okf-parser __render response"):
         render_documents([({"type": "Note"}, "body")])
+
+
+def test_okf_mappings_are_read_only_and_render_checks_cardinality(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typing import Any, cast  # noqa: PLC0415
+
+    from okf_parser.rust_core import RustCoreError  # noqa: PLC0415
+    from okf_parser.serialization import render_documents  # noqa: PLC0415
+
+    rep = OKFRepresentation(metadata={"type": "Note", "a": "1"})
+    doc = to_okf(rep)
+    with pytest.raises(TypeError):
+        cast("dict[str, Any]", rep.metadata)["b"] = "2"
+    with pytest.raises(TypeError):
+        cast("dict[str, Any]", doc.frontmatter)["b"] = "2"
+
+    monkeypatch.setattr(
+        "okf_parser.serialization.native_result",
+        lambda *_args, **_kwargs: {"documents": []},
+    )
+    with pytest.raises(RustCoreError, match="cardinality"):
+        render_documents([({"type": "Note"}, "body")])

@@ -529,3 +529,22 @@ def test_export_duckdb_validates_union_responses(
     )
     with pytest.raises(ValidationError):
         export_duckdb(str(tmp_path), db)
+
+
+def test_schema_options_reject_incompatible_flags_and_invalid_request(tmp_path: Path) -> None:
+    from pydantic import ValidationError  # noqa: PLC0415
+
+    from okf_parser.schema_export import SchemaExportError, SchemaRequest  # noqa: PLC0415
+    from okf_parser.service import schema_bundle  # noqa: PLC0415
+
+    sql = tmp_path / "rel.sql"
+    sql.write_text('CREATE TABLE "Note" (id VARCHAR PRIMARY KEY);', encoding="utf-8")
+
+    with pytest.raises(SchemaExportError, match="GraphQL"):
+        schema_bundle(str(tmp_path), "graphql", relational_schema=str(sql))
+    with pytest.raises(SchemaExportError, match="zod_import"):
+        schema_bundle(str(tmp_path), "json", zod_import="astro")
+    with pytest.raises(ValidationError):
+        SchemaRequest(path=str(tmp_path), target="json", refs="embed", relational_schema=None)
+    with pytest.raises(ValidationError):
+        SchemaRequest(path=str(tmp_path), target="json", zod_import="astro")

@@ -205,3 +205,44 @@ def test_search_validates_tsv_and_full_response_shapes(
         search_bundle(bundle, "needle", detail="compact")
     with pytest.raises(ValidationError):
         search_bundle(bundle, "needle", detail="full")
+
+
+def test_search_rejects_bool_bounds_and_invalid_hit_coordinates(tmp_path: Path) -> None:
+    from pydantic import ValidationError  # noqa: PLC0415
+
+    from okf_parser.search import _FullSearchHit  # noqa: PLC0415
+
+    _write_concept(tmp_path / "a.md", "Tese", "needle")
+    bundle = load_bundle(tmp_path)
+
+    with pytest.raises(SearchError, match="limit must be at least 1"):
+        search_bundle(bundle, "needle", limit=False)
+    with pytest.raises(SearchError, match="context must be non-negative"):
+        search_bundle(bundle, "needle", context=True)
+
+    with pytest.raises(ValidationError):
+        _FullSearchHit(
+            rank=0,
+            score=1.0,
+            concept_id="a",
+            concept_type="Tese",
+            path="a.md",
+            location="a.md#B1",
+            body_start_line=1,
+            body_end_line=1,
+            source_digest="sha256:x",
+            text="needle",
+        )
+    with pytest.raises(ValidationError):
+        _FullSearchHit(
+            rank=1,
+            score=1.0,
+            concept_id="a",
+            concept_type="Tese",
+            path="a.md",
+            location="a.md#B2-B1",
+            body_start_line=2,
+            body_end_line=1,
+            source_digest="sha256:x",
+            text="needle",
+        )

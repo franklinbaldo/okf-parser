@@ -25,6 +25,7 @@ from okf_parser.schema_contract import (
     ContractNode,
     FieldContract,
     ListNode,
+    RefNode,
     ScalarNode,
     SchemaExportError,
     contracts_from_json,
@@ -35,6 +36,8 @@ if TYPE_CHECKING:
     from types import ModuleType
 
     from graphql import GraphQLSchema
+
+    from okf_parser.models import ConceptRecord
 
 _GRAPHQL_INSTALL_MESSAGE = (
     "GraphQL execution requires the optional dependency; install okf-parser[graphql]"
@@ -94,6 +97,10 @@ def _graphql_module() -> ModuleType:
         return import_module("graphql")
     except ModuleNotFoundError as exc:
         raise GraphQLAdapterUnavailableError(_GRAPHQL_INSTALL_MESSAGE) from exc
+
+
+def _effective_concept_type(concept: ConceptRecord) -> str:
+    return concept.concept_type.strip()
 
 
 def _native_projection(
@@ -195,7 +202,7 @@ def _typed_values(
             path = row.get("__okf_path")
             if isinstance(path, str):
                 by_path[path] = row
-        values[str(concept_type)] = by_path
+        values[str(concept_type).lower()] = by_path
     return values
 
 
@@ -203,7 +210,7 @@ def _json_ready(value: object) -> object:
     if value is None or isinstance(value, (str, bool, int)):
         result = value
     elif isinstance(value, float):
-        result = None if math.isnan(value) else value
+        result = None if not math.isfinite(value) else value
     elif isinstance(value, Decimal):
         result = str(value)
     elif isinstance(value, (date, datetime)):
@@ -219,23 +226,144 @@ def _json_ready(value: object) -> object:
     return result
 
 
+def _coerce_bool(value: object) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered == "true":
+            return True
+        if lowered == "false":
+            return False
+    msg = f"cannot coerce {value!r} to GraphQL Boolean"
+    raise ValueError(msg)
+
+
+def _coerce_int(value: object) -> int:
+    if isinstance(value, bool):
+        msg = f"cannot coerce boolean {value!r} to GraphQL Int"
+        raise TypeError(msg)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        return int(value.strip())
+    if isinstance(value, Decimal) and value == value.to_integral_value():
+        return int(value)
+    msg = f"cannot coerce {value!r} to GraphQL Int"
+    raise ValueError(msg)
+
+
+def _coerce_bigint(value: object) -> str:
+    if isinstance(value, bool):
+        msg = f"cannot coerce boolean {value!r} to GraphQL BigInt"
+        raise TypeError(msg)
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str):
+        return str(int(value.strip()))
+    msg = f"cannot coerce {value!r} to GraphQL BigInt"
+    raise ValueError(msg)
+
+
+def _coerce_float(value: object) -> float | None:
+    if isinstance(value, bool):
+        msg = f"cannot coerce boolean {value!r} to GraphQL Float"
+        raise TypeError(msg)
+    if isinstance(value, (int, float, Decimal)):
+        number = float(value)
+    elif isinstance(value, str):
+        number = float(value.strip())
+    else:
+        msg = f"cannot coerce {value!r} to GraphQL Float"
+        raise TypeError(msg)
+    return None if not math.isfinite(number) else number
+
+
+def _coerce_decimal(value: object) -> str:
+    if isinstance(value, bool):
+        msg = f"cannot coerce boolean {value!r} to GraphQL Decimal"
+        raise TypeError(msg)
+    return str(value)
+
+
+def _coerce_date(value: object) -> object:
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, str):
+        return date.fromisoformat(value.strip()).isoformat()
+    return _json_ready(value)
+
+
+def _coerce_datetime(value: object) -> object:
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    if isinstance(value, str):
+        return value.strip()
+    return _json_ready(value)
+
+
+def _coerce_uuid(value: object) -> object:
+    if isinstance(value, UUID):
+        return str(value)
+    if isinstance(value, str):
+        return str(UUID(value.strip()))
+    return _json_ready(value)
+
+
+def _coerce_string(value: object) -> object:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return _json_ready(value)
+
+
+_SCALAR_COERCERS = {
+    "Boolean": _coerce_bool,
+    "Int": _coerce_int,
+    "BigInt": _coerce_bigint,
+    "Float": _coerce_float,
+    "Decimal": _coerce_decimal,
+    "Date": _coerce_date,
+    "DateTime": _coerce_datetime,
+    "UUID": _coerce_uuid,
+    "String": _coerce_string,
+}
+
+
+def _coerce_scalar(value: object, scalar: str) -> object:
+    coercer = _SCALAR_COERCERS.get(scalar)
+    return _json_ready(value) if coercer is None else coercer(value)
+
+
 def _graphql_value(value: object, node: ContractNode) -> object:
     if value is None:
         return None
+    while isinstance(node, RefNode):
+        node = node.value
     if isinstance(node, ListNode):
         if not isinstance(value, (list, tuple)):
             return _json_ready(value)
         return [_graphql_value(item, node.item) for item in value]
-    result = _json_ready(value)
     if isinstance(node, ScalarNode):
-        scalar = _scalar_graphql_type(node)
-        if scalar == "BigInt":
-            result = str(value)
-        elif scalar == "Date" and isinstance(value, datetime):
-            result = value.date().isoformat()
-        elif scalar == "Date" and isinstance(value, date):
-            result = value.isoformat()
-    return result
+        return _coerce_scalar(value, _scalar_graphql_type(node))
+    return _json_ready(value)
+
+
+def _lookup_typed_field(
+    typed: Mapping[str, object],
+    frontmatter: Mapping[str, object],
+    name: str,
+) -> object:
+    if name in typed:
+        return typed[name]
+    lowered = name.lower()
+    for key, item in typed.items():
+        if key.lower() == lowered:
+            return item
+    return frontmatter.get(name)
 
 
 class _Runtime:
@@ -247,9 +375,9 @@ class _Runtime:
     ) -> None:
         missing = sorted(
             {
-                concept.concept_type
+                _effective_concept_type(concept)
                 for concept in bundle.concepts
-                if concept.concept_type not in projection.type_names
+                if _effective_concept_type(concept) not in projection.type_names
             }
         )
         if missing:
@@ -258,22 +386,20 @@ class _Runtime:
             raise SchemaExportError(msg)
         self.bundle = bundle
         self.projection = projection
-        self.typed_values = typed_values
+        self.typed_values = {key.lower(): value for key, value in typed_values.items()}
         self.links_by_source: dict[str, list[dict[str, object]]] = {}
         self.links_by_target: dict[str, list[dict[str, object]]] = {}
-        for row in (link.model_dump() for link in bundle.links):
-            link = {
-                "sourceId": row["source_id"],
-                "rawTarget": row["raw_target"],
-                "targetId": row["target_id"] if isinstance(row["target_id"], str) else None,
-                "exists": bool(row["exists"]),
-                "origin": row["origin"],
+        for link in bundle.links:
+            entry: dict[str, object] = {
+                "sourceId": link.source_id,
+                "rawTarget": link.raw_target,
+                "targetId": link.target_id,
+                "exists": link.exists,
+                "origin": link.origin,
             }
-            source_id = str(row["source_id"])
-            self.links_by_source.setdefault(source_id, []).append(link)
-            target_id = row["target_id"]
-            if isinstance(target_id, str):
-                self.links_by_target.setdefault(target_id, []).append(link)
+            self.links_by_source.setdefault(link.source_id, []).append(entry)
+            if link.target_id is not None:
+                self.links_by_target.setdefault(link.target_id, []).append(entry)
         self.diagnostics_by_path: dict[str, list[dict[str, object]]] = {}
         for diagnostic in bundle.validate():
             self.diagnostics_by_path.setdefault(diagnostic.path, []).append(
@@ -285,45 +411,50 @@ class _Runtime:
                 }
             )
 
-    def _record(self, row: Mapping[str, object]) -> dict[str, object]:
-        concept_id = str(row["concept_id"])
-        concept_type = str(row["concept_type"])
-        path = str(row["path"])
-        raw_frontmatter = row.get("frontmatter_json")
-        frontmatter_object = json.loads(raw_frontmatter) if isinstance(raw_frontmatter, str) else {}
+    def _record(self, concept: ConceptRecord) -> dict[str, object]:
+        concept_id = concept.concept_id
+        concept_type = _effective_concept_type(concept)
+        path = concept.path
+        frontmatter_object = json.loads(concept.frontmatter_json)
         frontmatter = dict(frontmatter_object) if isinstance(frontmatter_object, dict) else {}
-        typed = self.typed_values.get(concept_type, {}).get(path, {})
+        typed = self.typed_values.get(concept_type.lower(), {}).get(path, {})
         record: dict[str, object] = {
             "__typename": self.projection.type_names[concept_type],
             "id": concept_id,
-            "logicalKey": (
-                row.get("logical_key") if isinstance(row.get("logical_key"), str) else None
-            ),
+            "logicalKey": concept.logical_key,
             "path": path,
             "type": concept_type,
-            "title": row.get("title") if isinstance(row.get("title"), str) else None,
-            "description": (
-                row.get("description") if isinstance(row.get("description"), str) else None
-            ),
-            "sourceDigest": str(row["source_digest"]),
-            "parsedDigest": str(row["parsed_digest"]),
-            "body": str(row["body"]),
+            "title": concept.title,
+            "description": concept.description,
+            "sourceDigest": concept.source_digest,
+            "parsedDigest": concept.parsed_digest,
+            "body": concept.body,
             "frontmatter": _json_ready(frontmatter),
             "links": self.links_by_source.get(concept_id, []),
             "reverseLinks": self.links_by_target.get(concept_id, []),
             "diagnostics": self.diagnostics_by_path.get(path, []),
         }
         for projected in self.projection.fields.get(concept_type, ()):
-            value = typed.get(projected.original_name, frontmatter.get(projected.original_name))
+            value = _lookup_typed_field(typed, frontmatter, projected.original_name)
             record[projected.graphql_name] = _graphql_value(value, projected.contract.value)
         return record
 
     @staticmethod
     def _pagination(arguments: Mapping[str, object]) -> tuple[int, int]:
-        first_raw = arguments.get("first", 50)
-        offset_raw = arguments.get("offset", 0)
-        first = first_raw if isinstance(first_raw, int) else 50
-        offset = offset_raw if isinstance(offset_raw, int) else 0
+        first_raw = arguments.get("first")
+        offset_raw = arguments.get("offset")
+        if first_raw is None:
+            first = 50
+        elif isinstance(first_raw, bool) or not isinstance(first_raw, int):
+            raise ValueError(_PAGINATION_MESSAGE)
+        else:
+            first = first_raw
+        if offset_raw is None:
+            offset = 0
+        elif isinstance(offset_raw, bool) or not isinstance(offset_raw, int):
+            raise ValueError(_PAGINATION_MESSAGE)
+        else:
+            offset = offset_raw
         if first < 1 or first > _MAX_PAGE_SIZE or offset < 0:
             raise ValueError(_PAGINATION_MESSAGE)
         return first, offset
@@ -338,11 +469,7 @@ class _Runtime:
         concept_id = arguments.get("id")
         if not isinstance(concept_id, str):
             return None
-        matches = [
-            concept.model_dump()
-            for concept in self.bundle.concepts
-            if concept.concept_id == concept_id
-        ]
+        matches = [concept for concept in self.bundle.concepts if concept.concept_id == concept_id]
         return self._record(matches[0]) if matches else None
 
     def resolve_concepts(
@@ -358,11 +485,12 @@ class _Runtime:
             (
                 concept
                 for concept in self.bundle.concepts
-                if not isinstance(concept_type, str) or concept.concept_type == concept_type
+                if not isinstance(concept_type, str)
+                or _effective_concept_type(concept) == concept_type
             ),
             key=lambda concept: concept.concept_id,
         )
-        return [self._record(concept.model_dump()) for concept in selected[offset : offset + first]]
+        return [self._record(concept) for concept in selected[offset : offset + first]]
 
 
 def _build_executable_schema(sdl: str, runtime: _Runtime) -> GraphQLSchema:

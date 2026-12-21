@@ -7,7 +7,7 @@ bundle's records and holds them as immutable, typed tuples.
 from __future__ import annotations
 
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Self, overload
 
@@ -27,6 +27,7 @@ from okf_parser.rust_core import (
     BundleRecords,
     native_binary,
     native_result,
+    normalize_exclude,
     rust_load_bundle,
 )
 from okf_parser.search import search_bundle
@@ -66,6 +67,7 @@ class Bundle:
     diagnostics: tuple[Violation, ...]
     markdown_count: int
     graph_summary: GraphSummary
+    _rust_core: Path | None = field(default=None, repr=False, compare=False)
 
     def validate(self) -> list[Violation]:
         """Return deterministic diagnostics ordered by path, severity, and code."""
@@ -92,7 +94,13 @@ class Bundle:
         files, reach the network or change settings. Values come back as
         Python values by their DuckDB type (``Decimal``, ``date``, ...).
         """
-        return query_bundle(self, query, spec_template=spec_template, limit=limit)
+        return query_bundle(
+            self,
+            query,
+            spec_template=spec_template,
+            limit=limit,
+            executable=self._rust_core,
+        )
 
     @overload
     def search(
@@ -162,6 +170,7 @@ class Bundle:
             concept_type=concept_type,
             path_glob=path_glob,
             detail=detail,
+            executable=self._rust_core,
         )
 
     @property
@@ -214,14 +223,15 @@ def load_bundle(
     which a caller supplies for a one-off run. ``rust_core`` pins a specific
     binary; by default the one installed with this package is used.
     """
+    patterns = normalize_exclude(exclude)
     root = Path(root).resolve()
     if not root.is_dir():
         msg = f"bundle root is not a directory: {root}"
         raise NotADirectoryError(msg)
-    return _bundle(rust_load_bundle(root, native_binary(rust_core), exclude))
+    return _bundle(rust_load_bundle(root, native_binary(rust_core), patterns), rust_core=rust_core)
 
 
-def _bundle(loaded: BundleRecords) -> Bundle:
+def _bundle(loaded: BundleRecords, *, rust_core: Path | None = None) -> Bundle:
     return Bundle(
         root=Path(loaded.root),
         concepts=loaded.concepts,
@@ -230,13 +240,14 @@ def _bundle(loaded: BundleRecords) -> Bundle:
         diagnostics=loaded.diagnostics,
         markdown_count=loaded.markdown_count,
         graph_summary=loaded.graph,
+        _rust_core=rust_core,
     )
 
 
 class Classification(BaseModel):
     """How each candidate Markdown file participated in a check."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     concepts: tuple[str, ...]
     reserved: tuple[str, ...]
@@ -247,7 +258,7 @@ class Classification(BaseModel):
 class CheckReport(BaseModel):
     """The native check report (``okf-engine/src/check.rs``)."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     root: Path
     conformant: bool
@@ -259,11 +270,43 @@ class CheckReport(BaseModel):
 
     @model_validator(mode="after")
     def _validate_conformant(self) -> Self:
+        if self.markdown_count < 0 or self.concept_count < 0 or self.reserved_count < 0:
+            msg = "CheckReport counts must be non-negative"
+            raise ValueError(msg)
         expected = not any(item.severity is Severity.ERROR for item in self.diagnostics)
         if self.conformant != expected:
             msg = f"CheckReport.conformant ({self.conformant}) contradicts diagnostics"
             raise ValueError(msg)
         return self
+
+
+@dataclass(frozen=True, slots=True)
+class _DisabledSpec:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class _AdvisorySpec:
+    template: str
+
+
+@dataclass(frozen=True, slots=True)
+class _NormativeSpec:
+    template: str
+
+
+type _SpecPolicy = _DisabledSpec | _AdvisorySpec | _NormativeSpec
+
+
+def _resolve_spec_policy(require_spec: str | None, *, normative_spec: bool) -> _SpecPolicy:
+    if require_spec is None:
+        if normative_spec:
+            msg = "normative_spec=True requires require_spec"
+            raise ValueError(msg)
+        return _DisabledSpec()
+    if normative_spec:
+        return _NormativeSpec(template=require_spec)
+    return _AdvisorySpec(template=require_spec)
 
 
 class _CheckRequest(BaseModel):
@@ -293,9 +336,16 @@ def check_report(  # noqa: PLR0913 -- the independent public check options.
     Diagnostics, spec rules and classification and, with
     ``relational_schema`` (relative to the bundle root), declared keys.
     """
-    if normative_spec and require_spec is None:
-        msg = "normative_spec=True requires require_spec"
-        raise ValueError(msg)
+    patterns = normalize_exclude(exclude)
+    policy = _resolve_spec_policy(require_spec, normative_spec=normative_spec)
+    match policy:
+        case _DisabledSpec():
+            req_spec = None
+            req_normative = False
+        case _AdvisorySpec(template=req_spec):
+            req_normative = False
+        case _NormativeSpec(template=req_spec):
+            req_normative = True
     root = Path(path).resolve()
     if not root.is_dir():
         msg = f"bundle root is not a directory: {root}"
@@ -304,9 +354,9 @@ def check_report(  # noqa: PLR0913 -- the independent public check options.
         "__check",
         _CheckRequest(
             path=str(root),
-            exclude=list(exclude),
-            require_spec=require_spec,
-            normative_spec=normative_spec,
+            exclude=list(patterns),
+            require_spec=req_spec,
+            normative_spec=req_normative,
             classify=classify,
             relational_schema=None if relational_schema is None else str(relational_schema),
         ),

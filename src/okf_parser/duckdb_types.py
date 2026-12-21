@@ -11,6 +11,8 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
+from pydantic import BaseModel, ConfigDict
+
 if TYPE_CHECKING:
     from okf_parser.schema_contract import CastKind
 
@@ -154,3 +156,35 @@ def logical_type_from_catalog(
             precision, scale = _decimal_parameters(sql)
         return DuckDBLogicalType(sql, "decimal", precision=precision, scale=scale)
     return DuckDBLogicalType(sql, _SCALAR_FAMILIES.get(key, "unsupported"))
+
+
+class WireLogicalType(BaseModel):
+    """Strict wire representation of a DuckDB logical type from the native binary."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    sql: str
+    family: DuckDBTypeFamily
+    precision: int | None = None
+    scale: int | None = None
+    element: WireLogicalType | None = None
+
+    def to_logical_type(self) -> DuckDBLogicalType:
+        """Convert to ``DuckDBLogicalType`` and verify family matches the classifier."""
+        element = None if self.element is None else self.element.to_logical_type()
+        resolved = logical_type_from_catalog(
+            self.sql,
+            numeric_precision=self.precision,
+            numeric_scale=self.scale,
+            element=element,
+        )
+        if resolved.family != self.family:
+            msg = (
+                f"wire logical type {self.sql!r} claims family {self.family!r}, "
+                f"but catalog classifies it as {resolved.family!r}"
+            )
+            raise ValueError(msg)
+        return resolved
+
+
+WireLogicalType.model_rebuild()

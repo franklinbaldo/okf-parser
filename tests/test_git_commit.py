@@ -76,17 +76,16 @@ def test_format_guards_non_empty_metadata_without_envelope(
 
     monkeypatch.setattr("okf_parser.git_commit.native_result", _forbid_native)
 
-    message = GitCommitMessage(
-        subject="Subject",
-        authored_metadata=MappingProxyType({"type": "Change"}),
-        effective_frontmatter=MappingProxyType({"type": "Change"}),
-        body="",
-        has_envelope=False,
-        source_digest="src",
-        parsed_digest="parsed",
-    )
     with pytest.raises(GitCommitMessageError, match="has_envelope is False") as caught:
-        format_git_commit_message(message)
+        GitCommitMessage(
+            subject="Subject",
+            authored_metadata=MappingProxyType({"type": "Change"}),
+            effective_frontmatter=MappingProxyType({"type": "Change"}),
+            body="",
+            has_envelope=False,
+            source_digest="src",
+            parsed_digest="parsed",
+        )
     assert caught.value.code == "GIT_MESSAGE_ENVELOPE_REQUIRED"
 
 

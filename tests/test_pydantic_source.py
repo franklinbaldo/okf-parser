@@ -251,3 +251,67 @@ def test_source_context_and_field_render_spec_enforce_invariants() -> None:
 
     with pytest.raises(ValueError, match="requires at least one"):
         _ExplicitFieldSpec(default_none=False)
+
+
+def test_dangling_embedded_ref_raises_and_x_okf_references_emitted(tmp_path: Path) -> None:
+    from okf_parser.pydantic_projection import (  # noqa: PLC0415
+        SchemaReferenceError,
+        build_dynamic_pydantic_models,
+        render_pydantic_source,
+    )
+    from okf_parser.schema_contract import (  # noqa: PLC0415
+        FieldContract,
+        ObjectNode,
+        RefNode,
+        ScalarNode,
+        TypeContract,
+    )
+
+    dangling = TypeContract(
+        concept_type="Order",
+        model_name="OrderConcept",
+        root=ObjectNode(
+            fields=(
+                FieldContract(
+                    name="type",
+                    required=True,
+                    nullable=False,
+                    value=ScalarNode(kind="string"),
+                ),
+                FieldContract(
+                    name="customer",
+                    required=True,
+                    nullable=False,
+                    value=RefNode(
+                        concept_type="MissingCustomer",
+                        columns=("customer",),
+                        referenced_columns=("id",),
+                        position=0,
+                        value=ScalarNode(kind="string"),
+                        embedded=True,
+                    ),
+                ),
+            )
+        ),
+    )
+    with pytest.raises(SchemaReferenceError, match="MissingCustomer"):
+        build_dynamic_pydantic_models((dangling,))
+    with pytest.raises(SchemaReferenceError, match="MissingCustomer"):
+        render_pydantic_source((dangling,))
+
+    _write_concept(tmp_path / "customer.md", "type: Customer\nid: c1\n")
+    _write_concept(tmp_path / "order.md", "type: Order\ncustomer_id: c1\n")
+    rel = tmp_path / "rel.sql"
+    rel.write_text(
+        'CREATE TABLE "Customer" (id VARCHAR PRIMARY KEY); '
+        'CREATE TABLE "Order" (customer_id VARCHAR REFERENCES "Customer"(id));',
+        encoding="utf-8",
+    )
+    models = build_pydantic_models(str(tmp_path), relational_schema=str(rel))
+    schema = models["Order"].model_json_schema()
+    assert schema["properties"]["customer_id"]["x-okf-references"] == {
+        "type": "Customer",
+        "columns": ["customer_id"],
+        "referencedColumns": ["id"],
+        "position": 0,
+    }

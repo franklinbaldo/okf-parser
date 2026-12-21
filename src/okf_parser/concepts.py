@@ -2,16 +2,26 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from okf_parser.models import ConceptRecord
 
 if TYPE_CHECKING:
     from okf_parser.bundle import Bundle
 
+type _RefKind = Literal["path", "id"]
 
-def _normalized_ref(bundle: Bundle, reference: str | Path) -> tuple[str, str]:
+
+@dataclass(frozen=True, slots=True)
+class _ParsedRef:
+    kind: _RefKind
+    concept_id: str
+    markdown_path: str
+
+
+def _normalized_ref(bundle: Bundle, reference: str | Path) -> _ParsedRef:
     """Return candidate concept id and Markdown path for one in-bundle reference."""
     candidate = Path(reference)
     if candidate.is_absolute():
@@ -21,16 +31,29 @@ def _normalized_ref(bundle: Bundle, reference: str | Path) -> tuple[str, str]:
             msg = f"OKF concept reference escapes bundle root: {reference}"
             raise ValueError(msg) from exc
     else:
-        raw = str(reference).strip().replace("\\", "/").removeprefix("./")
+        raw = str(reference).strip().replace("\\", "/")
+        while raw.startswith("./"):
+            raw = raw.removeprefix("./")
 
     path = PurePosixPath(raw)
+    if not raw or not path.parts:
+        msg = f"OKF concept reference must not be empty: {reference}"
+        raise ValueError(msg)
     if path.is_absolute() or ".." in path.parts:
         msg = f"OKF concept reference escapes bundle root: {reference}"
         raise ValueError(msg)
     if path.suffix.lower() == ".md":
-        return path.with_suffix("").as_posix(), path.as_posix()
+        return _ParsedRef(
+            kind="path",
+            concept_id=path.with_suffix("").as_posix(),
+            markdown_path=path.as_posix(),
+        )
     concept_id = path.as_posix()
-    return concept_id, f"{concept_id}.md"
+    return _ParsedRef(
+        kind="id",
+        concept_id=concept_id,
+        markdown_path=f"{concept_id}.md",
+    )
 
 
 def _index(bundle: Bundle) -> tuple[dict[str, ConceptRecord], dict[str, ConceptRecord]]:
@@ -49,8 +72,15 @@ def _from_index(
     by_id: dict[str, ConceptRecord],
     by_path: dict[str, ConceptRecord],
 ) -> ConceptRecord:
-    concept_id, markdown_path = _normalized_ref(bundle, reference)
-    record = by_id.get(concept_id) or by_path.get(markdown_path)
+    parsed = _normalized_ref(bundle, reference)
+    if parsed.kind == "path":
+        record = by_path.get(parsed.markdown_path)
+        if record is None:
+            record = by_id.get(parsed.concept_id)
+    else:
+        record = by_id.get(parsed.concept_id)
+        if record is None:
+            record = by_path.get(parsed.markdown_path)
     if record is None:
         msg = f"OKF concept not found in bundle: {reference}"
         raise KeyError(msg)

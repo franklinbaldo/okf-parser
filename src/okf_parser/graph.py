@@ -11,9 +11,9 @@ to NetworkX for callers who want its algorithms, and imports it only then.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, Self
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, model_validator
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 class GraphNode(BaseModel):
     """One concept, carrying the attributes a graph consumer needs."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     concept_id: str
     path: str
@@ -36,24 +36,42 @@ class GraphNode(BaseModel):
 class GraphEdge(BaseModel):
     """One Markdown link whose target resolved to a concept."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     source_id: str
     target_id: str
     raw_target: str
-    origin: str
+    origin: Literal["body"]
 
 
 class GraphSummary(BaseModel):
     """Structural counts over the concept graph."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     nodes: int
     edges: int
     weakly_connected_components: int
     strongly_connected_components: int
     directed_acyclic: bool
+
+    @model_validator(mode="after")
+    def _validate_invariants(self) -> Self:
+        wcc = self.weakly_connected_components
+        scc = self.strongly_connected_components
+        if self.nodes < 0 or self.edges < 0 or wcc < 0 or scc < 0:
+            msg = "GraphSummary counts must be non-negative"
+            raise ValueError(msg)
+        if self.nodes == 0:
+            if self.edges != 0 or wcc != 0 or scc != 0 or not self.directed_acyclic:
+                msg = (
+                    "empty GraphSummary must have edges=0, wcc=0, scc=0, and directed_acyclic=True"
+                )
+                raise ValueError(msg)
+        elif not 1 <= wcc <= scc <= self.nodes:
+            msg = "non-empty GraphSummary must satisfy 1 <= wcc <= scc <= nodes"
+            raise ValueError(msg)
+        return self
 
 
 class NetworkXUnavailableError(ImportError):
@@ -72,6 +90,19 @@ class BundleGraph:
     nodes: tuple[GraphNode, ...]
     edges: tuple[GraphEdge, ...]
     counts: GraphSummary
+
+    def __post_init__(self) -> None:
+        """Ensure summary counts match the materialized node and edge tuples."""
+        if self.counts.nodes != len(self.nodes):
+            msg = (
+                f"BundleGraph counts.nodes ({self.counts.nodes}) != len(nodes) ({len(self.nodes)})"
+            )
+            raise ValueError(msg)
+        if self.counts.edges != len(self.edges):
+            msg = (
+                f"BundleGraph counts.edges ({self.counts.edges}) != len(edges) ({len(self.edges)})"
+            )
+            raise ValueError(msg)
 
     @classmethod
     def from_records(

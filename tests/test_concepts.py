@@ -175,3 +175,13 @@ def test_resolve_relations_rejects_malformed_relation_entries(
 
     with pytest.raises(exception_type, match=message):
         resolve_relations(bundle, "ready.md")
+
+
+def test_concept_normalizes_repeated_dot_prefixes_and_rejects_empty_refs(tmp_path: Path) -> None:
+    _write(tmp_path / "a.md", "---\ntype: note\n---\nBody.\n")
+    bundle = load_bundle(tmp_path)
+
+    assert concept(bundle, "././a.md").concept_id == "a"
+    for invalid in ("", "   ", ".", "./", "././"):
+        with pytest.raises(ValueError, match="must not be empty"):
+            concept(bundle, invalid)

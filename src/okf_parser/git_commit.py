@@ -8,9 +8,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Self, cast
 
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError, model_validator
 
 from okf_parser.models import YamlValue
 from okf_parser.rust_core import native_result
@@ -40,6 +40,28 @@ class GitCommitMessage:
     has_envelope: bool
     source_digest: str
     parsed_digest: str
+
+    def __post_init__(self) -> None:
+        """Enforce envelope/type invariants and expose read-only mapping views."""
+        if not self.has_envelope and self.authored_metadata:
+            code = "GIT_MESSAGE_ENVELOPE_REQUIRED"
+            msg = "authored_metadata cannot be non-empty when has_envelope is False"
+            raise GitCommitMessageError(code, msg)
+        concept_type = self.effective_frontmatter.get("type")
+        if not isinstance(concept_type, str) or not concept_type.strip():
+            code = "GIT_MESSAGE_TYPE_REQUIRED"
+            msg = "effective_frontmatter must contain a non-empty string 'type'"
+            raise GitCommitMessageError(code, msg)
+        if not isinstance(self.authored_metadata, MappingProxyType):
+            object.__setattr__(
+                self, "authored_metadata", MappingProxyType(dict(self.authored_metadata))
+            )
+        if not isinstance(self.effective_frontmatter, MappingProxyType):
+            object.__setattr__(
+                self,
+                "effective_frontmatter",
+                MappingProxyType(dict(self.effective_frontmatter)),
+            )
 
     @property
     def concept_type(self) -> str:
@@ -85,6 +107,17 @@ class _Message(BaseModel):
     has_envelope: bool
     source_digest: str
     parsed_digest: str
+
+    @model_validator(mode="after")
+    def _validate_invariants(self) -> Self:
+        if not self.has_envelope and self.authored_metadata:
+            msg = "authored_metadata cannot be non-empty when has_envelope is False"
+            raise ValueError(msg)
+        concept_type = self.effective_frontmatter.get("type")
+        if not isinstance(concept_type, str) or not concept_type.strip():
+            msg = "effective_frontmatter must contain a non-empty string 'type'"
+            raise ValueError(msg)
+        return self
 
 
 class _Invalid(BaseModel):
