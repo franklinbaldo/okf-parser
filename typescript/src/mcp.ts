@@ -5,7 +5,11 @@ import { OkfParserError, checkBundle, graphBundle, inventoryBundle } from "./cor
 import { exportJsonSchema, exportZod } from "./schema.js";
 import { PROTOCOL_VERSION } from "./version.js";
 
-const pathSchema = z.string().min(1).describe("Path to the OKF bundle root");
+const pathSchema = z
+  .string()
+  .min(1)
+  .refine((value) => value.trim().length > 0, "must not be blank")
+  .describe("Path to the OKF bundle root");
 const excludeSchema = z
   .array(z.string())
   .optional()
@@ -14,6 +18,7 @@ const excludeSchema = z
 const requireSpecSchema = z
   .string()
   .min(1)
+  .refine((value) => value.trim().length > 0, "must not be blank")
   .optional()
   .describe('Specification document template per type, e.g. ".okf/specs/{slug}.md"');
 const normativeSpecSchema = z
@@ -35,7 +40,11 @@ function loadOptions(exclude: readonly string[] | undefined) {
 
 function structuredResult(value: unknown) {
   const text = JSON.stringify(value, null, 2);
-  const structuredContent = JSON.parse(text) as Record<string, unknown>;
+  const parsed: unknown = JSON.parse(text);
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new OkfParserError("OKF_MCP_RESULT", "structured MCP result must be a JSON object");
+  }
+  const structuredContent = parsed as Record<string, unknown>;
   return {
     content: [{ type: "text" as const, text }],
     structuredContent,

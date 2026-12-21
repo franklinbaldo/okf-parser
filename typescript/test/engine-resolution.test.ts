@@ -115,4 +115,31 @@ describe("Rust engine resolution", () => {
     clearTimeout(timer);
     expect(abortOutcome.kind).toBe("aborted");
   });
+
+  test("ignores blank OKF_CORE, rejects negative abortGraceMs, and validates Rust payloads", async () => {
+    expect(resolveRustCore({ environment: { OKF_CORE: "   ", PATH: "" } })).toBeUndefined();
+    const badGrace = await runRustProcess({
+      executable: process.execPath,
+      args: ["-e", "process.exit(0)"],
+      abortGraceMs: -1,
+    });
+    expect(badGrace.kind).toBe("spawn_error");
+
+    const scriptDir = await mkdtemp(path.join(os.tmpdir(), "okf-fake-rust-"));
+    const badLoad = path.join(scriptDir, "bad-load.sh");
+    await writeFile(
+      badLoad,
+      '#!/bin/sh\necho \'{"protocol":2,"root":"/tmp","concepts":[],"reserved":[],"links":[],"diagnostics":[],"markdown_count":0}\'\n',
+      { mode: 0o755 },
+    );
+    await expect(rustLoadBundle("/tmp", badLoad, { readConcurrency: 1 })).rejects.toBeInstanceOf(
+      RustCoreError,
+    );
+
+    const badFacts = path.join(scriptDir, "bad-facts.sh");
+    await writeFile(badFacts, '#!/bin/sh\necho \'[{"links":[],"headings":[[7,"bad"]]}]\'\n', {
+      mode: 0o755,
+    });
+    await expect(rustMarkdownFactsBatch(["# ok"], badFacts)).rejects.toBeInstanceOf(RustCoreError);
+  });
 });

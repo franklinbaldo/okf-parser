@@ -280,3 +280,40 @@ test("exportDuckDb closes DuckDBInstance cleanly across consecutive exports and 
     instance.closeSync();
   }
 });
+
+test("handles case-insensitive schema/view collisions, okf.duckdb catalog names, and upfront validation", async () => {
+  const { existsSync } = await import("node:fs");
+  const { loadDeclaredSchemas } = await import("../src/index.js");
+  const root = await bundle();
+  const connection = await DuckDBConnection.create();
+  connections.push(connection);
+
+  await connection.run('CREATE SCHEMA "OKF"; CREATE VIEW "OKF"."CONCEPTS" AS SELECT 1 AS x');
+  await expect(attachOkf(connection, root, { schema: "okf" })).rejects.toBeInstanceOf(
+    BundleExportError,
+  );
+  await expect(attachOkf(connection, root, { schema: "okf", overwrite: true })).resolves.toMatchObject({
+    concept_count: 2,
+  });
+
+  const dbDir = await mkdtemp(path.join(tmpdir(), "okf-duckdb-named-okf-"));
+  const okfDb = path.join(dbDir, "okf.duckdb");
+  await expect(exportDuckDb(root, { database: okfDb })).resolves.toMatchObject({
+    database: okfDb,
+    schema: "okf",
+    concept_count: 2,
+  });
+
+  const badDb = path.join(dbDir, "should-not-exist.duckdb");
+  await expect(exportDuckDb(root, { database: badDb, schema: "bad-schema" })).rejects.toThrow(
+    "invalid DuckDB schema name",
+  );
+  expect(existsSync(badDb)).toBe(false);
+
+  await expect(loadDeclaredSchemas(root, [], "no-placeholder.md")).rejects.toThrow(/must contain/u);
+  const types = path.join(root, "docs", "types");
+  await mkdir(types, { recursive: true });
+  await writeFile(path.join(types, "node.schema.sql"), 'CREATE TABLE "Node" (id VARCHAR);');
+  const schemas = await loadDeclaredSchemas(root, ["Node", "Node"], "docs/types/{slug}.md");
+  expect(Object.keys(schemas)).toEqual(["Node"]);
+});

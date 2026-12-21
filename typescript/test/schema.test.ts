@@ -150,3 +150,45 @@ test("nested objects do not inherit root type/title/description and null-only fi
     exportJsonSchema(root, { casts: ["title=integer"] }),
   ).rejects.toBeInstanceOf(SchemaCastError);
 });
+
+test("validates zodImport, folds declared columns case-insensitively, and propagates nested list nullability", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "okf-schema-wave5-"));
+  await writeConcept(root, "one.md", "type: Item\nvalor: '1.5'\nmatrix: [[1, null]]\n");
+  const declaredTypesByType = {
+    Item: {
+      Valor: { sql: "DECIMAL(10,2)", family: "decimal", precision: 10, scale: 2 },
+      matrix: {
+        sql: "INTEGER[][]",
+        family: "list",
+        element: {
+          sql: "INTEGER[]",
+          family: "list",
+          element: { sql: "INTEGER", family: "integer", isJsSafeInteger: true },
+        },
+      },
+    },
+  } as const;
+
+  const contracts = await compileTypeContracts(root, { declaredTypesByType });
+  const fields = contracts[0]?.root.fields ?? [];
+  expect(fields.filter((field) => field.name.toLowerCase() === "valor")).toHaveLength(1);
+  expect(fields.find((field) => field.name === "Valor")?.required).toBe(true);
+  const matrix = fields.find((field) => field.name === "matrix")?.value;
+  expect(matrix).toMatchObject({
+    kind: "list",
+    item: { kind: "list", itemNullable: true },
+  });
+
+  await expect(exportZod(root, { zodImport: "invalid" as never })).rejects.toMatchObject({
+    code: "OKF_SCHEMA_OPTIONS",
+  });
+  await expect(
+    compileTypeContracts(root, {
+      declaredTypesByType: {
+        Item: {
+          bad: { sql: "DECIMAL(2,4)", family: "decimal", precision: 2, scale: 4 },
+        },
+      },
+    }),
+  ).rejects.toMatchObject({ code: "OKF_SCHEMA_TYPE" });
+});

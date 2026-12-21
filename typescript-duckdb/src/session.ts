@@ -10,6 +10,7 @@ import {
   type AttachOptions,
   type ExportReport,
   attachBundle,
+  validateSchemaName,
 } from "./normalized.js";
 import {
   type TypedMaterialization,
@@ -78,24 +79,27 @@ export async function openOkfSession(
   root: string | URL,
   options: OpenOkfSessionOptions = {},
 ): Promise<OkfDuckDbSession> {
+  const schema = options.schema ?? "okf";
+  const typedSchema = options.typedSchema ?? "okf_types";
+  validateSchemaName(schema);
+  validateSchemaName(typedSchema);
   const bundle = await loadBundle(root, {
     ...(options.exclude === undefined ? {} : { exclude: options.exclude }),
     ...(options.readConcurrency === undefined ? {} : { readConcurrency: options.readConcurrency }),
     ...(options.signal === undefined ? {} : { signal: options.signal }),
     ...(options.rustCore === undefined ? {} : { rustCore: options.rustCore }),
   });
+  const conceptTypes = [...new Set(bundle.concepts.map((concept) => concept.conceptType))];
+  const declarations = options.specTemplate === undefined
+    ? {}
+    : await loadDeclaredSchemas(bundle.root, conceptTypes, options.specTemplate);
+  options.signal?.throwIfAborted();
   const connection = await DuckDBConnection.create();
   try {
-    const normalizedOptions: AttachOptions = {
-      ...(options.schema === undefined ? {} : { schema: options.schema }),
-    };
+    const normalizedOptions: AttachOptions = { schema };
     const normalized = await attachBundle(connection, bundle, normalizedOptions);
-    const conceptTypes = [...new Set(bundle.concepts.map((concept) => concept.conceptType))];
-    const declarations = options.specTemplate === undefined
-      ? {}
-      : await loadDeclaredSchemas(bundle.root, conceptTypes, options.specTemplate);
     const typed = await materializeTypedBundle(connection, bundle, declarations, {
-      ...(options.typedSchema === undefined ? {} : { schema: options.typedSchema }),
+      schema: typedSchema,
     });
     return new OkfDuckDbSession(connection, bundle, normalized, typed);
   } catch (error) {

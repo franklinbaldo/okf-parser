@@ -123,4 +123,16 @@ test("rejects coupled MCP parameters like normative_spec without require_spec an
     arguments: { path: root, format: "json", zod_import: "zod" },
   });
   expect(badSchemaZod.isError).toBe(true);
+
+  const blankPath = await client.callTool({
+    name: "check",
+    arguments: { path: "   " },
+  });
+  expect(blankPath.isError).toBe(true);
+
+  const blankSpec = await client.callTool({
+    name: "check",
+    arguments: { path: root, require_spec: "   " },
+  });
+  expect(blankSpec.isError).toBe(true);
 });

@@ -89,7 +89,8 @@ function resolveExplicitBinary(rustBinary: string): string {
 function findAmbientRustBinary(environment: NodeJS.ProcessEnv): string | undefined {
   const packaged = packagedRustCore();
   if (packaged !== undefined) return packaged;
-  if (environment.OKF_CORE !== undefined && environment.OKF_CORE !== "") return environment.OKF_CORE;
+  const configured = environment.OKF_CORE?.trim();
+  if (configured !== undefined && configured !== "") return configured;
   return pathRustCore(environment);
 }
 
@@ -156,6 +157,17 @@ export async function runRustProcess(spec: RustProcessSpec): Promise<ProcessOutc
     return {
       kind: "spawn_error",
       error: new RustCoreError("Rust core executable path must not be empty"),
+      stdout: Buffer.alloc(0),
+      stderr: Buffer.alloc(0),
+    };
+  }
+  if (
+    spec.abortGraceMs !== undefined &&
+    (!Number.isFinite(spec.abortGraceMs) || spec.abortGraceMs < 0)
+  ) {
+    return {
+      kind: "spawn_error",
+      error: new RustCoreError("abortGraceMs must be a non-negative finite number"),
       stdout: Buffer.alloc(0),
       stderr: Buffer.alloc(0),
     };
@@ -244,6 +256,7 @@ export async function runRustProcess(spec: RustProcessSpec): Promise<ProcessOutc
       child.once("error", onError);
       child.once("close", onClose);
       spec.signal?.addEventListener("abort", onAbort, { once: true });
+      if (spec.signal?.aborted) onAbort();
 
       if (spec.stdinData !== undefined && child.stdin !== null) {
         child.stdin.end(spec.stdinData);
@@ -288,13 +301,156 @@ function unwrapProcessStdout(
   }
 }
 
-interface RustBundle {
-  readonly root: string;
-  readonly concepts: readonly Record<string, unknown>[];
-  readonly reserved: readonly Record<string, unknown>[];
-  readonly links: readonly Record<string, unknown>[];
-  readonly diagnostics: readonly Diagnostic[];
-  readonly markdown_count: number;
+function expectObject(value: unknown, label: string): Readonly<Record<string, unknown>> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`${label} must be an object`);
+  }
+  return value as Readonly<Record<string, unknown>>;
+}
+
+function expectArray(value: unknown, label: string): readonly unknown[] {
+  if (!Array.isArray(value)) {
+    throw new Error(`${label} must be an array`);
+  }
+  return value;
+}
+
+function expectString(value: unknown, label: string): string {
+  if (typeof value !== "string") {
+    throw new Error(`${label} must be a string`);
+  }
+  return value;
+}
+
+function expectNullableString(value: unknown, label: string): string | null {
+  if (value !== null && typeof value !== "string") {
+    throw new Error(`${label} must be a string or null`);
+  }
+  return value;
+}
+
+function expectBoolean(value: unknown, label: string): boolean {
+  if (typeof value !== "boolean") {
+    throw new Error(`${label} must be a boolean`);
+  }
+  return value;
+}
+
+function expectNonNegativeInt(value: unknown, label: string): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`${label} must be a non-negative integer`);
+  }
+  return value;
+}
+
+function validateBundleResponse(payload: unknown): Bundle {
+  const value = expectObject(payload, "response");
+  if ("protocol" in value && value.protocol !== 1) {
+    throw new Error("protocol must be 1");
+  }
+  const root = expectString(value.root, "root");
+  const markdownCount = expectNonNegativeInt(value.markdown_count, "markdown_count");
+  const concepts = expectArray(value.concepts, "concepts").map((entry, index) => {
+    const item = expectObject(entry, `concepts[${index}]`);
+    return Object.freeze({
+      conceptId: expectString(item.concept_id, `concepts[${index}].concept_id`),
+      logicalKey: expectString(item.logical_key, `concepts[${index}].logical_key`),
+      path: expectString(item.path, `concepts[${index}].path`),
+      conceptType: expectString(item.concept_type, `concepts[${index}].concept_type`),
+      title: expectNullableString(item.title, `concepts[${index}].title`),
+      description: expectNullableString(item.description, `concepts[${index}].description`),
+      sourceDigest: expectString(item.source_digest, `concepts[${index}].source_digest`),
+      parsedDigest: expectString(item.parsed_digest, `concepts[${index}].parsed_digest`),
+      frontmatterJson: expectString(item.frontmatter_json, `concepts[${index}].frontmatter_json`),
+      body: expectString(item.body, `concepts[${index}].body`),
+    });
+  });
+  const reserved = expectArray(value.reserved, "reserved").map((entry, index) => {
+    const item = expectObject(entry, `reserved[${index}]`);
+    const filename = expectString(item.filename, `reserved[${index}].filename`);
+    if (filename !== "index.md" && filename !== "log.md") {
+      throw new Error(`reserved[${index}].filename must be index.md or log.md`);
+    }
+    return Object.freeze({
+      path: expectString(item.path, `reserved[${index}].path`),
+      filename: filename as "index.md" | "log.md",
+      body: expectString(item.body, `reserved[${index}].body`),
+    });
+  });
+  const links = expectArray(value.links, "links").map((entry, index) => {
+    const item = expectObject(entry, `links[${index}]`);
+    const exists = expectBoolean(item.exists, `links[${index}].exists`);
+    const targetId = expectNullableString(item.target_id, `links[${index}].target_id`);
+    if (!exists && targetId !== null) {
+      throw new Error(`links[${index}] cannot have target_id when exists is false`);
+    }
+    return Object.freeze({
+      sourceId: expectString(item.source_id, `links[${index}].source_id`),
+      rawTarget: expectString(item.raw_target, `links[${index}].raw_target`),
+      targetId,
+      exists,
+      origin: expectString(item.origin, `links[${index}].origin`),
+    });
+  });
+  const diagnostics: Diagnostic[] = expectArray(value.diagnostics, "diagnostics").map(
+    (entry, index) => {
+      const item = expectObject(entry, `diagnostics[${index}]`);
+      const severity = expectString(item.severity, `diagnostics[${index}].severity`);
+      if (severity !== "error" && severity !== "warning") {
+        throw new Error(`diagnostics[${index}].severity must be error or warning`);
+      }
+      return Object.freeze({
+        code: expectString(item.code, `diagnostics[${index}].code`),
+        severity,
+        path: expectString(item.path, `diagnostics[${index}].path`),
+        message: expectString(item.message, `diagnostics[${index}].message`),
+      });
+    },
+  );
+  return Object.freeze({
+    root,
+    concepts: Object.freeze(concepts),
+    reserved: Object.freeze(reserved),
+    links: Object.freeze(links),
+    diagnostics: Object.freeze(diagnostics),
+    markdownCount,
+  });
+}
+
+function validateFactsResponse(payload: unknown, expectedLength: number): readonly MarkdownFacts[] {
+  const items = expectArray(payload, "response");
+  if (items.length !== expectedLength) {
+    throw new Error("response cardinality does not match request");
+  }
+  return Object.freeze(
+    items.map((entry, index) => {
+      const item = expectObject(entry, `facts[${index}]`);
+      const links = expectArray(item.links, `facts[${index}].links`).map((link, linkIndex) =>
+        expectString(link, `facts[${index}].links[${linkIndex}]`),
+      );
+      const headings = expectArray(item.headings, `facts[${index}].headings`).map(
+        (heading, headingIndex) => {
+          const tuple = expectArray(heading, `facts[${index}].headings[${headingIndex}]`);
+          if (tuple.length !== 2) {
+            throw new Error(`facts[${index}].headings[${headingIndex}] must be a 2-tuple`);
+          }
+          const level = tuple[0];
+          const text = tuple[1];
+          if (typeof level !== "number" || !Number.isSafeInteger(level) || level < 1 || level > 6) {
+            throw new Error(`facts[${index}].headings[${headingIndex}][0] must be 1..6`);
+          }
+          return Object.freeze([
+            level,
+            expectString(text, `facts[${index}].headings[${headingIndex}][1]`),
+          ] as const);
+        },
+      );
+      return Object.freeze({
+        links: Object.freeze(links),
+        headings: Object.freeze(headings),
+      });
+    }),
+  );
 }
 
 export async function rustLoadBundle(
@@ -315,48 +471,7 @@ export async function rustLoadBundle(
   });
   const stdout = unwrapProcessStdout(outcome, "okf", options.signal);
   try {
-    const value = JSON.parse(stdout.toString("utf8")) as RustBundle;
-    return Object.freeze({
-      root: value.root,
-      concepts: Object.freeze(
-        value.concepts.map((item) =>
-          Object.freeze({
-            conceptId: item.concept_id,
-            logicalKey: item.logical_key,
-            path: item.path,
-            conceptType: item.concept_type,
-            title: item.title,
-            description: item.description,
-            sourceDigest: item.source_digest,
-            parsedDigest: item.parsed_digest,
-            frontmatterJson: item.frontmatter_json,
-            body: item.body,
-          }),
-        ),
-      ) as Bundle["concepts"],
-      reserved: Object.freeze(
-        value.reserved.map((item) =>
-          Object.freeze({
-            path: item.path,
-            filename: item.filename,
-            body: item.body,
-          }),
-        ),
-      ) as Bundle["reserved"],
-      links: Object.freeze(
-        value.links.map((item) =>
-          Object.freeze({
-            sourceId: item.source_id,
-            rawTarget: item.raw_target,
-            targetId: item.target_id,
-            exists: item.exists,
-            origin: item.origin,
-          }),
-        ),
-      ) as Bundle["links"],
-      diagnostics: Object.freeze(value.diagnostics),
-      markdownCount: value.markdown_count,
-    });
+    return validateBundleResponse(JSON.parse(stdout.toString("utf8")));
   } catch (error) {
     throw new RustCoreError(
       `invalid okf load response: ${error instanceof Error ? error.message : String(error)}`,
@@ -377,11 +492,7 @@ export async function rustMarkdownFactsBatch(
   });
   const stdout = unwrapProcessStdout(outcome, "okf-core", signal);
   try {
-    const payload: unknown = JSON.parse(stdout.toString("utf8"));
-    if (!Array.isArray(payload) || payload.length !== bodies.length) {
-      throw new Error("response cardinality does not match request");
-    }
-    return payload as readonly MarkdownFacts[];
+    return validateFactsResponse(JSON.parse(stdout.toString("utf8")), bodies.length);
   } catch (error) {
     throw new RustCoreError(
       `invalid okf-core response: ${error instanceof Error ? error.message : String(error)}`,

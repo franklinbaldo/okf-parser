@@ -61,3 +61,12 @@ test("splitOptionalFrontmatter treats thematic breaks ---- as absent frontmatter
   const report = await checkBundle(root);
   expect(report.conformant).toBe(true);
 });
+
+test("rejects non-string YAML mapping keys", () => {
+  expect(() => parseDocumentContent("---\ntype: Note\nnull: a\n---\n", "null-key.md")).toThrow(
+    DocumentParseError,
+  );
+  expect(() => parseDocumentContent("---\ntype: Note\n[1]: a\n---\n", "seq-key.md")).toThrow(
+    DocumentParseError,
+  );
+});

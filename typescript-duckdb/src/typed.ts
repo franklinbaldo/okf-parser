@@ -11,7 +11,13 @@ import type {
 
 import type { DeclaredCatalogSchema } from "./declared.js";
 import {
+  type SchemaRelation,
+  currentDatabase,
+  dropRelation,
   duckDbIdentifierKey,
+  listSchemaRelations,
+  qualifiedSchema,
+  qualifiedTable,
   quotedIdentifier,
   validateSchemaName,
   withTransaction,
@@ -197,11 +203,35 @@ function buildPlan(
   };
 }
 
-function rawSqlType(logicalType: DeclaredLogicalType): string {
-  return logicalType.family === "list" ? "VARCHAR[]" : "VARCHAR";
+type RawCarrier = "scalar_text" | "flat_list_text" | "structured_json";
+
+function rawCarrier(logicalType: DeclaredLogicalType): RawCarrier {
+  if (logicalType.family === "list") {
+    const elementFamily = logicalType.element.family;
+    return elementFamily !== "list" && elementFamily !== "other"
+      ? "flat_list_text"
+      : "structured_json";
+  }
+  if (logicalType.family === "other") {
+    const upper = logicalType.sql.toUpperCase();
+    if (
+      upper === "JSON" ||
+      upper.startsWith("STRUCT(") ||
+      upper.startsWith("MAP(") ||
+      upper.startsWith("UNION(") ||
+      upper.endsWith("]")
+    ) {
+      return "structured_json";
+    }
+  }
+  return "scalar_text";
 }
 
-function ddl(plan: TypedTablePlan, schema: string): string {
+function rawSqlType(logicalType: DeclaredLogicalType): string {
+  return rawCarrier(logicalType) === "flat_list_text" ? "VARCHAR[]" : "VARCHAR";
+}
+
+function ddl(plan: TypedTablePlan, catalog: string, schema: string): string {
   const columns = [
     '"__okf_path" VARCHAR',
     '"__okf_concept_id" VARCHAR',
@@ -222,7 +252,7 @@ function ddl(plan: TypedTablePlan, schema: string): string {
         return assertNever(field);
     }
   }
-  return `CREATE TABLE ${quotedIdentifier(schema)}.${quotedIdentifier(plan.conceptType)} (${columns.join(", ")})`;
+  return `CREATE TABLE ${qualifiedTable(catalog, schema, plan.conceptType)} (${columns.join(", ")})`;
 }
 
 function splitLines(body: string): readonly string[] {
@@ -238,13 +268,20 @@ function rawDeclaredValue(
   logicalType: DeclaredLogicalType,
 ): DuckDBValue {
   if (value === undefined || value === null) return null;
-  if (logicalType.family === "list") {
-    if (Array.isArray(value) && value.every((item) => typeof item === "string" || item === null)) {
-      return listValue(value);
-    }
-    return null;
+  const carrier = rawCarrier(logicalType);
+  switch (carrier) {
+    case "flat_list_text":
+      if (Array.isArray(value) && value.every((item) => typeof item === "string" || item === null)) {
+        return listValue(value);
+      }
+      return null;
+    case "structured_json":
+      return JSON.stringify(value);
+    case "scalar_text":
+      return typeof value === "string" ? value : null;
+    default:
+      return assertNever(carrier);
   }
-  return typeof value === "string" ? value : null;
 }
 
 function rowValues(row: ConceptRow, plan: TypedTablePlan): readonly DuckDBValue[] {
@@ -302,6 +339,7 @@ function insertColumns(plan: TypedTablePlan): readonly string[] {
 
 async function insertRows(
   connection: DuckDBConnection,
+  catalog: string,
   schema: string,
   plan: TypedTablePlan,
   rows: readonly ConceptRow[],
@@ -309,13 +347,14 @@ async function insertRows(
   if (rows.length === 0) return;
   const columns = insertColumns(plan);
   const placeholders = columns.map((_, index) => `$${index + 1}`).join(", ");
-  const sql = `INSERT INTO ${quotedIdentifier(schema)}.${quotedIdentifier(plan.conceptType)} (` +
+  const sql = `INSERT INTO ${qualifiedTable(catalog, schema, plan.conceptType)} (` +
     `${columns.map(quotedIdentifier).join(", ")}) VALUES (${placeholders})`;
   for (const row of rows) await connection.run(sql, [...rowValues(row, plan)]);
 }
 
 async function populateTyped(
   connection: DuckDBConnection,
+  catalog: string,
   schema: string,
   plan: TypedTablePlan,
 ): Promise<void> {
@@ -333,87 +372,97 @@ async function populateTyped(
   });
   if (assignments.length === 0) return;
   await connection.run(
-    `UPDATE ${quotedIdentifier(schema)}.${quotedIdentifier(plan.conceptType)} SET ${assignments.join(", ")}`,
+    `UPDATE ${qualifiedTable(catalog, schema, plan.conceptType)} SET ${assignments.join(", ")}`,
   );
 }
 
 async function existingComments(
   connection: DuckDBConnection,
+  catalog: string,
   schema: string,
   table: string,
 ): Promise<ExistingComments> {
+  const schemaKey = duckDbIdentifierKey(schema);
+  const tableKey = duckDbIdentifierKey(table);
   const tableReader = await connection.runAndReadAll(
-    "SELECT comment FROM duckdb_tables() WHERE schema_name = $schema AND table_name = $table",
-    { schema, table },
+    "SELECT schema_name, table_name, comment FROM duckdb_tables() WHERE database_name = $catalog",
+    { catalog },
   );
-  const tableValue = tableReader.getRowsJS()[0]?.[0];
-  if (tableValue !== undefined && tableValue !== null && typeof tableValue !== "string") {
-    throw new TypedTableError("DuckDB catalog returned a non-string table comment");
+  let tableComment: string | null = null;
+  for (const row of tableReader.getRowsJS()) {
+    const [rowSchema, rowTable, rowComment] = row;
+    if (typeof rowSchema !== "string" || typeof rowTable !== "string") {
+      throw new TypedTableError("DuckDB catalog returned malformed table comment metadata");
+    }
+    if (duckDbIdentifierKey(rowSchema) !== schemaKey || duckDbIdentifierKey(rowTable) !== tableKey) {
+      continue;
+    }
+    if (rowComment !== null && typeof rowComment !== "string") {
+      throw new TypedTableError("DuckDB catalog returned a non-string table comment");
+    }
+    tableComment = rowComment;
+    break;
   }
-  const tableComment = typeof tableValue === "string" ? tableValue : null;
 
   const columnReader = await connection.runAndReadAll(
-    "SELECT column_name, comment FROM duckdb_columns() " +
-      "WHERE schema_name = $schema AND table_name = $table AND comment IS NOT NULL",
-    { schema, table },
+    "SELECT schema_name, table_name, column_name, comment FROM duckdb_columns() " +
+      "WHERE database_name = $catalog AND comment IS NOT NULL",
+    { catalog },
   );
   const columns: Record<string, string> = {};
   for (const row of columnReader.getRowsJS()) {
-    if (typeof row[0] !== "string" || typeof row[1] !== "string") {
+    const [rowSchema, rowTable, rowColumn, rowComment] = row;
+    if (
+      typeof rowSchema !== "string" ||
+      typeof rowTable !== "string" ||
+      typeof rowColumn !== "string" ||
+      typeof rowComment !== "string"
+    ) {
       throw new TypedTableError("DuckDB catalog returned malformed column comment metadata");
     }
-    columns[row[0]] = row[1];
+    if (duckDbIdentifierKey(rowSchema) !== schemaKey || duckDbIdentifierKey(rowTable) !== tableKey) {
+      continue;
+    }
+    columns[duckDbIdentifierKey(rowColumn)] = rowComment;
   }
   return { table: tableComment, columns };
 }
 
 async function applyComments(
   connection: DuckDBConnection,
+  catalog: string,
   schema: string,
   plan: TypedTablePlan,
   prior: ExistingComments,
 ): Promise<void> {
   const tableComment = plan.tableComment ?? prior.table;
+  const targetTable = qualifiedTable(catalog, schema, plan.conceptType);
   if (tableComment !== null) {
-    await connection.run(
-      `COMMENT ON TABLE ${quotedIdentifier(schema)}.${quotedIdentifier(plan.conceptType)} IS ${quoteLiteral(tableComment)}`,
-    );
+    await connection.run(`COMMENT ON TABLE ${targetTable} IS ${quoteLiteral(tableComment)}`);
   }
   for (const field of plan.fields) {
     let comment: string | undefined;
+    const columnKey = duckDbIdentifierKey(field.name);
     switch (field.kind) {
       case "declared":
-        comment = field.comment ?? prior.columns[field.name];
+        comment = field.comment ?? prior.columns[columnKey];
         break;
       case "undeclared":
-        comment = prior.columns[field.name];
+        comment = prior.columns[columnKey];
         break;
       default:
         return assertNever(field);
     }
     if (comment === undefined) continue;
     await connection.run(
-      `COMMENT ON COLUMN ${quotedIdentifier(schema)}.${quotedIdentifier(plan.conceptType)}.${quotedIdentifier(field.name)} IS ${quoteLiteral(comment)}`,
+      `COMMENT ON COLUMN ${targetTable}.${quotedIdentifier(field.name)} IS ${quoteLiteral(comment)}`,
     );
   }
 }
 
-async function tableNames(connection: DuckDBConnection, schema: string): Promise<readonly string[]> {
-  const reader = await connection.runAndReadAll(
-    "SELECT table_name FROM information_schema.tables WHERE table_schema = $schema ORDER BY table_name",
-    { schema },
-  );
-  return reader.getRowsJS().map((row) => {
-    if (typeof row[0] !== "string") {
-      throw new TypedTableError("DuckDB catalog returned a non-string table name");
-    }
-    return row[0];
-  });
-}
-
-function matchingExisting(existing: readonly string[], name: string): string | undefined {
+function matchingExisting(existing: readonly SchemaRelation[], name: string): SchemaRelation | undefined {
   const key = duckDbIdentifierKey(name);
-  const matches = existing.filter((item) => duckDbIdentifierKey(item) === key);
+  const matches = existing.filter((item) => duckDbIdentifierKey(item.name) === key);
   if (matches.length > 1) {
     throw new TypedTableError(`schema contains more than one table resolving as ${JSON.stringify(name)}`);
   }
@@ -426,13 +475,16 @@ async function withUtcTimeZone<T>(
 ): Promise<T> {
   const tzReader = await connection.runAndReadAll("SELECT current_setting('TimeZone')");
   const previousTimeZone = tzReader.getRowsJS()[0]?.[0];
+  if (typeof previousTimeZone !== "string" || previousTimeZone === "") {
+    throw new TypedTableError("DuckDB returned an invalid TimeZone setting");
+  }
   await connection.run("SET TimeZone = 'UTC'");
   let failed = false;
   try {
     return await fn();
   } catch (error) {
     failed = true;
-    if (typeof previousTimeZone === "string" && previousTimeZone !== "UTC") {
+    if (previousTimeZone !== "UTC") {
       try {
         await connection.run(`SET TimeZone = ${quoteLiteral(previousTimeZone)}`);
       } catch {
@@ -441,7 +493,7 @@ async function withUtcTimeZone<T>(
     }
     throw error;
   } finally {
-    if (!failed && typeof previousTimeZone === "string" && previousTimeZone !== "UTC") {
+    if (!failed && previousTimeZone !== "UTC") {
       await connection.run(`SET TimeZone = ${quoteLiteral(previousTimeZone)}`);
     }
   }
@@ -455,6 +507,7 @@ export async function materializeTypedBundle(
 ): Promise<TypedMaterialization> {
   const schema = options.schema ?? "okf_types";
   validateSchemaName(schema);
+  const catalog = await currentDatabase(connection);
   const rows = rowsByType(bundle);
   const plans = Object.entries(declarations)
     .sort(([left], [right]) => left.localeCompare(right, "en"))
@@ -472,41 +525,44 @@ export async function materializeTypedBundle(
   }
 
   if (plans.length === 0) {
-    const existing = await withTransaction(connection, () => tableNames(connection, schema));
+    const existing = await withTransaction(connection, () =>
+      listSchemaRelations(connection, catalog, schema),
+    );
     return Object.freeze({
       schema,
       tables: Object.freeze([]),
-      unrecognized_tables: Object.freeze(existing),
+      unrecognized_tables: Object.freeze(existing.map((item) => item.name)),
     });
   }
 
   const unrecognized = await withUtcTimeZone(connection, () =>
     withTransaction(connection, async () => {
-      const existing = await tableNames(connection, schema);
+      const existing = await listSchemaRelations(connection, catalog, schema);
       const collisions = plans.flatMap((plan) => {
         const match = matchingExisting(existing, plan.conceptType);
         return match === undefined ? [] : [match];
       });
       if (collisions.length > 0 && options.overwrite !== true) {
-        throw new TypedTableCollisionError(schema, [...collisions].sort());
+        throw new TypedTableCollisionError(schema, collisions.map((item) => item.name).sort());
       }
-      const unrecognizedTables = existing.filter(
-        (name) => !plannedKeys.has(duckDbIdentifierKey(name)),
-      );
+      const unrecognizedTables = existing
+        .filter((relation) => !plannedKeys.has(duckDbIdentifierKey(relation.name)))
+        .map((relation) => relation.name);
 
-      await connection.run(`CREATE SCHEMA IF NOT EXISTS ${quotedIdentifier(schema)}`);
+      await connection.run(`CREATE SCHEMA IF NOT EXISTS ${qualifiedSchema(catalog, schema)}`);
       for (const plan of plans) {
-        const existingName = matchingExisting(existing, plan.conceptType);
-        const prior = existingName === undefined
-          ? { table: null, columns: {} }
-          : await existingComments(connection, schema, existingName);
-        if (existingName !== undefined) {
-          await connection.run(`DROP TABLE ${quotedIdentifier(schema)}.${quotedIdentifier(existingName)}`);
+        const existingRelation = matchingExisting(existing, plan.conceptType);
+        const prior =
+          existingRelation === undefined || existingRelation.kind === "view"
+            ? { table: null, columns: {} }
+            : await existingComments(connection, catalog, schema, existingRelation.name);
+        if (existingRelation !== undefined) {
+          await dropRelation(connection, catalog, schema, existingRelation);
         }
-        await connection.run(ddl(plan, schema));
-        await insertRows(connection, schema, plan, rows.get(plan.conceptType) ?? []);
-        await populateTyped(connection, schema, plan);
-        await applyComments(connection, schema, plan, prior);
+        await connection.run(ddl(plan, catalog, schema));
+        await insertRows(connection, catalog, schema, plan, rows.get(plan.conceptType) ?? []);
+        await populateTyped(connection, catalog, schema, plan);
+        await applyComments(connection, catalog, schema, plan, prior);
       }
       return unrecognizedTables;
     }),

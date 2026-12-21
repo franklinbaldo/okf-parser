@@ -67,6 +67,7 @@ export type {
 } from "./formatting.js";
 export {
   canClassifyAs,
+  canClassifyValue,
   classifyLexemes,
   isIsoDateLexeme,
   isIsoDateTimeLexeme,

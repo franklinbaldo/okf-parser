@@ -89,3 +89,16 @@ test("a type without a slug is reported against the template", async () => {
   const report = await checkBundle(root, { requireSpec: TEMPLATE });
   expect(report.diagnostics[0]?.path).toBe(TEMPLATE);
 });
+
+test("validates templates upfront and rejects traversal or orphan normativeSpec", async () => {
+  const { missingTypeSpecs } = await import("../src/type-specs.js");
+  const { OkfParserError } = await import("../src/core.js");
+  const root = await bundle({ "a.md": "Note" });
+
+  await expect(missingTypeSpecs(root, [], "no-placeholder.md")).rejects.toBeInstanceOf(
+    OkfParserError,
+  );
+  expect(() => specRelativePath("../{slug}.md", "Note")).toThrow(OkfParserError);
+  expect(() => specRelativePath("/etc/{slug}.md", "Note")).toThrow(OkfParserError);
+  await expect(checkBundle(root, { normativeSpec: true })).rejects.toBeInstanceOf(OkfParserError);
+});

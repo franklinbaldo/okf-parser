@@ -39,4 +39,9 @@ test("rejects mismatched or invalid coupled CLI flags", () => {
     OkfParserError,
   );
   expect(() => parseCliCommand(["graph", "./bundle", "--write"])).toThrow(OkfParserError);
+  expect(() => parseCliCommand(["check", "./bundle", "--nope"])).toThrow(OkfParserError);
+  expect(() => parseCliCommand(["check", "   "])).toThrow(OkfParserError);
+  expect(() => parseCliCommand(["check", "./bundle", "--require-spec", "   "])).toThrow(
+    OkfParserError,
+  );
 });

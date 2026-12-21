@@ -24,3 +24,20 @@ test("rejects missing option values such as --database --schema without consumin
     "--schema requires a value",
   );
 });
+
+test("supports = syntax, -- terminator, non-help option values, and validates schema", () => {
+  expect(parseCliCommand(["--database=out.duckdb", "--schema=custom", "--", "-bundle"])).toEqual({
+    kind: "export",
+    root: "-bundle",
+    database: "out.duckdb",
+    schema: "custom",
+    overwrite: false,
+    exclude: [],
+  });
+  expect(() => parseCliCommand(["./bundle", "--database", "-h"])).toThrow(
+    "--database requires a value",
+  );
+  expect(() => parseCliCommand(["./bundle", "--schema", "bad-name"])).toThrow(
+    "invalid DuckDB schema name",
+  );
+});

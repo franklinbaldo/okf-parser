@@ -1,4 +1,4 @@
-import { parseDocumentContent } from "./core.js";
+import { parseFrontmatterBlock } from "./core.js";
 import type { FrontmatterValue } from "./core.js";
 import { canonicalJson, normalizeNewlines, parsedDigest, sourceDigest } from "./digests.js";
 
@@ -50,7 +50,7 @@ function parseMetadata(
   envelopeStartLine: number,
 ): Readonly<Record<string, FrontmatterValue>> {
   try {
-    return parseDocumentContent(`---\n${block}\n---\n`, "<git-commit-metadata>").frontmatter;
+    return parseFrontmatterBlock(block);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     throw new GitCommitMessageError("GIT_MESSAGE_YAML", message, envelopeStartLine);
@@ -72,7 +72,7 @@ function validateMetadata(
     );
   }
 
-  if (!("type" in metadata)) return "Commit";
+  if (!Object.hasOwn(metadata, "type")) return "Commit";
   const rawType = metadata.type;
   if (typeof rawType !== "string" || rawType.trim() === "") {
     throw new GitCommitMessageError(
@@ -193,6 +193,12 @@ function formatMetadata(metadata: Readonly<Record<string, FrontmatterValue>>): s
 }
 
 export function formatGitCommitMessage(message: GitCommitMessage): string {
+  if (message.subject.trim() === "") {
+    throw new GitCommitMessageError("GIT_MESSAGE_EMPTY_SUBJECT", "commit subject must be non-empty", 1);
+  }
+  if (message.subject.includes("\n") || message.subject.includes("\r")) {
+    throw new GitCommitMessageError("GIT_MESSAGE_SUBJECT", "commit subject must be a single line", 1);
+  }
   if (!message.hasEnvelope) {
     if (Object.keys(message.authoredMetadata).length > 0) {
       throw new GitCommitMessageError(
@@ -200,9 +206,22 @@ export function formatGitCommitMessage(message: GitCommitMessage): string {
         "cannot format authoredMetadata when hasEnvelope is false",
       );
     }
+    if (message.body === "--- okf" || message.body.startsWith("--- okf\n")) {
+      throw new GitCommitMessageError(
+        "GIT_MESSAGE_ENVELOPE",
+        "legacy commit body without envelope cannot start with '--- okf'",
+      );
+    }
     return message.body === "" ? message.subject : `${message.subject}\n\n${message.body}`;
   }
 
+  validateMetadata(message.authoredMetadata, 3);
+  if (message.body.split("\n").some((line) => line === "--- okf")) {
+    throw new GitCommitMessageError(
+      "GIT_MESSAGE_DUPLICATE_ENVELOPE",
+      "commit message contains more than one OKF envelope",
+    );
+  }
   const metadata = formatMetadata(message.authoredMetadata);
   let block = "--- okf\n";
   if (metadata !== "") block += `${metadata}\n`;

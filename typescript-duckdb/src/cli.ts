@@ -4,6 +4,7 @@ import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 import { exportDuckDb } from "./index.js";
+import { validateSchemaName } from "./normalized.js";
 
 export type CliCommand =
   | { readonly kind: "help" }
@@ -38,16 +39,27 @@ function readOptionValue(argv: readonly string[], index: number, option: string)
 }
 
 export function parseCliCommand(argv: readonly string[]): CliCommand {
-  if (argv.includes("--help") || argv.includes("-h")) return { kind: "help" };
   const positional: string[] = [];
   const exclude: string[] = [];
   let database = "okf.duckdb";
   let schema = "okf";
   let overwrite = false;
+  let optionsEnded = false;
 
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
     if (argument === undefined) continue;
+    if (optionsEnded) {
+      positional.push(argument);
+      continue;
+    }
+    if (argument === "--") {
+      optionsEnded = true;
+      continue;
+    }
+    if (argument === "--help" || argument === "-h") {
+      return { kind: "help" };
+    }
     if (argument === "--overwrite") {
       overwrite = true;
       continue;
@@ -60,14 +72,29 @@ export function parseCliCommand(argv: readonly string[]): CliCommand {
       else exclude.push(value);
       continue;
     }
+    const equalsIndex = argument.indexOf("=");
+    if (equalsIndex > 0) {
+      const option = argument.slice(0, equalsIndex);
+      const value = argument.slice(equalsIndex + 1);
+      if (option === "--database" || option === "--schema" || option === "--exclude") {
+        if (value === "") throw new TypeError(`${option} requires a value`);
+        if (option === "--database") database = value;
+        else if (option === "--schema") schema = value;
+        else exclude.push(value);
+        continue;
+      }
+    }
     if (argument.startsWith("-")) throw new TypeError(`unknown option: ${argument}`);
     positional.push(argument);
   }
 
   if (positional.length !== 1) throw new TypeError("exactly one bundle PATH is required");
+  const root = positional[0] ?? "";
+  if (root.trim() === "") throw new TypeError("bundle PATH must not be blank");
+  validateSchemaName(schema);
   return {
     kind: "export",
-    root: positional[0] ?? "",
+    root,
     database,
     schema,
     overwrite,

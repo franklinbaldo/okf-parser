@@ -89,30 +89,41 @@ function rejectDisallowedOptions(
 }
 
 export function parseCliCommand(argv: readonly string[]): CliCommand {
-  const parsed = parseArgs({
-    args: [...argv],
-    allowPositionals: true,
-    strict: true,
-    options: {
-      exclude: { type: "string", multiple: true },
-      "require-spec": { type: "string" },
-      "normative-spec": { type: "boolean" },
-      classify: { type: "boolean" },
-      digests: { type: "boolean" },
-      "infer-types": { type: "boolean" },
-      cast: { type: "string", multiple: true },
-      format: { type: "string" },
-      "zod-import": { type: "string" },
-      write: { type: "boolean" },
-      help: { type: "boolean", short: "h" },
-    },
-  });
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: [...argv],
+      allowPositionals: true,
+      strict: true,
+      options: {
+        exclude: { type: "string", multiple: true },
+        "require-spec": { type: "string" },
+        "normative-spec": { type: "boolean" },
+        classify: { type: "boolean" },
+        digests: { type: "boolean" },
+        "infer-types": { type: "boolean" },
+        cast: { type: "string", multiple: true },
+        format: { type: "string" },
+        "zod-import": { type: "string" },
+        write: { type: "boolean" },
+        help: { type: "boolean", short: "h" },
+      },
+    });
+  } catch (error) {
+    if (error instanceof TypeError) {
+      throw new OkfParserError("OKF_CLI_USAGE", `${error.message}\n\n${USAGE.trimEnd()}`);
+    }
+    throw error;
+  }
   if (parsed.values.help === true) {
     return { kind: "help" };
   }
   const [command, root, ...extra] = parsed.positionals;
   if (command === undefined || root === undefined || extra.length > 0) {
     throw new OkfParserError("OKF_CLI_USAGE", USAGE.trimEnd());
+  }
+  if (root.trim() === "") {
+    throw new OkfParserError("OKF_CLI_USAGE", `bundle PATH must not be blank\n\n${USAGE.trimEnd()}`);
   }
 
   const exclude = parsed.values.exclude ?? [];
@@ -124,6 +135,9 @@ export function parseCliCommand(argv: readonly string[]): CliCommand {
         new Set(["exclude", "require-spec", "normative-spec", "classify"]),
       );
       const requireSpec = parsed.values["require-spec"];
+      if (requireSpec !== undefined && requireSpec.trim() === "") {
+        throw new OkfParserError("OKF_CLI_USAGE", "--require-spec must not be blank");
+      }
       const normativeSpec = parsed.values["normative-spec"] ?? false;
       if (normativeSpec && requireSpec === undefined) {
         throw new OkfParserError("OKF_CLI_USAGE", "--normative-spec requires --require-spec");

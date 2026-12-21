@@ -96,4 +96,14 @@ test("escaped closing brackets inside character classes are matched cleanly", ()
   const unclosedClass = new ExclusionRules(["/[abc.md"]);
   expect(unclosedClass.excludes("[abc.md")).toBe(true);
   expect(unclosedClass.excludes("a.md")).toBe(false);
+
+  const reversedRange = new ExclusionRules(["/[z-a].md"]);
+  expect(reversedRange.excludes("[z-a].md")).toBe(true);
+});
+
+test("ExclusionRules.read strips leading UTF-8 BOM from .okfignore", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "okf-ignore-bom-"));
+  await writeFile(path.join(root, ".okfignore"), "\uFEFFdraft.md\n", "utf8");
+  const rules = await ExclusionRules.read(root);
+  expect(rules.excludes("draft.md")).toBe(true);
 });
