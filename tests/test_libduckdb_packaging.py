@@ -46,7 +46,8 @@ def test_the_pins_follow_the_locked_crate(tmp_path: Path) -> None:
 
 
 def test_a_universal_library_is_cut_to_one_slice() -> None:
-    arm, intel = b"\xcf\xfa\xed\xfearm-slice", b"\xcf\xfa\xed\xfeintel-slice"
+    arm = struct.pack("<II", 0xFEEDFACF, 0x0100000C) + b"arm-slice"
+    intel = struct.pack("<II", 0xFEEDFACF, 0x01000007) + b"intel-slice"
     header = struct.pack(">II", 0xCAFEBABE, 2)
     offset = 8 + 2 * 20
     header += struct.pack(">IIIII", 0x01000007, 3, offset, len(intel), 0)
@@ -55,6 +56,8 @@ def test_a_universal_library_is_cut_to_one_slice() -> None:
     assert thin(fat, 0x0100000C) == arm
     assert thin(fat, 0x01000007) == intel
     assert thin(arm, 0x0100000C) == arm
+    with pytest.raises(FetchError, match="does not match expected"):
+        thin(arm, 0x01000007)
     with pytest.raises(FetchError, match="no slice"):
         thin(fat, 0x12)
 
@@ -192,3 +195,50 @@ def test_ship_multi_wheel_staging_leaves_first_wheel_untouched_when_second_fails
     assert ship_main(["--library", str(library), str(wheel1), str(wheel2)]) == 0
     assert check(wheel1) == []
     assert check(wheel2) == []
+
+
+def test_fetch_windows_github_path_and_missing_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = _zip({"duckdb.dll": b"dll", "duckdb.h": b"h", "duckdb.lib": b"lib"})
+    pinned = Archive("libduckdb-win.zip", hashlib.sha256(payload).hexdigest(), "duckdb.dll")
+    monkeypatch.setitem(fetch_libduckdb.ARCHIVES, "x86_64-pc-windows-msvc", pinned)
+    (tmp_path / "Cargo.lock").write_text(
+        '[[package]]\nname = "duckdb"\nversion = "1.10504.0"\n', encoding="utf-8"
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(fetch_libduckdb, "download", lambda _url: payload)
+    gh_env = tmp_path / "github_env"
+    gh_path = tmp_path / "github_path"
+    monkeypatch.setenv("GITHUB_ENV", str(gh_env))
+    monkeypatch.setenv("GITHUB_PATH", str(gh_path))
+
+    assert (
+        fetch_libduckdb.main(
+            [
+                "--target",
+                "x86_64-pc-windows-msvc",
+                "--target-dir",
+                str(tmp_path / "win-target"),
+                "--runtime",
+                "--github-env",
+            ]
+        )
+        == 0
+    )
+    expected_dir = str(tmp_path / "win-target" / "libduckdb" / "x86_64-pc-windows-msvc")
+    assert expected_dir in gh_path.read_text(encoding="utf-8")
+    assert "PATH=" not in gh_env.read_text(encoding="utf-8")
+
+    monkeypatch.delenv("GITHUB_ENV")
+    assert fetch_libduckdb.main(["--target", "x86_64-pc-windows-msvc", "--github-env"]) == 1
+
+
+def test_ship_rejects_duplicate_wheel_arguments(tmp_path: Path) -> None:
+    wheel = _wheel(
+        tmp_path / "one.whl",
+        {f"{SCRIPTS}/okf-parser": b"binary libduckdb.so", RECORD: f"{RECORD},,\n".encode()},
+    )
+    library = tmp_path / "libduckdb.so"
+    library.write_bytes(b"lib")
+    assert ship_main(["--library", str(library), str(wheel), str(wheel)]) == 1

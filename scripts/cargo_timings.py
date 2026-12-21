@@ -20,12 +20,22 @@ import os
 import platform
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
 from collections import defaultdict
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
+
+
+class CargoTimingStatus(StrEnum):
+    """Explicit capture state for Cargo's HTML timing report."""
+
+    NOT_PRODUCED = "not_produced"
+    CAPTURED = "captured"
+    PARSE_FAILED = "parse_failed"
 
 
 def _git_head() -> str | None:
@@ -62,28 +72,51 @@ def _snapshot_timings(timings_dir: Path) -> dict[Path, tuple[int, int, int, int]
     return snapshot
 
 
-def _cargo_summary(timing: Path) -> dict[str, Any] | None:
-    if not timing.exists():
-        return None
-    source = timing.read_text(errors="replace")
-    match = re.search(r"const UNIT_DATA = (\[.*?\n\]);", source, re.DOTALL)
-    if match is None:
-        return None
-    units = json.loads(match.group(1))
-    by_crate: defaultdict[str, float] = defaultdict(float)
-    for unit in units:
-        by_crate[unit["name"]] += float(unit.get("duration") or 0)
-    top_crates = [
-        {"crate": name, "compile_seconds": round(duration, 3)}
-        for name, duration in sorted(by_crate.items(), key=lambda item: item[1], reverse=True)[:15]
-    ]
-    duration = re.search(r"^DURATION = ([0-9.]+);$", source, re.MULTILINE)
-    return {
-        "cargo_duration_seconds": float(duration.group(1)) if duration else None,
-        "unit_count": len(units),
-        "aggregate_unit_seconds": round(sum(by_crate.values()), 3),
-        "top_crates": top_crates,
-    }
+def _cargo_summary(timing: Path) -> tuple[dict[str, Any] | None, str | None]:
+    try:
+        source = timing.read_text(errors="replace")
+        match = re.search(r"const UNIT_DATA = (\[.*?\n\]);", source, re.DOTALL)
+        if match is None:
+            return None, "missing UNIT_DATA block in cargo-timing.html"
+        units = json.loads(match.group(1))
+        if not isinstance(units, list):
+            return None, "UNIT_DATA is not a JSON list"
+        by_crate: defaultdict[str, float] = defaultdict(float)
+        for unit in units:
+            if not isinstance(unit, dict):
+                return None, "UNIT_DATA entry is not an object"
+            name = unit["name"]
+            if not isinstance(name, str):
+                return None, "UNIT_DATA entry name is not a string"
+            by_crate[name] += float(unit.get("duration") or 0)
+        top_crates = [
+            {"crate": name, "compile_seconds": round(duration, 3)}
+            for name, duration in sorted(by_crate.items(), key=lambda item: item[1], reverse=True)[
+                :15
+            ]
+        ]
+        duration = re.search(r"^DURATION = ([0-9.]+);$", source, re.MULTILINE)
+        return (
+            {
+                "cargo_duration_seconds": float(duration.group(1)) if duration else None,
+                "unit_count": len(units),
+                "aggregate_unit_seconds": round(sum(by_crate.values()), 3),
+                "top_crates": top_crates,
+            },
+            None,
+        )
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+
+
+def _copy_produced_timings(produced: list[Path], destination: Path) -> list[str]:
+    destination.mkdir(parents=True, exist_ok=True)
+    copied: list[str] = []
+    for path in produced:
+        target = destination / path.name
+        shutil.copy2(path, target)
+        copied.append(str(target))
+    return copied
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -91,6 +124,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--label", required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--copy-timings-to", type=Path, default=None)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
 
@@ -100,7 +134,7 @@ def main(argv: list[str] | None = None) -> int:
     if not command:
         parser.error("a command is required after --")
 
-    target_dir = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
+    target_dir = Path(os.environ.get("CARGO_TARGET_DIR") or "target")
     timings_dir = target_dir / "cargo-timings"
     before = _snapshot_timings(timings_dir)
 
@@ -116,10 +150,29 @@ def main(argv: list[str] | None = None) -> int:
 
     after = _snapshot_timings(timings_dir)
     produced = sorted(path for path, meta in after.items() if before.get(path) != meta)
-    timing_files = [str(path) for path in produced]
     timing_html = timings_dir / "cargo-timing.html"
-    cargo_summary = _cargo_summary(timing_html) if timing_html in produced else None
-    cargo_timing_status = "captured" if cargo_summary is not None else "not_produced"
+    cargo_summary: dict[str, Any] | None = None
+    cargo_timing_error: str | None = None
+    if timing_html not in produced:
+        cargo_timing_status = CargoTimingStatus.NOT_PRODUCED
+    else:
+        cargo_summary, cargo_timing_error = _cargo_summary(timing_html)
+        cargo_timing_status = (
+            CargoTimingStatus.CAPTURED
+            if cargo_summary is not None
+            else CargoTimingStatus.PARSE_FAILED
+        )
+
+    if args.copy_timings_to is not None and produced:
+        try:
+            timing_files = _copy_produced_timings(produced, args.copy_timings_to)
+        except OSError as exc:
+            sys.stderr.write(f"failed to archive timing files: {exc}\n")
+            timing_files = [str(path) for path in produced]
+            if cargo_timing_error is None:
+                cargo_timing_error = f"archive failed: {exc}"
+    else:
+        timing_files = [str(path) for path in produced]
 
     report: dict[str, Any] = {
         "schema_version": 2,
@@ -135,7 +188,8 @@ def main(argv: list[str] | None = None) -> int:
         "python": platform.python_version(),
         "tool_version": _command_version(command[0]),
         "cargo_target_dir": str(target_dir),
-        "cargo_timing_status": cargo_timing_status,
+        "cargo_timing_status": cargo_timing_status.value,
+        "cargo_timing_error": cargo_timing_error,
         "cargo_timing_files": timing_files,
         "cargo_summary": cargo_summary,
         "github_runner": {

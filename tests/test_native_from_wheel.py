@@ -25,12 +25,22 @@ def _wheel(path: Path, payload: bytes, library: bytes | None = LIBRARY) -> None:
             archive.writestr("okf_parser-1.2.3.data/scripts/libduckdb.so", library)
 
 
-def _npm(path: Path, payload: bytes, library: bytes = LIBRARY) -> None:
+def _npm(
+    path: Path,
+    payload: bytes,
+    library: bytes = LIBRARY,
+    *,
+    executable_mode: int = 0o755,
+) -> None:
     with tarfile.open(path, mode="w:gz") as archive:
-        members = (("package/bin/okf-core", payload), ("package/bin/libduckdb.so", library))
-        for name, data in members:
+        members = (
+            ("package/bin/okf-core", payload, executable_mode),
+            ("package/bin/libduckdb.so", library, 0o755),
+        )
+        for name, data, mode in members:
             member = tarfile.TarInfo(name)
             member.size = len(data)
+            member.mode = mode
             archive.addfile(member, io.BytesIO(data))
 
 
@@ -76,3 +86,45 @@ def test_a_wheel_without_its_library_is_refused(tmp_path: Path) -> None:
 
     with pytest.raises(ArtifactError, match=r"does not ship libduckdb\.so"):
         extract(wheel, tmp_path / "bin" / "okf-core")
+
+
+def test_verify_rejects_non_executable_npm_binary(tmp_path: Path) -> None:
+    wheel = tmp_path / "parser.whl"
+    tarball = tmp_path / "native.tgz"
+    _wheel(wheel, b"same-binary")
+    _npm(tarball, b"same-binary", executable_mode=0o644)
+
+    with pytest.raises(ArtifactError, match="is not executable"):
+        verify(wheel, tarball)
+
+
+def test_extract_rolls_back_first_file_if_second_replace_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pathlib import Path as _Path  # noqa: PLC0415
+
+    wheel = tmp_path / "parser.whl"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    exe = bin_dir / "okf-core"
+    lib = bin_dir / "libduckdb.so"
+    exe.write_bytes(b"old-exe")
+    lib.write_bytes(b"old-lib")
+    _wheel(wheel, b"new-exe", b"new-lib")
+
+    real_replace = _Path.replace
+    calls = 0
+
+    def fail_second(self: _Path, target: _Path) -> _Path:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            msg = "simulated replace failure"
+            raise OSError(msg)
+        return real_replace(self, target)
+
+    monkeypatch.setattr(_Path, "replace", fail_second)
+    with pytest.raises(ArtifactError, match="cannot extract native artifacts"):
+        extract(wheel, exe)
+    assert exe.read_bytes() == b"old-exe"
+    assert lib.read_bytes() == b"old-lib"

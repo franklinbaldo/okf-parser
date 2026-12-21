@@ -155,3 +155,30 @@ def test_one_shot_is_transactional_on_step_two_and_step_three_failures(
     assert exit_code == 1
     assert _snapshot(output) == before
     assert not any(path.name.startswith(f".{output.name}.") for path in tmp_path.iterdir())
+
+
+def test_same_line_redefs_non_file_py_dir_empty_output_and_nested_exclusion(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "sameline.py").write_text(
+        "import os; import os\ndef f():\n    f(); f()\n",
+        encoding="utf-8",
+    )
+    (source / "not_a_file.py").mkdir()
+    output = source / "okf_out"
+    output.mkdir()
+
+    first = _run(source, output)
+    assert first.returncode == 0, first.stderr
+    assert json.loads(first.stdout)["conformant"] is True
+    assert json.loads(first.stdout)["source_files"] == 1
+    assert len(list((output / "imports").glob("*.md"))) == 2
+    assert len(list((output / "calls").glob("*.md"))) == 2
+
+    # Re-running with output inside source must exclude stale .py inside output.
+    (output / "stale.py").write_text("def stale(): pass\n", encoding="utf-8")
+    second = _run(source, output, "--force")
+    assert second.returncode == 0, second.stderr
+    assert json.loads(second.stdout)["source_files"] == 1

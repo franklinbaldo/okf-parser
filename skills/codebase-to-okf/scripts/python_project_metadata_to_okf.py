@@ -249,6 +249,39 @@ def _load_project(source: Path) -> dict[str, object] | None:
     return project
 
 
+def _snapshot_metadata_dirs(
+    root: Path,
+) -> dict[str, tuple[bool, dict[Path, bytes]]]:
+    snapshot: dict[str, tuple[bool, dict[Path, bytes]]] = {}
+    for directory in ("project", "dependencies"):
+        target = root / directory
+        files = (
+            {path: path.read_bytes() for path in sorted(target.glob("*.md")) if path.is_file()}
+            if target.is_dir()
+            else {}
+        )
+        snapshot[directory] = (target.exists(), files)
+    return snapshot
+
+
+def _restore_metadata_dirs(
+    root: Path,
+    snapshot: dict[str, tuple[bool, dict[Path, bytes]]],
+) -> None:
+    for directory, (existed, files) in snapshot.items():
+        target = root / directory
+        if target.is_dir():
+            for path in sorted(target.glob("*.md")):
+                if path not in files:
+                    path.unlink(missing_ok=True)
+        if files or existed:
+            target.mkdir(parents=True, exist_ok=True)
+            for path, content in files.items():
+                path.write_bytes(content)
+        if not existed and target.is_dir() and not any(target.iterdir()):
+            target.rmdir()
+
+
 def _write_projection(source: Path, root: Path) -> tuple[int, int, list[str]]:
     """Validate and render metadata before clearing prior concepts, then write to disk."""
     project = _load_project(source)
@@ -256,17 +289,37 @@ def _write_projection(source: Path, root: Path) -> tuple[int, int, list[str]]:
         _clear_previous(root)
         return 0, 0, []
 
-    dependencies = _dependency_records(project)
+    raw_dependencies = _dependency_records(project)
+    deduped_dependencies: list[DependencyRecord] = []
+    seen_dep_keys: set[tuple[str, str]] = set()
+    for record in raw_dependencies:
+        key = (record.group, record.declaration)
+        if key not in seen_dep_keys:
+            seen_dep_keys.add(key)
+            deduped_dependencies.append(record)
+    dependencies = tuple(deduped_dependencies)
+
     project_name = str(project.get("name") or "python-project")
     identity = f"{MANIFEST_NAME}:{project_name}"
     project_filename = _stable_filename("project", project_name, identity)
     project_path = f"project/{project_filename}"
 
+    existing_project = root / project_path
+    if existing_project.exists() and not _is_own_concept(existing_project, PROJECT_TYPE):
+        _fail(f"refusing to overwrite non-generated concept: {project_path}")
+
     rendered_dependencies: list[tuple[str, str]] = []
+    seen_dep_paths: set[str] = set()
     for record in dependencies:
         dep_identity = f"{project_name}:{record.group}:{record.declaration}"
         filename = _stable_filename("dependency", record.name, dep_identity)
         relative = f"dependencies/{filename}"
+        if relative in seen_dep_paths:
+            _fail(f"dependency concept path collision: {relative}")
+        seen_dep_paths.add(relative)
+        existing_dep = root / relative
+        if existing_dep.exists() and not _is_own_concept(existing_dep, DEPENDENCY_TYPE):
+            _fail(f"refusing to overwrite non-generated concept: {relative}")
         rendered_dependencies.append(
             (relative, _render_dependency(project_name, project_path, record))
         )
@@ -303,6 +356,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     source = args.source.resolve()
     root = args.bundle.resolve()
+    snapshot: dict[str, tuple[bool, dict[Path, bytes]]] | None = None
     try:
         if not source.is_dir():
             _fail(f"source is not a directory: {source}")
@@ -311,11 +365,14 @@ def main(argv: list[str] | None = None) -> int:
         before = validate_path(root)
         if not before.is_conformant:
             _fail("bundle must be conformant before manifest projection")
+        snapshot = _snapshot_metadata_dirs(root)
         projects, dependencies, groups = _write_projection(source, root)
         after = validate_path(root)
         if not after.is_conformant:
             _fail("bundle is not conformant after manifest projection")
     except (OSError, ValueError) as exc:
+        if snapshot is not None:
+            _restore_metadata_dirs(root, snapshot)
         print(f"error: {exc}", file=sys.stderr)
         return 2
 

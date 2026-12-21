@@ -128,3 +128,33 @@ def test_unmeasured_rivals_are_recorded_rather_than_omitted(
             assert "version_measured" not in entry, (
                 f"{entry['title']} is unmeasured but records a measured version"
             )
+
+
+def test_capability_matrix_uses_okf010_and_grades_crashes_as_error(tmp_path: Path) -> None:
+    location = REPOSITORY / "benchmarks" / "capability_matrix.py"
+    spec = importlib.util.spec_from_file_location("capability_matrix_check", location)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop(spec.name, None)
+
+    layout = module.build_layout(tmp_path)
+    produced = module.answer_with_okf_parser(layout.root)
+    assert produced["types_without_spec"] == module.EXPECTED["types_without_spec"]
+
+    crash = tmp_path / "crash.py"
+    crash.write_text("#!/usr/bin/env python3\nimport sys\nsys.stdout.write('[]')\nsys.exit(2)\n")
+    crash.chmod(0o755)
+    rival = module.Rival(
+        name="crashy",
+        distribution="crashy",
+        executable="crash.py",
+        surface=("list",),
+        answers={"concept_count": module.Attempt((), lambda _s, out: json.loads(out))},
+    )
+    report = module.probe_rival(rival, layout, module.ProvisionResult(executable=str(crash)))
+    assert report["results"]["concept_count"]["verdict"] == "error"

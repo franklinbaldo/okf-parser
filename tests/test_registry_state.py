@@ -230,7 +230,7 @@ def test_conflicting_npm_integrity_blocks_publication() -> None:
     assert "integrity" in str(parser["reason"])
 
 
-def test_incomplete_pypi_release_is_a_conflict() -> None:
+def test_incomplete_matching_pypi_release_is_resumable_partial_match() -> None:
     routes = _expected_routes()
     routes[PYPI_VERSION_URL] = _result(
         PYPI_VERSION_URL,
@@ -239,9 +239,15 @@ def test_incomplete_pypi_release_is_a_conflict() -> None:
     )
     report = inspect_registry_state(_manifest(), fetch=_fetcher(routes))
     pypi = _entries(report)[0]
-    assert report["safe_to_publish"] is False
-    assert pypi["state"] == "present_conflict"
+    assert report["safe_to_publish"] is True
+    assert report["complete"] is False
+    assert report["release_state"] == ReleaseState.PARTIAL.value
+    assert pypi["state"] == TargetState.PRESENT_PARTIAL_MATCH.value
+    assert pypi["missing_files"] == [f"okf_parser-{VERSION}.tar.gz"]
     assert "missing files" in str(pypi["reason"])
+    pypi_plan = cast("list[dict[str, object]]", report["plan"])[0]
+    assert pypi_plan["action"] == PublishAction.RESUME_MISSING.value
+    assert pypi_plan["missing_files"] == [f"okf_parser-{VERSION}.tar.gz"]
 
 
 def test_non_success_registry_response_is_unverifiable() -> None:
@@ -331,13 +337,14 @@ def test_incomplete_pypi_release_does_not_double_report_digest_mismatch() -> Non
     routes[PYPI_VERSION_URL] = _result(
         PYPI_VERSION_URL,
         200,
-        _pypi_payload(include_sdist=False),
+        _pypi_payload(include_sdist=False, wheel_digest="f" * 64),
     )
     report = inspect_registry_state(_manifest(), fetch=_fetcher(routes))
     pypi = _entries(report)[0]
     assert pypi["state"] == "present_conflict"
     assert "missing files" in str(pypi["reason"])
-    assert "digest mismatch" not in str(pypi["reason"])
+    assert "digest mismatch: okf_parser-1.2.3-py3-none-any.whl" in str(pypi["reason"])
+    assert "okf_parser-1.2.3.tar.gz" not in str(pypi["reason"]).split("digest mismatch:")[1]
 
 
 def test_unexpected_pypi_file_is_reported_as_conflict() -> None:
@@ -436,3 +443,84 @@ def test_cli_require_complete_exits_nonzero_unless_complete(
         )
         == 0
     )
+
+
+def test_corrupt_manifest_missing_digest_or_sri_rejected_before_network() -> None:
+    def fail_if_called(url: str, timeout: float) -> HttpResult:  # noqa: ARG001
+        msg = f"network should not be called for corrupt manifest: {url}"
+        raise AssertionError(msg)
+
+    no_sha = _manifest()
+    _artifacts(no_sha)[0].pop("sha256")
+    with pytest.raises(RegistryStateError, match="sha256"):
+        inspect_registry_state(no_sha, fetch=fail_if_called)
+
+    no_sri = _manifest()
+    _artifacts(no_sri)[2].pop("sri")
+    with pytest.raises(RegistryStateError, match="sri"):
+        inspect_registry_state(no_sri, fetch=fail_if_called)
+
+
+def test_wait_for_complete_retries_lag_and_stops_immediately_on_conflict() -> None:
+    attempts = 0
+    now = 0.0
+    slept: list[float] = []
+
+    def flaky_fetch(url: str, timeout: float) -> HttpResult:
+        nonlocal attempts
+        assert timeout > 0
+        if url == NPM_DUCKDB_VERSION_URL:
+            attempts += 1
+            if attempts < 2:
+                return _result(url, 503)
+        return _expected_routes()[url]
+
+    def fake_monotonic() -> float:
+        return now
+
+    def fake_sleep(seconds: float) -> None:
+        nonlocal now
+        slept.append(seconds)
+        now += seconds
+
+    report = registry_state.wait_for_complete_registry_state(
+        _manifest(),
+        fetch=flaky_fetch,
+        wait_seconds=30.0,
+        poll_interval=10.0,
+        sleep=fake_sleep,
+        monotonic=fake_monotonic,
+    )
+    assert report["complete"] is True
+    assert attempts == 2
+    assert slept == [10.0]
+
+    conflict_attempts = 0
+
+    def conflict_fetch(url: str, timeout: float) -> HttpResult:
+        nonlocal conflict_attempts
+        assert timeout > 0
+        if url == NPM_PARSER_VERSION_URL:
+            conflict_attempts += 1
+            return _result(url, 200, _npm_payload("okf-parser", "sha512-conflict"))
+        return _expected_routes()[url]
+
+    conflict_report = registry_state.wait_for_complete_registry_state(
+        _manifest(),
+        fetch=conflict_fetch,
+        wait_seconds=60.0,
+        poll_interval=10.0,
+        sleep=lambda _s: (_ for _ in ()).throw(AssertionError("must not sleep on conflict")),
+        monotonic=lambda: 0.0,
+    )
+    assert conflict_report["safe_to_publish"] is False
+    assert conflict_attempts == 1
+
+
+def test_empty_pypi_version_urls_is_conflict() -> None:
+    routes = _expected_routes()
+    routes[PYPI_VERSION_URL] = _result(PYPI_VERSION_URL, 200, {"urls": []})
+    report = inspect_registry_state(_manifest(), fetch=_fetcher(routes))
+    pypi = _entries(report)[0]
+    assert report["safe_to_publish"] is False
+    assert pypi["state"] == TargetState.PRESENT_CONFLICT.value

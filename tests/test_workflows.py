@@ -10,12 +10,10 @@ import json
 import re
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING
+
+import pytest
 
 from scripts import cargo_timings
-
-if TYPE_CHECKING:
-    import pytest
 
 _ROOT = Path(__file__).parents[1]
 _TEST_PATH = re.compile(r"\btests/[\w/]+\.py\b")
@@ -96,3 +94,69 @@ def test_release_dispatch_and_bootstrap_fail_closed_invariants() -> None:
     bootstrap = (_ROOT / ".github/workflows/bootstrap-npm-v0.45.7.yml").read_text(encoding="utf-8")
     assert "2>/dev/null || true" not in bootstrap
     assert "code E404" in bootstrap
+    assert "workflow_dispatch:" in bootstrap
+    assert "gh workflow run publish.yml" in bootstrap
+
+
+def test_cargo_timings_archives_files_handles_parse_failure_and_empty_target_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target_dir = tmp_path / "target"
+    timings_dir = target_dir / "cargo-timings"
+    timings_dir.mkdir(parents=True)
+    writer = tmp_path / "write_bad.py"
+    writer.write_text(
+        "from pathlib import Path\n"
+        f"p = Path({str(timings_dir / 'cargo-timing.html')!r})\n"
+        "p.write_text('const UNIT_DATA = [broken\\n];\\n', encoding='utf-8')\n"
+        "raise SystemExit(7)\n",
+        encoding="utf-8",
+    )
+    archive_dir = tmp_path / "archived"
+    output = tmp_path / "report.json"
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(target_dir))
+
+    rc = cargo_timings.main(
+        [
+            "--label",
+            "bad",
+            "--output",
+            str(output),
+            "--copy-timings-to",
+            str(archive_dir),
+            "--",
+            sys.executable,
+            str(writer),
+        ]
+    )
+    assert rc == 7
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["cargo_timing_status"] == "parse_failed"
+    assert report["cargo_timing_error"]
+    assert report["cargo_timing_files"] == [str(archive_dir / "cargo-timing.html")]
+    assert (archive_dir / "cargo-timing.html").is_file()
+
+    monkeypatch.setenv("CARGO_TARGET_DIR", "")
+    monkeypatch.chdir(tmp_path)
+    empty_out = tmp_path / "empty.json"
+    assert (
+        cargo_timings.main(
+            ["--label", "empty", "--output", str(empty_out), "--", sys.executable, "-c", "pass"]
+        )
+        == 0
+    )
+    assert json.loads(empty_out.read_text(encoding="utf-8"))["cargo_target_dir"] == "target"
+
+
+def test_benchmark_native_profiles_replaces_stale_corpus_and_validates_args(
+    tmp_path: Path,
+) -> None:
+    from scripts import benchmark_native_profiles  # noqa: PLC0415
+
+    fixture = tmp_path / "corpus"
+    benchmark_native_profiles.prepare(fixture, 5)
+    assert len(list(fixture.glob("note-*.md"))) == 5
+    benchmark_native_profiles.prepare(fixture, 2)
+    assert sorted(p.name for p in fixture.glob("note-*.md")) == ["note-0000.md", "note-0001.md"]
+    with pytest.raises(SystemExit):
+        benchmark_native_profiles.main(["--fixture", str(fixture), "--repeats", "0"])

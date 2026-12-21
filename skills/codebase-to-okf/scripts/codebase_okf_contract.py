@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import json
 from enum import StrEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+
+from okf_parser import load_bundle
+from okf_parser.parser import DocumentParseError, is_reserved_document, parse_document_text
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -284,49 +287,70 @@ def is_own_generated_concept(path: Path, expected_type: str) -> bool:
     return fields.get("type") == expected_type and fields.get("generated_by") == GENERATED_BY
 
 
-_MIN_QUOTED_LENGTH = 2
+def load_concept_rows(bundle_path: Path) -> list[dict[str, Any]]:
+    """Load concepts from a conformant bundle with canonical fields taking precedence."""
+    bundle = load_bundle(bundle_path)
+    if not bundle.is_conformant:
+        msg = "bundle is not conformant"
+        raise ValueError(msg)
+    result: list[dict[str, Any]] = []
+    for record in bundle.concepts:
+        row = record.model_dump()
+        frontmatter = json.loads(row["frontmatter_json"])
+        if not isinstance(frontmatter, dict):
+            msg = f"concept frontmatter must be a JSON object: {row['path']}"
+            raise TypeError(msg)
+        result.append(
+            {
+                **frontmatter,
+                "path": row["path"],
+                "type": row["concept_type"],
+                "title": row["title"],
+                "body": row["body"],
+            }
+        )
+    return result
 
 
-def _strip_matching_quotes(value: str) -> str:
-    if len(value) >= _MIN_QUOTED_LENGTH and value[0] == value[-1] and value[0] in {"'", '"'}:
-        return value[1:-1].strip()
-    return value
-
-
-def _parse_yaml_scalars(raw_frontmatter: str) -> dict[str, str]:
-    """Extract top-level scalar key/value pairs from simple YAML frontmatter."""
-    scalars: dict[str, str] = {}
-    for line in raw_frontmatter.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or line[:1].isspace():
+def _has_unauthored_todo(body: str) -> bool:
+    fence_char: str | None = None
+    fence_len = 0
+    for line in body.splitlines():
+        stripped = line.lstrip()
+        if fence_char is not None:
+            close_len = len(stripped) - len(stripped.lstrip(fence_char))
+            if close_len >= fence_len and stripped[close_len:].strip() == "":
+                fence_char = None
+                fence_len = 0
             continue
-        key, sep, value = line.partition(":")
-        if not sep:
+        if stripped.startswith(("```", "~~~")):
+            ch = stripped[0]
+            fence_char = ch
+            fence_len = len(stripped) - len(stripped.lstrip(ch))
             continue
-        scalars[key.strip()] = _strip_matching_quotes(value.strip())
-    return scalars
+        if line.strip().startswith("TODO:"):
+            return True
+    return False
 
 
 def is_unauthored_spec_stub(path: Path) -> bool:
     """Return whether a type-spec file lacks authored metadata or still holds a TODO stub."""
+    if is_reserved_document(path):
+        return False
     try:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return False
-    extracted = extract_frontmatter(text)
-    if extracted is None:
+    try:
+        parsed = parse_document_text(path, text)
+    except DocumentParseError:
+        return False
+    if parsed.frontmatter.get("type") != "Spec":
+        return False
+    if _has_unauthored_todo(parsed.body):
         return True
-    raw_frontmatter, body = extracted
-    if any(line.strip().startswith("TODO:") for line in body.splitlines()):
-        return True
-    if raw_frontmatter.lstrip().startswith("{"):
-        try:
-            parsed = json.loads(raw_frontmatter)
-        except json.JSONDecodeError:
-            return True
-        if not isinstance(parsed, dict):
-            return True
-        fields = {str(k): v.strip() for k, v in parsed.items() if isinstance(v, str)}
-    else:
-        fields = _parse_yaml_scalars(raw_frontmatter)
-    return fields.get("type") != "Spec" or not fields.get("title") or not fields.get("description")
+    title = parsed.frontmatter.get("title")
+    description = parsed.frontmatter.get("description")
+    return not (isinstance(title, str) and title.strip()) or not (
+        isinstance(description, str) and description.strip()
+    )

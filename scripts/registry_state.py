@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
@@ -28,7 +29,6 @@ NPM_BASE: Final = "https://registry.npmjs.org"
 HTTP_OK: Final = 200
 HTTP_NOT_FOUND: Final = 404
 
-Artifact = dict[str, object]
 RegistryEntry = dict[str, object]
 RegistryReport = dict[str, object]
 
@@ -160,14 +160,73 @@ _REQUIRED_NPM_KINDS: Final = {"npm-parser", "npm-duckdb"}
 _MIN_PYPI_ARTIFACTS: Final = 2  # at least one wheel + the sdist
 
 
-def _artifact_index(manifest: dict[str, object]) -> tuple[str, dict[str, Artifact]]:
+@dataclass(frozen=True)
+class PypiArtifactSpec:
+    """Validated manifest specification for one PyPI artifact."""
+
+    kind: str
+    filename: str
+    sha256: str
+
+
+@dataclass(frozen=True)
+class NpmArtifactSpec:
+    """Validated manifest specification for one npm artifact."""
+
+    kind: str
+    package: str
+    version: str
+    sri: str
+
+
+@dataclass(frozen=True)
+class ManifestSpec:
+    """Validated manifest parsed before any registry network request."""
+
+    version: str
+    pypi: tuple[PypiArtifactSpec, ...]
+    npm: dict[str, NpmArtifactSpec]
+
+
+def _parse_pypi_specs(
+    indexed: dict[str, dict[str, object]], pypi_kinds: list[str]
+) -> tuple[PypiArtifactSpec, ...]:
+    pypi_specs: list[PypiArtifactSpec] = []
+    seen_filenames: set[str] = set()
+    for kind in pypi_kinds:
+        item = indexed[kind]
+        filename = _string(item, "filename", kind)
+        sha256 = _string(item, "sha256", kind)
+        if filename in seen_filenames:
+            _fail(f"duplicate manifest PyPI filename {filename!r}")
+        seen_filenames.add(filename)
+        pypi_specs.append(PypiArtifactSpec(kind=kind, filename=filename, sha256=sha256))
+    return tuple(pypi_specs)
+
+
+def _parse_npm_specs(indexed: dict[str, dict[str, object]]) -> dict[str, NpmArtifactSpec]:
+    npm_specs: dict[str, NpmArtifactSpec] = {}
+    for kind in sorted(_NPM_KINDS):
+        if kind not in indexed:
+            continue
+        item = indexed[kind]
+        npm_specs[kind] = NpmArtifactSpec(
+            kind=kind,
+            package=_string(item, "package", kind),
+            version=_string(item, "version", kind),
+            sri=_string(item, "sri", kind),
+        )
+    return npm_specs
+
+
+def _parse_manifest(manifest: dict[str, object]) -> ManifestSpec:
     version = manifest.get("version")
     artifacts = manifest.get("artifacts")
     if not isinstance(version, str) or not version:
         _fail("manifest version must be a non-empty string")
     if not isinstance(artifacts, list):
         _fail("manifest artifacts must be a list")
-    indexed: dict[str, Artifact] = {}
+    indexed: dict[str, dict[str, object]] = {}
     for raw in artifacts:
         item = _mapping(raw, "manifest artifact")
         kind = _string(item, "kind", "manifest artifact")
@@ -176,15 +235,19 @@ def _artifact_index(manifest: dict[str, object]) -> tuple[str, dict[str, Artifac
         indexed[kind] = item
     if not _REQUIRED_NPM_KINDS.issubset(indexed):
         _fail("manifest artifact set is missing an npm package")
-    pypi_kinds = set(indexed) - _NPM_KINDS
+    pypi_kinds = sorted(set(indexed) - _NPM_KINDS)
     unknown_npm = sorted(kind for kind in pypi_kinds if kind.startswith("npm-"))
     if unknown_npm:
         _fail(f"unsupported npm artifact kind {unknown_npm[0]!r}")
     if len(pypi_kinds) < _MIN_PYPI_ARTIFACTS:
         _fail("manifest artifact set is missing a PyPI wheel or sdist")
-    if not any(kind == "python-sdist" for kind in pypi_kinds):
+    if "python-sdist" not in pypi_kinds:
         _fail("manifest artifact set is missing the python-sdist")
-    return version, indexed
+    return ManifestSpec(
+        version=version,
+        pypi=_parse_pypi_specs(indexed, pypi_kinds),
+        npm=_parse_npm_specs(indexed),
+    )
 
 
 def _probe_package(url: str, fetch: Fetch, timeout: float) -> tuple[bool | None, str]:
@@ -235,15 +298,6 @@ def _absent_entry(target: RegistryTarget, fetch: Fetch, timeout: float) -> Regis
     }
 
 
-def _pypi_expected_files(artifacts: dict[str, Artifact]) -> dict[str, str]:
-    expected: dict[str, str] = {}
-    for kind, item in artifacts.items():
-        if kind in _NPM_KINDS:
-            continue
-        expected[_string(item, "filename", kind)] = _string(item, "sha256", kind)
-    return expected
-
-
 def _pypi_digests(document: dict[str, object]) -> dict[str, str]:
     urls = document.get("urls")
     if not isinstance(urls, list):
@@ -257,9 +311,70 @@ def _pypi_digests(document: dict[str, object]) -> dict[str, str]:
     return digests
 
 
+def _classify_pypi_digests(
+    version: str,
+    version_url: str,
+    expected: dict[str, str],
+    actual: dict[str, str],
+) -> RegistryEntry:
+    package = "okf-parser"
+    missing = sorted(set(expected) - set(actual))
+    unexpected = sorted(set(actual) - set(expected))
+    mismatched = sorted(
+        name for name, digest in expected.items() if name in actual and actual[name] != digest
+    )
+    if unexpected or mismatched:
+        details = []
+        if missing:
+            details.append(f"missing files: {', '.join(missing)}")
+        if unexpected:
+            details.append(f"unexpected files: {', '.join(unexpected)}")
+        if mismatched:
+            details.append(f"digest mismatch: {', '.join(mismatched)}")
+        return {
+            "registry": "pypi",
+            "package": package,
+            "version": version,
+            "state": TargetState.PRESENT_CONFLICT.value,
+            "reason": "; ".join(details),
+            "version_url": version_url,
+            "package_exists": True,
+        }
+    if missing:
+        if not actual:
+            return {
+                "registry": "pypi",
+                "package": package,
+                "version": version,
+                "state": TargetState.PRESENT_CONFLICT.value,
+                "reason": "PyPI version exists with no published files",
+                "version_url": version_url,
+                "package_exists": True,
+            }
+        return {
+            "registry": "pypi",
+            "package": package,
+            "version": version,
+            "state": TargetState.PRESENT_PARTIAL_MATCH.value,
+            "reason": f"missing files: {', '.join(missing)}",
+            "missing_files": missing,
+            "version_url": version_url,
+            "package_exists": True,
+        }
+    return {
+        "registry": "pypi",
+        "package": package,
+        "version": version,
+        "state": TargetState.PRESENT_EXPECTED.value,
+        "reason": "wheel and source distribution match the manifest",
+        "version_url": version_url,
+        "package_exists": True,
+    }
+
+
 def _pypi_state(
     version: str,
-    artifacts: dict[str, Artifact],
+    artifacts: tuple[PypiArtifactSpec, ...],
     fetch: Fetch,
     timeout: float,
 ) -> RegistryEntry:
@@ -285,51 +400,21 @@ def _pypi_state(
         )
     try:
         actual = _pypi_digests(_json_object(result))
-        expected = _pypi_expected_files(artifacts)
     except RegistryStateError as exc:
         return _unverifiable_entry(
             registry="pypi", package=package, version=version, url=version_url, reason=str(exc)
         )
-    missing = sorted(set(expected) - set(actual))
-    unexpected = sorted(set(actual) - set(expected))
-    mismatched = sorted(
-        name for name, digest in expected.items() if name in actual and actual[name] != digest
-    )
-    if missing or unexpected or mismatched:
-        details = []
-        if missing:
-            details.append(f"missing files: {', '.join(missing)}")
-        if unexpected:
-            details.append(f"unexpected files: {', '.join(unexpected)}")
-        if mismatched:
-            details.append(f"digest mismatch: {', '.join(mismatched)}")
-        return {
-            "registry": "pypi",
-            "package": package,
-            "version": version,
-            "state": TargetState.PRESENT_CONFLICT.value,
-            "reason": "; ".join(details),
-            "version_url": version_url,
-            "package_exists": True,
-        }
-    return {
-        "registry": "pypi",
-        "package": package,
-        "version": version,
-        "state": TargetState.PRESENT_EXPECTED.value,
-        "reason": "wheel and source distribution match the manifest",
-        "version_url": version_url,
-        "package_exists": True,
-    }
+    expected = {item.filename: item.sha256 for item in artifacts}
+    return _classify_pypi_digests(version, version_url, expected, actual)
 
 
 def _npm_state(
-    package: str,
-    artifact: Artifact,
+    artifact: NpmArtifactSpec,
     fetch: Fetch,
     timeout: float,
 ) -> RegistryEntry:
-    version = _string(artifact, "version", package)
+    package = artifact.package
+    version = artifact.version
     encoded = quote(package, safe="")
     version_url = f"{NPM_BASE}/{encoded}/{quote(version, safe='')}"
     package_url = f"{NPM_BASE}/{encoded}"
@@ -358,12 +443,11 @@ def _npm_state(
             _fail("npm version identity differs from the manifest")
         distribution = _mapping(document.get("dist"), "npm version.dist")
         actual = _string(distribution, "integrity", "npm version.dist")
-        expected = _string(artifact, "sri", package)
     except RegistryStateError as exc:
         return _unverifiable_entry(
             registry="npm", package=package, version=version, url=version_url, reason=str(exc)
         )
-    if actual != expected:
+    if actual != artifact.sri:
         return {
             "registry": "npm",
             "package": package,
@@ -419,30 +503,15 @@ def inspect_registry_state(
     if timeout <= 0:
         _fail("registry timeout must be positive")
     active_fetch = fetch_https if fetch is None else fetch
-    version, artifacts = _artifact_index(manifest)
+    spec = _parse_manifest(manifest)
 
-    # The published name is read from the manifest rather than repeated here, so
-    # a rename in the source contract cannot leave the preflight probing a name
-    # that is no longer the one being published.
-    def _npm_package(kind: str) -> str:
-        return _string(artifacts[kind], "package", "manifest artifact")
-
-    pypi_entry = _pypi_state(version, artifacts, active_fetch, timeout)
-    parser_entry = _npm_state(
-        _npm_package("npm-parser"), artifacts["npm-parser"], active_fetch, timeout
-    )
-    duckdb_entry = _npm_state(
-        _npm_package("npm-duckdb"), artifacts["npm-duckdb"], active_fetch, timeout
-    )
+    pypi_entry = _pypi_state(spec.version, spec.pypi, active_fetch, timeout)
+    parser_entry = _npm_state(spec.npm["npm-parser"], active_fetch, timeout)
+    duckdb_entry = _npm_state(spec.npm["npm-duckdb"], active_fetch, timeout)
     entries = [pypi_entry, parser_entry, duckdb_entry]
     plan_entries = [pypi_entry]
-    if "npm-native" in artifacts:
-        native_entry = _npm_state(
-            _npm_package("npm-native"),
-            artifacts["npm-native"],
-            active_fetch,
-            timeout,
-        )
+    if "npm-native" in spec.npm:
+        native_entry = _npm_state(spec.npm["npm-native"], active_fetch, timeout)
         entries.append(native_entry)
         # Publish npm-native before npm-parser (optionalDependencies) and npm-duckdb.
         plan_entries.append(native_entry)
@@ -450,22 +519,55 @@ def inspect_registry_state(
 
     states = [TargetState(str(entry["state"])) for entry in entries]
     release_state = _release_state(states)
+    plan: list[dict[str, object]] = []
+    for entry in plan_entries:
+        item: dict[str, object] = {
+            "registry": entry["registry"],
+            "package": entry["package"],
+            "action": _action(TargetState(str(entry["state"]))).value,
+        }
+        if "missing_files" in entry:
+            item["missing_files"] = entry["missing_files"]
+        plan.append(item)
     return {
         "schema_version": 1,
-        "version": version,
+        "version": spec.version,
         "release_state": release_state.value,
         "safe_to_publish": release_state != ReleaseState.BLOCKED,
         "complete": release_state == ReleaseState.COMPLETE,
         "entries": entries,
-        "plan": [
-            {
-                "registry": entry["registry"],
-                "package": entry["package"],
-                "action": _action(TargetState(str(entry["state"]))).value,
-            }
-            for entry in plan_entries
-        ],
+        "plan": plan,
     }
+
+
+def wait_for_complete_registry_state(  # noqa: PLR0913 - injectable clock/sleep for deterministic tests
+    manifest: dict[str, object],
+    *,
+    fetch: Fetch | None = None,
+    timeout: float = 15.0,
+    wait_seconds: float = 0.0,
+    poll_interval: float = 10.0,
+    sleep: Callable[[float], None] = time.sleep,
+    monotonic: Callable[[], float] = time.monotonic,
+) -> RegistryReport:
+    """Poll registries until complete, conflicted, or wait_seconds elapses."""
+    if wait_seconds < 0:
+        _fail("wait-complete-seconds must not be negative")
+    if poll_interval <= 0:
+        _fail("poll-interval must be positive")
+    deadline = monotonic() + wait_seconds
+    while True:
+        report = inspect_registry_state(manifest, fetch=fetch, timeout=timeout)
+        entries = cast("list[RegistryEntry]", report["entries"])
+        has_conflict = any(
+            entry["state"] == TargetState.PRESENT_CONFLICT.value for entry in entries
+        )
+        if report["complete"] is True or has_conflict or wait_seconds == 0:
+            return report
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            return report
+        sleep(min(poll_interval, remaining))
 
 
 def write_registry_report(path: Path, report: RegistryReport) -> None:
@@ -494,6 +596,18 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Exit non-zero unless every target in the manifest is already present and matching.",
     )
+    parser.add_argument(
+        "--wait-complete-seconds",
+        type=float,
+        default=0.0,
+        help="Poll for up to this many seconds when --require-complete sees eventual lag.",
+    )
+    parser.add_argument(
+        "--poll-interval",
+        type=float,
+        default=10.0,
+        help="Seconds between registry polls while waiting for completion.",
+    )
     return parser
 
 
@@ -501,10 +615,22 @@ def main(argv: list[str] | None = None) -> int:
     """Run the read-only registry preflight CLI."""
     arguments = _parser().parse_args(argv)
     try:
-        report = inspect_registry_state(
-            _read_manifest(arguments.manifest.resolve()),
-            timeout=arguments.timeout,
-        )
+        if arguments.wait_complete_seconds < 0:
+            _fail("wait-complete-seconds must not be negative")
+        if arguments.poll_interval <= 0:
+            _fail("poll-interval must be positive")
+        if arguments.wait_complete_seconds > 0 and not arguments.require_complete:
+            _fail("--wait-complete-seconds requires --require-complete")
+        manifest = _read_manifest(arguments.manifest.resolve())
+        if arguments.require_complete and arguments.wait_complete_seconds > 0:
+            report = wait_for_complete_registry_state(
+                manifest,
+                timeout=arguments.timeout,
+                wait_seconds=arguments.wait_complete_seconds,
+                poll_interval=arguments.poll_interval,
+            )
+        else:
+            report = inspect_registry_state(manifest, timeout=arguments.timeout)
         write_registry_report(arguments.output.resolve(), report)
     except RegistryStateError as exc:
         sys.stderr.write(f"registry preflight error: {exc}\n")

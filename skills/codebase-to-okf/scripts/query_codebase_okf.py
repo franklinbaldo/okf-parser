@@ -15,9 +15,7 @@ import sys
 from pathlib import Path
 from typing import Any, NoReturn
 
-from codebase_okf_contract import RESOLUTION_TYPE
-
-from okf_parser import load_bundle
+from codebase_okf_contract import RESOLUTION_TYPE, load_concept_rows
 
 
 class QueryError(ValueError):
@@ -31,25 +29,10 @@ def fail(message: str) -> NoReturn:
 
 def _rows(bundle_path: Path) -> list[dict[str, Any]]:
     """Load concept rows and expose producer frontmatter as query fields."""
-    bundle = load_bundle(bundle_path)
-    if not bundle.is_conformant:
-        fail("bundle is not conformant")
-
-    result: list[dict[str, Any]] = []
-    for row in [record.model_dump() for record in bundle.concepts]:
-        frontmatter = json.loads(row["frontmatter_json"])
-        if not isinstance(frontmatter, dict):
-            fail(f"concept frontmatter must be a JSON object: {row['path']}")
-        result.append(
-            {
-                "path": row["path"],
-                "type": row["concept_type"],
-                "title": row["title"],
-                "body": row["body"],
-                **frontmatter,
-            }
-        )
-    return result
+    try:
+        return load_concept_rows(bundle_path)
+    except ValueError as exc:
+        fail(str(exc))
 
 
 def _contains(value: object, needle: str) -> bool:
@@ -161,7 +144,8 @@ def _report_empty_resolution_stage(
     args: argparse.Namespace,
 ) -> None:
     """Emit a diagnostic distinguishing a missing resolutions/ stage from zero matches."""
-    if not (args.dependency or args.type == RESOLUTION_TYPE):
+    type_matches = args.type is not None and args.type.casefold() == RESOLUTION_TYPE.casefold()
+    if not (args.dependency or type_matches):
         return
     has_resolutions_dir = (bundle_root / "resolutions").is_dir()
     resolution_count = sum(row.get("type") == RESOLUTION_TYPE for row in rows)
@@ -170,7 +154,8 @@ def _report_empty_resolution_stage(
         import_count = sum(row.get("type") == "CodeImport" for row in rows)
         print(
             f"note: missing resolutions/ stage ({import_count} CodeImport concepts; "
-            "run resolve_codebase_okf.py to resolve local dependencies).",
+            "either resolve_codebase_okf.py has not run yet or no local imports "
+            "resolved uniquely).",
             file=sys.stderr,
         )
         return
@@ -219,7 +204,7 @@ def main(argv: list[str] | None = None) -> int:
     bundle_root = args.bundle.resolve()
     try:
         rows = _rows(bundle_root)
-    except (OSError, ValueError) as exc:
+    except (OSError, TypeError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 

@@ -8,14 +8,10 @@ name: Bootstrap npm v0.45.7
 # then creates v0.45.7. The tag starts the normal publish.yml PyPI/GitHub-release
 # path from the already-reviewed release candidate commit.
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - ".github/workflows/bootstrap-npm-v0.45.7.yml"
+  workflow_dispatch:
 
 permissions:
-  actions: read
+  actions: write
   contents: write
 
 concurrency:
@@ -134,17 +130,18 @@ jobs:
               integrity="$(tr -d '[:space:]' < "$out_file")"
               if [ -z "$integrity" ]; then
                 echo "::error::${spec} exists on npm without dist.integrity" >&2
-                return 1
+                return 2
               fi
-              printf '%s' "$integrity"
+              printf 'FOUND:%s' "$integrity"
               return 0
             fi
             if grep -qE '^npm (error|ERR!) code E404$' "$err_file"; then
+              printf 'ABSENT'
               return 0
             fi
-            echo "::error::npm view failed for ${spec} (non-404 registry error)" >&2
+            echo "::warning::npm view failed for ${spec} (non-404 registry error)" >&2
             cat "$err_file" >&2
-            return 1
+            return 2
           }
 
           publish_exact() {
@@ -160,8 +157,14 @@ jobs:
           NODE
             })"
 
-            remote_integrity="$(lookup_npm_integrity "${package}@${RELEASE_VERSION}")"
-            if [ -n "$remote_integrity" ]; then
+            rc=0
+            lookup_out="$(lookup_npm_integrity "${package}@${RELEASE_VERSION}")" || rc=$?
+            if [ "$rc" -ne 0 ]; then
+              echo "::error::cannot verify ${package}@${RELEASE_VERSION} before publish"
+              exit 1
+            fi
+            if [[ "$lookup_out" == FOUND:* ]]; then
+              remote_integrity="${lookup_out#FOUND:}"
               if [ "$remote_integrity" != "$expected_integrity" ]; then
                 echo "::error::${package}@${RELEASE_VERSION} exists with different integrity"
                 echo "expected: $expected_integrity"
@@ -175,12 +178,14 @@ jobs:
             npm publish "$tarball" --access public --registry=https://registry.npmjs.org
 
             for attempt in $(seq 1 30); do
-              remote_integrity="$(lookup_npm_integrity "${package}@${RELEASE_VERSION}")"
-              if [ "$remote_integrity" = "$expected_integrity" ]; then
-                echo "${package}@${RELEASE_VERSION} is public with the expected integrity"
-                return
-              fi
-              if [ -n "$remote_integrity" ] && [ "$remote_integrity" != "$expected_integrity" ]; then
+              rc=0
+              lookup_out="$(lookup_npm_integrity "${package}@${RELEASE_VERSION}")" || rc=$?
+              if [ "$rc" -eq 0 ] && [[ "$lookup_out" == FOUND:* ]]; then
+                remote_integrity="${lookup_out#FOUND:}"
+                if [ "$remote_integrity" = "$expected_integrity" ]; then
+                  echo "${package}@${RELEASE_VERSION} is public with the expected integrity"
+                  return
+                fi
                 echo "::error::${package}@${RELEASE_VERSION} became visible with conflicting integrity"
                 exit 1
               fi
@@ -234,6 +239,8 @@ jobs:
           NODE
 
       - name: Create the release tag only after npm is verified
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
@@ -245,9 +252,10 @@ jobs:
               exit 1
             fi
             echo "${RELEASE_TAG} already points to the intended release candidate"
-            exit 0
+          else
+            git tag "$RELEASE_TAG" "$RELEASE_CANDIDATE"
+            git push origin "refs/tags/${RELEASE_TAG}"
+            echo "Created ${RELEASE_TAG} at ${RELEASE_CANDIDATE}"
           fi
-
-          git tag "$RELEASE_TAG" "$RELEASE_CANDIDATE"
-          git push origin "refs/tags/${RELEASE_TAG}"
-          echo "Created ${RELEASE_TAG} at ${RELEASE_CANDIDATE}; publish.yml now owns PyPI and GitHub Release finalization"
+          gh workflow run publish.yml --ref "$RELEASE_TAG"
+          echo "Dispatched publish.yml on ${RELEASE_TAG} for PyPI and GitHub Release finalization"

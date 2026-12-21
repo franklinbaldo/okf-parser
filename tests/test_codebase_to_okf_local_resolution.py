@@ -9,6 +9,8 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import pytest
+
 from okf_parser import validate_path
 
 if TYPE_CHECKING:
@@ -204,3 +206,47 @@ def _load_script(path: Path) -> ModuleType:
     sys.modules[path.stem] = module
     spec.loader.exec_module(module)
     return module
+
+
+def test_resolver_recovers_missing_spec_rejects_bad_targets_and_blocks_path_shadowing(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    bundle = tmp_path / "bundle"
+    (source / "pkg").mkdir(parents=True)
+    (source / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (source / "pkg" / "utils.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (source / "app.py").write_text("import pkg.utils\n", encoding="utf-8")
+
+    assert _run(PROJECT, source, bundle).returncode == 0
+    assert _run(RESOLVE, bundle).returncode == 0
+
+    # Delete codeimportresolution.md to simulate interruption before _author_spec().
+    spec_path = bundle / "docs" / "types" / "codeimportresolution.md"
+    spec_path.unlink()
+    recovered = _run(RESOLVE, bundle)
+    assert recovered.returncode == 0, recovered.stderr
+    assert spec_path.is_file()
+
+    # Case-insensitive --type lookup for zero matches.
+    query_ci = _run(QUERY, bundle, "--type", "codeimportresolution", "--dependency", "nope")
+    assert query_ci.returncode == 0
+    assert "resolutions/ stage ran" in query_ci.stderr
+
+    # Canonical path must win over frontmatter "path" key.
+    contract = _load_script(SKILL_ROOT / "scripts" / "codebase_okf_contract.py")
+    shadow_doc = next((bundle / "imports").glob("*.md"))
+    raw = json.loads(shadow_doc.read_text(encoding="utf-8").split("---")[1])
+    raw["path"] = "shadowed/fake.md"
+    body = shadow_doc.read_text(encoding="utf-8").split("---", 2)[2]
+    shadow_doc.write_text(f"---\n{json.dumps(raw)}\n---{body}", encoding="utf-8")
+    rows = contract.load_concept_rows(bundle)
+    matched = [r for r in rows if r["path"].startswith("imports/")]
+    assert len(matched) == 1
+
+    # Non-list targets must fail loudly instead of iterating characters.
+    resolve_module = _load_script(RESOLVE)
+    with pytest.raises(ValueError, match="targets must be a list of strings"):
+        resolve_module.__dict__["_imports_and_modules"](
+            [{"type": "CodeImport", "path": "imports/bad.md", "targets": "pkg.utils"}]
+        )

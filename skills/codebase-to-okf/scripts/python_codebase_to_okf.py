@@ -16,6 +16,7 @@ import json
 import re
 import shutil
 import sys
+import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
@@ -60,6 +61,7 @@ class ScopeFrame:
     kind: ScopeKind
     name: str
     line_start: int
+    col_offset: int
 
 
 @dataclass(frozen=True)
@@ -111,9 +113,11 @@ class Symbol:
     name: str
     qualname: str
     line_start: int
+    col_offset: int
     line_end: int
     parent_qualname: str | None
     parent_line_start: int | None
+    parent_col_offset: int | None
     signature: str
     parameters: tuple[Parameter, ...]
     return_annotation: str
@@ -333,8 +337,12 @@ class PythonFacts(ast.NodeVisitor):
         self.imports: list[ImportRecord] = []
 
     @contextmanager
-    def _enter_scope(self, kind: ScopeKind, name: str, line_start: int) -> Iterator[None]:
-        self._scope.append(ScopeFrame(kind=kind, name=name, line_start=line_start))
+    def _enter_scope(
+        self, kind: ScopeKind, name: str, line_start: int, col_offset: int
+    ) -> Iterator[None]:
+        self._scope.append(
+            ScopeFrame(kind=kind, name=name, line_start=line_start, col_offset=col_offset)
+        )
         try:
             yield
         finally:
@@ -349,6 +357,9 @@ class PythonFacts(ast.NodeVisitor):
     def _parent_line_start(self) -> int | None:
         return self._scope[-1].line_start if self._scope else None
 
+    def _parent_col_offset(self) -> int | None:
+        return self._scope[-1].col_offset if self._scope else None
+
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         """Record a class and then inspect nested definitions."""
         qualname = self._qualname(node.name)
@@ -361,9 +372,11 @@ class PythonFacts(ast.NodeVisitor):
                 name=node.name,
                 qualname=qualname,
                 line_start=node.lineno,
+                col_offset=node.col_offset,
                 line_end=node.end_lineno or node.lineno,
                 parent_qualname=self._parent_qualname(),
                 parent_line_start=self._parent_line_start(),
+                parent_col_offset=self._parent_col_offset(),
                 signature=signature,
                 parameters=(),
                 return_annotation="",
@@ -374,7 +387,7 @@ class PythonFacts(ast.NodeVisitor):
                 calls=(),
             )
         )
-        with self._enter_scope(ScopeKind.CLASS, node.name, node.lineno):
+        with self._enter_scope(ScopeKind.CLASS, node.name, node.lineno, node.col_offset):
             self.generic_visit(node)
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
@@ -399,9 +412,11 @@ class PythonFacts(ast.NodeVisitor):
                 name=node.name,
                 qualname=self._qualname(node.name),
                 line_start=node.lineno,
+                col_offset=node.col_offset,
                 line_end=node.end_lineno or node.lineno,
                 parent_qualname=self._parent_qualname(),
                 parent_line_start=self._parent_line_start(),
+                parent_col_offset=self._parent_col_offset(),
                 signature=_signature(node, parameters, return_annotation),
                 parameters=parameters,
                 return_annotation=return_annotation,
@@ -412,7 +427,7 @@ class PythonFacts(ast.NodeVisitor):
                 calls=_calls(node),
             )
         )
-        with self._enter_scope(ScopeKind.FUNCTION, node.name, node.lineno):
+        with self._enter_scope(ScopeKind.FUNCTION, node.name, node.lineno, node.col_offset):
             self.generic_visit(node)
 
     def visit_Import(self, node: ast.Import) -> None:
@@ -485,13 +500,17 @@ def discover_python_files(
     source_root: Path,
     output_root: Path,
     ignored_dirs: frozenset[str],
+    excluded_paths: tuple[Path, ...] = (),
 ) -> list[Path]:
     """Discover deterministic source input while skipping generated/vendor trees."""
     output_resolved = output_root.resolve()
+    excluded_resolved = (output_resolved, *(path.resolve() for path in excluded_paths))
     files: list[Path] = []
     for path in source_root.rglob("*.py"):
+        if not path.is_file():
+            continue
         resolved = path.resolve()
-        if is_under(resolved, output_resolved):
+        if any(is_under(resolved, excluded) for excluded in excluded_resolved):
             continue
         relative = path.relative_to(source_root)
         if any(part in ignored_dirs for part in relative.parts[:-1]):
@@ -512,7 +531,7 @@ def parse_modules(
         try:
             text = path.read_text(encoding="utf-8")
             tree = ast.parse(text, filename=str(relative))
-        except (SyntaxError, UnicodeDecodeError) as exc:
+        except (OSError, SyntaxError, UnicodeDecodeError) as exc:
             errors.append(f"{relative}: {exc}")
             continue
         visitor = PythonFacts()
@@ -664,9 +683,9 @@ def _symbol_body(
     return "\n".join(body)
 
 
-SymbolKey = tuple[str, str, int]
+SymbolKey = tuple[str, str, int, int]
 ImportKey = tuple[str, int, int, tuple[str, ...]]
-CallKey = tuple[str, str, int, int, int, str]
+CallKey = tuple[str, str, int, int, int, int, str]
 
 
 @dataclass(frozen=True)
@@ -700,7 +719,7 @@ class EmissionPlan:
 
 
 def _symbol_key(module_path: str, symbol: Symbol) -> SymbolKey:
-    return (module_path, symbol.qualname, symbol.line_start)
+    return (module_path, symbol.qualname, symbol.line_start, symbol.col_offset)
 
 
 def _import_key(module_path: str, item: ImportRecord) -> ImportKey:
@@ -712,6 +731,7 @@ def _call_key(module_path: str, symbol: Symbol, call: CallObservation) -> CallKe
         module_path,
         symbol.qualname,
         symbol.line_start,
+        symbol.col_offset,
         call.line_start,
         call.col_offset,
         call.expression,
@@ -734,11 +754,21 @@ def _build_bundle_index(modules: tuple[ModuleRecord, ...]) -> _BundleIndex:
             s_key = _symbol_key(module.source_path, symbol)
             symbol_files[s_key] = stable_filename(
                 f"{stem}-{symbol.qualname}",
-                f"{symbol.concept_type}|{module.source_path}|{symbol.qualname}|{symbol.line_start}",
+                f"{symbol.concept_type}|{module.source_path}|{symbol.qualname}|"
+                f"{symbol.line_start}|{symbol.col_offset}",
             )
             candidates_by_name.setdefault(symbol.name, []).append((module.source_path, symbol))
-            if symbol.parent_qualname is not None and symbol.parent_line_start is not None:
-                p_key = (module.source_path, symbol.parent_qualname, symbol.parent_line_start)
+            if (
+                symbol.parent_qualname is not None
+                and symbol.parent_line_start is not None
+                and symbol.parent_col_offset is not None
+            ):
+                p_key = (
+                    module.source_path,
+                    symbol.parent_qualname,
+                    symbol.parent_line_start,
+                    symbol.parent_col_offset,
+                )
                 children_by_parent.setdefault(p_key, []).append(symbol)
             for call in symbol.calls:
                 c_key = _call_key(module.source_path, symbol, call)
@@ -808,9 +838,18 @@ def _plan_symbol_concept(
     s_key = _symbol_key(module.source_path, symbol)
     symbol_file = index.symbol_files[s_key]
     parent_file = None
-    if symbol.parent_qualname and symbol.parent_line_start is not None:
+    if (
+        symbol.parent_qualname
+        and symbol.parent_line_start is not None
+        and symbol.parent_col_offset is not None
+    ):
         parent_file = index.symbol_files.get(
-            (module.source_path, symbol.parent_qualname, symbol.parent_line_start)
+            (
+                module.source_path,
+                symbol.parent_qualname,
+                symbol.parent_line_start,
+                symbol.parent_col_offset,
+            )
         )
     child_symbols = tuple(
         (child, index.symbol_files[_symbol_key(module.source_path, child)])
@@ -1027,7 +1066,75 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="additional directory name to exclude; may repeat",
     )
+    parser.add_argument(
+        "--exclude-path",
+        action="append",
+        type=Path,
+        default=[],
+        help="additional path to exclude from discovery; may repeat",
+    )
     return parser
+
+
+class _PromotionState(StrEnum):
+    STAGING = "staging"
+    BACKED_UP = "backed_up"
+    PROMOTED = "promoted"
+    ROLLED_BACK = "rolled_back"
+    ROLLBACK_FAILED = "rollback_failed"
+
+
+def _validate_output_boundary(source_root: Path, output_root: Path, *, force: bool) -> None:
+    source_resolved = source_root.resolve()
+    output_resolved = output_root.resolve()
+    filesystem_root = Path(output_resolved.anchor)
+    if output_resolved == filesystem_root:
+        fail("refusing to use a filesystem root as output")
+    if output_resolved == source_resolved or is_under(source_resolved, output_resolved):
+        fail("output must not be the source root or one of its ancestors")
+    if output_root.exists():
+        if not output_root.is_dir():
+            fail(f"output exists and is not a directory: {output_root}")
+        if any(output_root.iterdir()) and not force:
+            fail("output is not empty; pass --force to replace it")
+
+
+def _promote_staging(staging_dir: Path, output_root: Path, *, force: bool) -> None:
+    if not output_root.exists():
+        staging_dir.rename(output_root)
+        return
+    if not output_root.is_dir():
+        fail(f"output exists and is not a directory: {output_root}")
+    if any(output_root.iterdir()) and not force:
+        fail("output is not empty; pass --force to replace it")
+    backup_holder = Path(
+        tempfile.mkdtemp(
+            prefix=f".{output_root.name[:40]}.okf-backup-",
+            dir=output_root.parent,
+        )
+    )
+    backup_path = backup_holder / "previous"
+    state = _PromotionState.STAGING
+    try:
+        output_root.rename(backup_path)
+        state = _PromotionState.BACKED_UP
+        staging_dir.rename(output_root)
+        state = _PromotionState.PROMOTED
+    except OSError:
+        if state == _PromotionState.BACKED_UP and backup_path.exists():
+            try:
+                backup_path.rename(output_root)
+                state = _PromotionState.ROLLED_BACK
+            except OSError:
+                state = _PromotionState.ROLLBACK_FAILED
+        raise
+    finally:
+        if state in {
+            _PromotionState.STAGING,
+            _PromotionState.PROMOTED,
+            _PromotionState.ROLLED_BACK,
+        }:
+            shutil.rmtree(backup_holder, ignore_errors=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1035,30 +1142,45 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     source_root = args.source.resolve()
     output_root = args.output.resolve()
+    staging_holder: Path | None = None
 
     try:
         if not source_root.is_dir():
             fail(f"source is not a directory: {source_root}")
+        _validate_output_boundary(source_root, output_root, force=args.force)
         ignored_dirs = frozenset({*DEFAULT_IGNORED_DIRS, *args.exclude_dir})
-        paths = discover_python_files(source_root, output_root, ignored_dirs)
+        excluded_paths = tuple(path.resolve() for path in args.exclude_path)
+        paths = discover_python_files(source_root, output_root, ignored_dirs, excluded_paths)
         if not paths:
             fail("no Python source files found")
         modules = parse_modules(source_root, paths)
-        prepare_output(source_root, output_root, force=args.force)
-        counts = emit_bundle(output_root, modules)
-        report = validate_path(output_root)
-    except ValueError as exc:
+        plan = plan_bundle(modules)
+        output_root.parent.mkdir(parents=True, exist_ok=True)
+        staging_holder = Path(
+            tempfile.mkdtemp(
+                prefix=f".{output_root.name[:40]}.okf-stage-",
+                dir=output_root.parent,
+            )
+        )
+        staging_dir = staging_holder / "bundle"
+        staging_dir.mkdir()
+        counts = write_emission_plan(staging_dir, plan)
+        report = validate_path(staging_dir)
+        if not report.is_conformant:
+            for violation in report.violations:
+                if violation.severity.value == "error":
+                    print(
+                        f"{violation.path}: {violation.code}: {violation.message}",
+                        file=sys.stderr,
+                    )
+            return 1
+        _promote_staging(staging_dir, output_root, force=args.force)
+    except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-
-    if not report.is_conformant:
-        for violation in report.violations:
-            if violation.severity.value == "error":
-                print(
-                    f"{violation.path}: {violation.code}: {violation.message}",
-                    file=sys.stderr,
-                )
-        return 1
+    finally:
+        if staging_holder is not None:
+            shutil.rmtree(staging_holder, ignore_errors=True)
 
     warnings = sum(violation.severity.value == "warning" for violation in report.violations)
     print(

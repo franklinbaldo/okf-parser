@@ -226,6 +226,11 @@ def _stem(identifier: object) -> str:
     return Path(str(identifier)).stem
 
 
+def _missing_spec_type(message: str) -> str | None:
+    match = re.match(r'^type "([^"]+)" ', message)
+    return match.group(1) if match else None
+
+
 def answer_with_okf_parser(root: Path) -> dict[str, Any]:
     """Answer every question through the public okf-parser API."""
     report = validate_path(root, require_spec="docs/types/{slug}.md")
@@ -233,7 +238,6 @@ def answer_with_okf_parser(root: Path) -> dict[str, Any]:
     graph = bundle.graph().to_networkx()
 
     types = sorted({concept.concept_type for concept in bundle.concepts})
-    specified = {concept_type.lower() for concept_type in SPEC_TYPES}
     names = {_stem(concept.concept_id) for concept in bundle.concepts}
 
     targets = {_stem(link.target_id) for link in bundle.links if link.target_id is not None}
@@ -241,6 +245,15 @@ def answer_with_okf_parser(root: Path) -> dict[str, Any]:
     edges = ((_stem(u), _stem(v)) for u, v in graph.edges())
     simple = nx.DiGraph((u, v) for u, v in edges if u in names and v in names)
     simple.add_nodes_from(names)
+
+    types_without_spec = sorted(
+        {
+            missing
+            for violation in report.violations
+            if violation.code == "OKF010"
+            and (missing := _missing_spec_type(violation.message)) is not None
+        }
+    )
 
     return {
         "conformant": bool(report.is_conformant),
@@ -252,7 +265,7 @@ def answer_with_okf_parser(root: Path) -> dict[str, Any]:
         "no_inbound": sorted(names - targets),
         "cycles": sorted(sorted(cycle) for cycle in nx.simple_cycles(simple)),
         "unresolved_links": sum(link.target_id is None for link in bundle.links),
-        "types_without_spec": sorted(t for t in types if t.lower() not in specified),
+        "types_without_spec": types_without_spec,
         "impact_of_deleting_a": sorted(nx.ancestors(simple, "a")),
     }
 
@@ -537,49 +550,231 @@ RIVALS: Final = (
 # ---------------------------------------------------------------------------
 
 
-def _run(argv: list[str], env: dict[str, str] | None = None) -> tuple[int, str]:
-    """Run a command, returning its exit status and combined output."""
-    merged = {**os.environ, **(env or {})}
+@dataclass(frozen=True)
+class RunResult:
+    """Separated subprocess exit code, stdout, and stderr."""
+
+    returncode: int
+    stdout: str
+    stderr: str
+
+
+@dataclass(frozen=True)
+class ProvisionResult:
+    """Outcome of provisioning or reusing a rival virtual environment."""
+
+    executable: str | None
+    reason: str | None = None
+
+
+_EXEC_FAILED_EXIT_CODE: Final = 127
+
+
+def _run(
+    argv: list[str],
+    env: dict[str, str] | None = None,
+    *,
+    isolated_bin: Path | None = None,
+) -> RunResult:
+    """Run a command with separated stdout/stderr and stripped ambient venv state."""
+    merged = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"OKF_BUNDLES_DIR", "VIRTUAL_ENV"}
+    }
+    if isolated_bin is not None:
+        base_path = merged.get("PATH", "")
+        merged["PATH"] = (
+            f"{isolated_bin}{os.pathsep}{base_path}" if base_path else str(isolated_bin)
+        )
+    merged.update(env or {})
     try:
         completed = subprocess.run(  # noqa: S603
             argv, capture_output=True, text=True, check=False, timeout=300, env=merged
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        return 127, str(exc)
-    return completed.returncode, (completed.stdout + completed.stderr).strip()
+        return RunResult(returncode=_EXEC_FAILED_EXIT_CODE, stdout="", stderr=str(exc))
+    return RunResult(
+        returncode=completed.returncode,
+        stdout=completed.stdout.strip(),
+        stderr=completed.stderr.strip(),
+    )
 
 
-def provision(rival: Rival, environments: Path) -> str | None:
-    """Install one rival into a virtual environment of its own.
-
-    Three of these tools install an executable named `okf`. Sharing one
-    environment would silently measure whichever was installed last, so each
-    gets its own and none is ever resolved through a shared PATH.
-    """
-    venv = environments / rival.name
-    if _run(["uv", "venv", "--python", "3.12", str(venv)])[0] != 0:
-        return None
+def _find_venv_executable(venv: Path, executable: str) -> Path | None:
     python = next(
         (p for p in (venv / "Scripts" / "python.exe", venv / "bin" / "python") if p.exists()),
         None,
     )
     if python is None:
         return None
-    if _run(["uv", "pip", "install", "--python", str(python), rival.distribution])[0] != 0:
-        return None
     for candidate in (
-        python.parent / f"{rival.executable}.exe",
-        python.parent / rival.executable,
+        python.parent / f"{executable}.exe",
+        python.parent / executable,
     ):
         if candidate.exists():
-            return str(candidate)
+            return candidate
     return None
 
 
-def probe_rival(rival: Rival, layout: Layout, executable: str | None) -> dict[str, Any]:
+def _install_into_staging(rival: Rival, staging: Path) -> Path | ProvisionResult:
+    staged_venv = staging / "env"
+    venv_res = _run(["uv", "venv", "--python", "3.12", str(staged_venv)])
+    if venv_res.returncode != 0:
+        detail = venv_res.stderr or venv_res.stdout or f"uv venv exited {venv_res.returncode}"
+        return ProvisionResult(executable=None, reason=detail)
+    python = next(
+        (
+            p
+            for p in (staged_venv / "Scripts" / "python.exe", staged_venv / "bin" / "python")
+            if p.exists()
+        ),
+        None,
+    )
+    if python is None:
+        return ProvisionResult(executable=None, reason="missing Python executable in venv")
+    pip_res = _run(["uv", "pip", "install", "--python", str(python), rival.distribution])
+    if pip_res.returncode != 0:
+        detail = pip_res.stderr or pip_res.stdout or f"uv pip exited {pip_res.returncode}"
+        return ProvisionResult(executable=None, reason=detail)
+    if _find_venv_executable(staged_venv, rival.executable) is None:
+        return ProvisionResult(
+            executable=None,
+            reason=f"executable {rival.executable!r} not installed by {rival.distribution!r}",
+        )
+    (staged_venv / ".provisioned").write_text(f"{rival.distribution}\n", encoding="utf-8")
+    return staged_venv
+
+
+def _promote_venv(
+    staged_venv: Path, venv: Path, environments: Path, rival: Rival
+) -> ProvisionResult:
+    backup_holder: Path | None = None
+    backup_path: Path | None = None
+    rolled_back = True
+    try:
+        if venv.exists():
+            backup_holder = Path(tempfile.mkdtemp(prefix=f".{rival.name}.bak-", dir=environments))
+            backup_path = backup_holder / rival.name
+            venv.replace(backup_path)
+            rolled_back = False
+        staged_venv.replace(venv)
+        rolled_back = True
+    except OSError as exc:
+        if not rolled_back and backup_path is not None and backup_path.exists():
+            try:
+                backup_path.replace(venv)
+                rolled_back = True
+            except OSError:
+                pass
+        return ProvisionResult(executable=None, reason=str(exc))
+    finally:
+        if backup_holder is not None and rolled_back:
+            shutil.rmtree(backup_holder, ignore_errors=True)
+    final_exec = _find_venv_executable(venv, rival.executable)
+    return ProvisionResult(
+        executable=str(final_exec) if final_exec is not None else None,
+        reason=None if final_exec is not None else f"missing executable {rival.executable!r}",
+    )
+
+
+def provision(rival: Rival, environments: Path) -> ProvisionResult:
+    """Install or reuse one rival inside its own isolated virtual environment.
+
+    Three of these tools install an executable named `okf`. Sharing one
+    environment would silently measure whichever was installed last, so each
+    gets its own and none is ever resolved through a shared PATH.
+    """
+    venv = environments / rival.name
+    marker = venv / ".provisioned"
+    if marker.is_file():
+        existing = _find_venv_executable(venv, rival.executable)
+        if existing is not None:
+            return ProvisionResult(executable=str(existing))
+
+    environments.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{rival.name}.tmp-", dir=environments))
+    try:
+        installed = _install_into_staging(rival, staging)
+        if isinstance(installed, ProvisionResult):
+            return installed
+        return _promote_venv(installed, venv, environments, rival)
+    except OSError as exc:
+        return ProvisionResult(executable=None, reason=str(exc))
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+
+
+def _probe_question(
+    question: Question,
+    rival: Rival,
+    executable: str,
+    env: dict[str, str],
+    render: Callable[[str], str],
+) -> dict[str, Any]:
+    attempt = rival.answers.get(question.key)
+    if attempt is None:
+        return {
+            "verdict": "unsupported",
+            "reason": f"no subcommand in {list(rival.surface)} exposes this",
+        }
+    run_res = _run(
+        [executable, *(render(part) for part in attempt.argv)],
+        env,
+        isolated_bin=Path(executable).parent,
+    )
+    output_text = run_res.stdout or run_res.stderr
+    entry: dict[str, Any] = {
+        "exit_status": run_res.returncode,
+        "output_head": _plain(output_text).splitlines()[:3],
+    }
+    if run_res.stderr:
+        entry["stderr_head"] = _plain(run_res.stderr).splitlines()[:3]
+    if run_res.returncode == _EXEC_FAILED_EXIT_CODE or (
+        question.key != "conformant" and run_res.returncode != 0
+    ):
+        entry["verdict"] = "error"
+        entry["reason"] = f"command exited {run_res.returncode}" + (
+            f": {run_res.stderr.splitlines()[0]}" if run_res.stderr else ""
+        )
+        return entry
+    if attempt.extract is None:
+        # The tool ran and produced something a person could read, but not a
+        # value this harness can compare. Graded no further than that.
+        entry["verdict"] = "unscored"
+        return entry
+    try:
+        produced = attempt.extract(run_res.returncode, run_res.stdout)
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError) as exc:
+        entry["verdict"] = "error"
+        entry["reason"] = f"{type(exc).__name__}: {exc}"
+        return entry
+    expected = EXPECTED[question.key]
+    entry["verdict"] = "correct" if produced == expected else "disagrees"
+    entry["produced"] = produced
+    if produced != expected:
+        entry["expected"] = expected
+    return entry
+
+
+def probe_rival(
+    rival: Rival,
+    layout: Layout,
+    provisioned: ProvisionResult | str | None,
+) -> dict[str, Any]:
     """Record, per question, whether this rival exposes any way to answer it."""
+    if isinstance(provisioned, ProvisionResult):
+        executable = provisioned.executable
+        install_reason = provisioned.reason
+    else:
+        executable = provisioned
+        install_reason = None
     if executable is None:
-        return {"installed": False, "surface": list(rival.surface), "results": {}}
+        info: dict[str, Any] = {"installed": False, "surface": list(rival.surface), "results": {}}
+        if install_reason is not None:
+            info["reason"] = install_reason
+        return info
 
     substitutions = layout.placeholders()
 
@@ -589,37 +784,10 @@ def probe_rival(rival: Rival, layout: Layout, executable: str | None) -> dict[st
         return value
 
     env = {key: render(value) for key, value in rival.env.items()}
-    results: dict[str, Any] = {}
-    for question in QUESTIONS:
-        attempt = rival.answers.get(question.key)
-        if attempt is None:
-            results[question.key] = {
-                "verdict": "unsupported",
-                "reason": f"no subcommand in {list(rival.surface)} exposes this",
-            }
-            continue
-        status, output = _run([executable, *(render(part) for part in attempt.argv)], env)
-        entry: dict[str, Any] = {
-            "exit_status": status,
-            "output_head": _plain(output).splitlines()[:3],
-        }
-        if attempt.extract is None:
-            # The tool ran and produced something a person could read, but not a
-            # value this harness can compare. Graded no further than that.
-            entry["verdict"] = "unscored"
-        else:
-            try:
-                produced = attempt.extract(status, output)
-            except (AttributeError, KeyError, IndexError, TypeError, ValueError) as exc:
-                entry["verdict"] = "error"
-                entry["reason"] = f"{type(exc).__name__}: {exc}"
-            else:
-                expected = EXPECTED[question.key]
-                entry["verdict"] = "correct" if produced == expected else "disagrees"
-                entry["produced"] = produced
-                if produced != expected:
-                    entry["expected"] = expected
-        results[question.key] = entry
+    results = {
+        question.key: _probe_question(question, rival, executable, env, render)
+        for question in QUESTIONS
+    }
     return {
         "installed": True,
         "surface": list(rival.surface),

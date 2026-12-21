@@ -16,8 +16,10 @@ import json
 import os
 import platform
 import re
+import stat
 import sys
 import tarfile
+import tempfile
 import tomllib
 import zipfile
 from dataclasses import asdict, dataclass
@@ -490,7 +492,25 @@ def _archive_names(path: Path, kind: Kind) -> list[str]:
     if kind in WHEEL_KINDS:
         try:
             with zipfile.ZipFile(path) as archive:
-                return [item.filename for item in archive.infolist() if not item.is_dir()]
+                names: list[str] = []
+                seen: set[str] = set()
+                for item in archive.infolist():
+                    if item.is_dir():
+                        continue
+                    mode = item.external_attr >> 16
+                    if stat.S_ISLNK(mode):
+                        _fail(
+                            f"{kind} archive {path.name} contains non-regular member "
+                            f"{item.filename!r}"
+                        )
+                    if item.filename in seen:
+                        _fail(
+                            f"{kind} archive {path.name} contains duplicate member "
+                            f"{item.filename!r}"
+                        )
+                    seen.add(item.filename)
+                    names.append(item.filename)
+                return names
         except (OSError, zipfile.BadZipFile) as exc:
             _fail(f"cannot inspect {path}: {exc}")
     return _tar_names(path, kind)
@@ -608,29 +628,96 @@ def _artifact_record(
 
 
 def _reject_unexpected(release: Path, expected_paths: set[Path]) -> None:
-    actual_paths = {
-        path.resolve()
-        for name in ("python", "npm", "native-npm")
-        for path in (release / name).iterdir()
-        if path.is_file()
-    }
-    extra = sorted(str(path) for path in actual_paths - expected_paths)
-    if extra:
-        _fail(f"unexpected release artifacts: {', '.join(extra)}")
+    unexpected: list[Path] = []
+    for name in ("python", "npm", "native-npm"):
+        directory = release / name
+        if not directory.is_dir():
+            continue
+        unexpected.extend(
+            path
+            for path in directory.rglob("*")
+            if path.is_symlink() or path.is_dir() or path.resolve() not in expected_paths
+        )
+    if unexpected:
+        extra = ", ".join(sorted(str(path) for path in unexpected))
+        _fail(f"unexpected release artifacts: {extra}")
+
+
+def _stage_manifest_payloads(
+    release: Path,
+    payloads: tuple[tuple[Path, str], ...],
+    staged: list[tuple[Path, Path]],
+) -> None:
+    for target, content in payloads:
+        fd, tmp_name = tempfile.mkstemp(dir=release, prefix=f".{target.name}.tmp-")
+        os.close(fd)
+        temporary = Path(tmp_name)
+        staged.append((temporary, target))
+        temporary.write_text(content, encoding="utf-8")
+
+
+def _backup_manifest_targets(
+    release: Path,
+    staged: list[tuple[Path, Path]],
+    backups: list[tuple[Path, Path | None, bool]],
+) -> None:
+    for _temporary, target in staged:
+        if target.exists():
+            fd, bak_name = tempfile.mkstemp(dir=release, prefix=f".{target.name}.bak-")
+            os.close(fd)
+            backup = Path(bak_name)
+            backups.append((target, backup, False))
+            backup.write_bytes(target.read_bytes())
+        else:
+            backups.append((target, None, False))
+
+
+def _rollback_manifest_targets(
+    backups: list[tuple[Path, Path | None, bool]], rollback_failed: set[Path]
+) -> None:
+    for target, backup, replaced in reversed(backups):
+        if not replaced:
+            continue
+        try:
+            if backup is not None and backup.exists():
+                backup.replace(target)
+            else:
+                target.unlink(missing_ok=True)
+        except OSError:
+            if backup is not None:
+                rollback_failed.add(backup)
 
 
 def _write_manifest_files(release: Path, manifest: dict[str, object]) -> None:
     release.mkdir(parents=True, exist_ok=True)
-    (release / "manifest.json").write_text(
-        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
     artifacts = cast("list[Artifact]", manifest["artifacts"])
     sums = "\n".join(
         f"{item['sha256']}  {item['path']}"
         for item in sorted(artifacts, key=lambda value: cast("str", value["path"]))
     )
-    (release / "SHA256SUMS").write_text(sums + "\n", encoding="utf-8")
+    payloads = (
+        (release / "manifest.json", json.dumps(manifest, indent=2, sort_keys=True) + "\n"),
+        (release / "SHA256SUMS", sums + "\n"),
+    )
+    staged: list[tuple[Path, Path]] = []
+    backups: list[tuple[Path, Path | None, bool]] = []
+    rollback_failed: set[Path] = set()
+    try:
+        _stage_manifest_payloads(release, payloads, staged)
+        _backup_manifest_targets(release, staged, backups)
+        for index, (temporary, target) in enumerate(staged):
+            temporary.replace(target)
+            _t, backup, _replaced = backups[index]
+            backups[index] = (target, backup, True)
+    except OSError as exc:
+        _rollback_manifest_targets(backups, rollback_failed)
+        _fail(f"cannot write release manifest files: {exc}")
+    finally:
+        for temporary, _target in staged:
+            temporary.unlink(missing_ok=True)
+        for _target, backup, _replaced in backups:
+            if backup is not None and backup not in rollback_failed:
+                backup.unlink(missing_ok=True)
 
 
 def _verify_build_context(context: BuildContext) -> None:
@@ -700,7 +787,7 @@ def _entry_kind(item: Artifact, seen: set[Kind]) -> Kind:
     return kind
 
 
-def _verify_entry(item: Artifact, context: VerificationContext, seen: set[Kind]) -> None:
+def _verify_entry(item: Artifact, context: VerificationContext, seen: set[Kind]) -> Path:
     kind = _entry_kind(item, seen)
     path = _safe_path(context.release, _string(item, "path", "manifest artifact"))
     if not path.is_file() or path.name != _string(item, "filename", "manifest artifact"):
@@ -719,6 +806,7 @@ def _verify_entry(item: Artifact, context: VerificationContext, seen: set[Kind])
         _fail(f"digest mismatch for {path}")
     if item.get("sri") != _sri(sha512):
         _fail(f"SRI mismatch for {path}")
+    return path.resolve()
 
 
 def _verify_sums(release: Path, artifacts: list[Artifact]) -> None:
@@ -748,10 +836,12 @@ def verify_local(root: Path, manifest_path: Path) -> dict[str, object]:
         expected={item.kind: item for item in _expected(contract.version)},
     )
     seen: set[Kind] = set()
+    verified_paths: set[Path] = set()
     for item in artifacts:
-        _verify_entry(item, context, seen)
+        verified_paths.add(_verify_entry(item, context, seen))
     if seen != set(KINDS):
         _fail("manifest artifact set is incomplete")
+    _reject_unexpected(context.release, verified_paths)
     _verify_sums(context.release, artifacts)
     return manifest
 

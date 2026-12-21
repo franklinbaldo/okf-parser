@@ -27,10 +27,11 @@ from codebase_okf_contract import (
     ResolutionStatus,
     is_own_generated_concept,
     is_unauthored_spec_stub,
+    load_concept_rows,
     render_spec,
 )
 
-from okf_parser import load_bundle, validate_path
+from okf_parser import validate_path
 from okf_parser.service import init_bundle
 
 
@@ -124,23 +125,7 @@ def _fail(message: str) -> NoReturn:
 
 def _rows(root: Path) -> list[dict[str, Any]]:
     """Load concepts from a conformant bundle with frontmatter flattened into dicts."""
-    bundle = load_bundle(root)
-    if not bundle.is_conformant:
-        _fail("bundle is not conformant")
-    result: list[dict[str, Any]] = []
-    for row in [record.model_dump() for record in bundle.concepts]:
-        frontmatter = json.loads(row["frontmatter_json"])
-        if not isinstance(frontmatter, dict):
-            _fail(f"concept frontmatter must be a JSON object: {row['path']}")
-        result.append(
-            {
-                "path": row["path"],
-                "type": row["concept_type"],
-                "title": row["title"],
-                **frontmatter,
-            }
-        )
-    return result
+    return load_concept_rows(root)
 
 
 def _module_package(module: str, source_path: str) -> tuple[str, ...]:
@@ -217,12 +202,17 @@ def _imports_and_modules(
                 modules.setdefault(module, []).append(str(row["path"]))
                 module_by_source[source_path] = module
         elif row["type"] == "CodeImport":
+            raw_targets = row.get("targets", [])
+            if not isinstance(raw_targets, list) or not all(
+                isinstance(item, str) for item in raw_targets
+            ):
+                _fail(f"CodeImport targets must be a list of strings: {row['path']}")
             imports.append(
                 ImportObservation(
                     path=str(row["path"]),
                     title=str(row.get("title", "")),
                     source_path=str(row.get("source_path", "")),
-                    targets=tuple(str(item) for item in row.get("targets", [])),
+                    targets=tuple(raw_targets),
                 )
             )
     return imports, modules, module_by_source
@@ -400,24 +390,86 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _is_recoverable_resolution_spec_violation(report: object) -> bool:
+    violations = getattr(report, "violations", ())
+    error_violations = [item for item in violations if item.severity.value == "error"]
+    if not error_violations:
+        return False
+    return all(
+        item.code in {"OKF010", "OKF011"} and item.path == "docs/types/codeimportresolution.md"
+        for item in error_violations
+    )
+
+
+def _snapshot_resolution_state(
+    root: Path,
+) -> tuple[bool, dict[Path, bytes], bool, bool, bytes | None]:
+    res_dir = root / "resolutions"
+    res_files = (
+        {path: path.read_bytes() for path in sorted(res_dir.glob("*.md")) if path.is_file()}
+        if res_dir.is_dir()
+        else {}
+    )
+    docs_dir = root / "docs"
+    types_dir = docs_dir / "types"
+    spec_path = types_dir / "codeimportresolution.md"
+    spec_bytes = spec_path.read_bytes() if spec_path.is_file() else None
+    return res_dir.exists(), res_files, docs_dir.exists(), types_dir.exists(), spec_bytes
+
+
+def _restore_resolution_state(
+    root: Path,
+    snapshot: tuple[bool, dict[Path, bytes], bool, bool, bytes | None],
+) -> None:
+    res_existed, res_files, docs_existed, types_existed, spec_bytes = snapshot
+    res_dir = root / "resolutions"
+    if res_dir.is_dir():
+        for path in sorted(res_dir.glob("*.md")):
+            if path not in res_files:
+                path.unlink(missing_ok=True)
+    if res_files or res_existed:
+        res_dir.mkdir(parents=True, exist_ok=True)
+        for path, content in res_files.items():
+            path.write_bytes(content)
+    if not res_existed and res_dir.is_dir() and not any(res_dir.iterdir()):
+        res_dir.rmdir()
+
+    docs_dir = root / "docs"
+    types_dir = docs_dir / "types"
+    spec_path = types_dir / "codeimportresolution.md"
+    if spec_bytes is None:
+        spec_path.unlink(missing_ok=True)
+    else:
+        types_dir.mkdir(parents=True, exist_ok=True)
+        spec_path.write_bytes(spec_bytes)
+    if not types_existed and types_dir.is_dir() and not any(types_dir.iterdir()):
+        types_dir.rmdir()
+    if not docs_existed and docs_dir.is_dir() and not any(docs_dir.iterdir()):
+        docs_dir.rmdir()
+
+
 def main(argv: list[str] | None = None) -> int:
     """Resolve local module matches while preserving syntax observations."""
     args = build_parser().parse_args(argv)
     root = args.bundle.resolve()
+    snapshot: tuple[bool, dict[Path, bytes], bool, bool, bytes | None] | None = None
     try:
         before = validate_path(root, require_spec=SPEC_TEMPLATE, normative_spec=True)
-        if not before.is_conformant:
+        if not before.is_conformant and not _is_recoverable_resolution_spec_violation(before):
             _fail("bundle must be normatively conformant before resolution")
         rows = _rows(root)
         imports, modules, module_by_source = _imports_and_modules(rows)
         results = _resolve_imports(imports, modules, module_by_source)
+        snapshot = _snapshot_resolution_state(root)
         _clear_previous(root)
         _write_resolutions(root, results)
         created_specs = _author_spec(root)
         after = validate_path(root, require_spec=SPEC_TEMPLATE, normative_spec=True)
         if not after.is_conformant:
             _fail("resolved bundle is not normatively conformant")
-    except (OSError, ValueError) as exc:
+    except (OSError, TypeError, ValueError) as exc:
+        if snapshot is not None:
+            _restore_resolution_state(root, snapshot)
         print(f"error: {exc}", file=sys.stderr)
         return 2
 

@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
+import { parseArgs } from "node:util";
 
 import {
   iterHeadings,
@@ -143,21 +144,22 @@ async function measure(size, bodyParagraphs, rounds) {
       );
       concurrentReadNs[String(concurrency)] = Math.trunc(elapsed / paths.length);
     }
-    const loadNs = await medianAsyncNs(() => loadBundle(root), rounds);
+    const loadNs = await medianAsyncNs(() => loadBundle(root, { engine: "native" }), rounds);
     if (rustCore !== undefined) {
-      const nativeBundle = await loadBundle(root);
-      const rustBundle = await loadBundle(root, { rustCore });
+      const nativeBundle = await loadBundle(root, { engine: "native" });
+      const rustBundle = await loadBundle(root, { engine: "auto", rustCore });
       if (JSON.stringify(nativeBundle) !== JSON.stringify(rustBundle)) {
         throw new Error("native and Rust bundles differ");
       }
     }
     const rustLoadNs = rustCore === undefined
       ? undefined
-      : await medianAsyncNs(() => loadBundle(root, { rustCore }), rounds);
+      : await medianAsyncNs(() => loadBundle(root, { engine: "auto", rustCore }), rounds);
     const result = {
       documents: size,
       markdown_files: paths.length,
       source_bytes: documents.reduce((total, source) => total + Buffer.byteLength(source), 0),
+      baseline_engine: "native",
       frontmatter_split_ns_per_document: Math.trunc(splitNs / size),
       document_parse_ns_per_document: Math.trunc(parseNs / size),
       markdown_links_ns_per_document: Math.trunc(linksNs / size),
@@ -169,6 +171,7 @@ async function measure(size, bodyParagraphs, rounds) {
       bundle_load_ms: Math.trunc(loadNs / 1_000_000),
     };
     if (rustLoadNs !== undefined) {
+      result.rust_engine = "rust";
       result.rust_bundle_load_ns_per_document = Math.trunc(rustLoadNs / size);
       result.rust_bundle_load_ms = Math.trunc(rustLoadNs / 1_000_000);
       result.rust_bundle_speedup = loadNs / rustLoadNs;
@@ -179,17 +182,30 @@ async function measure(size, bodyParagraphs, rounds) {
   }
 }
 
-const values = new Map(
-  process.argv.slice(2).map((argument) => {
-    const [key, value = ""] = argument.replace(/^--/u, "").split("=", 2);
-    return [key, value];
-  }),
-);
-const sizes = (values.get("sizes") ?? "100,1000,5000").split(",").filter(Boolean).map(Number);
-const bodyParagraphs = Number(values.get("body-paragraphs") ?? 4);
-const rounds = Number(values.get("rounds") ?? 5);
-const rustCore = values.get("rust-core") || undefined;
-const readConcurrencies = (values.get("read-concurrencies") ?? "32")
+const { values } = parseArgs({
+  options: {
+    sizes: { type: "string", default: "100,1000,5000" },
+    "body-paragraphs": { type: "string", default: "4" },
+    rounds: { type: "string", default: "5" },
+    "rust-core": { type: "string" },
+    "read-concurrencies": { type: "string", default: "32" },
+  },
+  strict: true,
+});
+const sizes = values.sizes.split(",").filter(Boolean).map(Number);
+if (sizes.length === 0 || sizes.some((value) => !Number.isSafeInteger(value) || value < 1)) {
+  throw new Error("--sizes must contain positive integers");
+}
+const bodyParagraphs = Number(values["body-paragraphs"]);
+if (!Number.isSafeInteger(bodyParagraphs) || bodyParagraphs < 0) {
+  throw new Error("--body-paragraphs must be a non-negative integer");
+}
+const rounds = Number(values.rounds);
+if (!Number.isSafeInteger(rounds) || rounds < 1) {
+  throw new Error("--rounds must be a positive integer");
+}
+const rustCore = values["rust-core"] || undefined;
+const readConcurrencies = values["read-concurrencies"]
   .split(",")
   .filter(Boolean)
   .map(Number);
@@ -207,6 +223,7 @@ console.log(
     {
       runtime: "typescript",
       runtime_version: process.version,
+      baseline_engine: "native",
       rounds,
       body_paragraphs: bodyParagraphs,
       read_concurrencies: readConcurrencies,

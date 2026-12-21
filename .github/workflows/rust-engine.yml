@@ -65,4 +65,4 @@ jobs:
           path: |
             build-metrics/*.json
             target/cargo-timings/*
-          if-no-files-found: error
+          if-no-files-found: warn

@@ -32,7 +32,7 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf "$CARGO_TARGET_DIR"
-          python scripts/cargo_timings.py --label engine-cold --output build-metrics/engine-cold.json -- \
+          python scripts/cargo_timings.py --label engine-cold --output build-metrics/engine-cold.json --copy-timings-to build-metrics/timings/engine-cold -- \
             cargo build --locked -p okf-engine --manifest-path Cargo.toml --timings
 
       - name: Measure no-op engine rebuild
@@ -40,6 +40,7 @@ jobs:
           python scripts/cargo_timings.py
           --label engine-noop
           --output build-metrics/engine-noop.json
+          --copy-timings-to build-metrics/timings/engine-noop
           --
           cargo build --locked -p okf-engine --manifest-path Cargo.toml --timings
 
@@ -48,7 +49,7 @@ jobs:
         run: |
           set -euo pipefail
           touch okf-engine/src/lib.rs
-          python scripts/cargo_timings.py --label engine-edit --output build-metrics/engine-edit.json -- \
+          python scripts/cargo_timings.py --label engine-edit --output build-metrics/engine-edit.json --copy-timings-to build-metrics/timings/engine-edit -- \
             cargo build --locked -p okf-engine --manifest-path Cargo.toml --timings
 
       - name: Fetch pinned prebuilt libduckdb
@@ -61,7 +62,7 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf "$CARGO_TARGET_DIR"
-          python scripts/cargo_timings.py --label full-cold --output build-metrics/full-cold.json -- \
+          python scripts/cargo_timings.py --label full-cold --output build-metrics/full-cold.json --copy-timings-to build-metrics/timings/full-cold -- \
             cargo build --locked --no-default-features --features full -p okf-core --manifest-path Cargo.toml --timings
 
       - name: Measure no-op full rebuild
@@ -69,6 +70,7 @@ jobs:
           python scripts/cargo_timings.py
           --label full-noop
           --output build-metrics/full-noop.json
+          --copy-timings-to build-metrics/timings/full-noop
           --
           cargo build --locked --no-default-features --features full -p okf-core --manifest-path Cargo.toml --timings
 
@@ -77,7 +79,7 @@ jobs:
         run: |
           set -euo pipefail
           touch okf-db/src/lib.rs
-          python scripts/cargo_timings.py --label full-db-edit --output build-metrics/full-db-edit.json -- \
+          python scripts/cargo_timings.py --label full-db-edit --output build-metrics/full-db-edit.json --copy-timings-to build-metrics/timings/full-db-edit -- \
             cargo build --locked --no-default-features --features full -p okf-core --manifest-path Cargo.toml --timings
 
       - name: Measure CLI/MCP edit rebuild
@@ -85,7 +87,7 @@ jobs:
         run: |
           set -euo pipefail
           touch rust-core/src/main.rs
-          python scripts/cargo_timings.py --label full-cli-edit --output build-metrics/full-cli-edit.json -- \
+          python scripts/cargo_timings.py --label full-cli-edit --output build-metrics/full-cli-edit.json --copy-timings-to build-metrics/timings/full-cli-edit -- \
             cargo build --locked --no-default-features --features full -p okf-core --manifest-path Cargo.toml --timings
 
       - name: Measure engine edit through full facade
@@ -93,7 +95,7 @@ jobs:
         run: |
           set -euo pipefail
           touch okf-engine/src/lib.rs
-          python scripts/cargo_timings.py --label full-engine-edit --output build-metrics/full-engine-edit.json -- \
+          python scripts/cargo_timings.py --label full-engine-edit --output build-metrics/full-engine-edit.json --copy-timings-to build-metrics/timings/full-engine-edit -- \
             cargo build --locked --no-default-features --features full -p okf-core --manifest-path Cargo.toml --timings
 
       - name: Publish build summary
@@ -125,7 +127,5 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: rust-build-observability
-          path: |
-            build-metrics/*.json
-            target-observe/cargo-timings/*
-          if-no-files-found: error
+          path: build-metrics/
+          if-no-files-found: warn
