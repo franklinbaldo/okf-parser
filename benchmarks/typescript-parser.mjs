@@ -147,14 +147,14 @@ async function measure(size, bodyParagraphs, rounds) {
     const loadNs = await medianAsyncNs(() => loadBundle(root, { engine: "native" }), rounds);
     if (rustCore !== undefined) {
       const nativeBundle = await loadBundle(root, { engine: "native" });
-      const rustBundle = await loadBundle(root, { engine: "rust", rustCore });
+      const rustBundle = await loadBundle(root, { engine: "auto", rustCore });
       if (JSON.stringify(nativeBundle) !== JSON.stringify(rustBundle)) {
         throw new Error("native and Rust bundles differ");
       }
     }
     const rustLoadNs = rustCore === undefined
       ? undefined
-      : await medianAsyncNs(() => loadBundle(root, { engine: "rust", rustCore }), rounds);
+      : await medianAsyncNs(() => loadBundle(root, { engine: "auto", rustCore }), rounds);
     const result = {
       documents: size,
       markdown_files: paths.length,
