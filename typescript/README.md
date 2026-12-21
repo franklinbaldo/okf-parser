@@ -103,21 +103,18 @@ const server = createMcpServer();
 The MCP adapter exposes `check`, `inventory`, `graph` and `schema`. All tools are
 read-only and reuse the same core functions as the CLI and package API.
 
-## Optional DuckDB adapter
+## DuckDB SQL and export
 
-DuckDB support is published separately so native database bindings are never
-installed for parser-only consumers:
-
-```bash
-npm install @franklinbaldo/okf-parser okf-parser-duckdb
-```
+DuckDB querying, export, declared schema inspection, and relational schema
+inspection run directly through the bundled Rust `okf-core` engine — no
+separate adapter package or native Node binding is needed:
 
 ```ts
-import { exportDuckDb } from "@franklinbaldo/okf-parser-duckdb";
+import { exportDuckDb, sql } from "@franklinbaldo/okf-parser";
 
 await exportDuckDb("./knowledge", { database: "knowledge.duckdb" });
+const result = await sql("./knowledge", "SELECT concept_id, concept_type FROM concepts");
 ```
 
 Parsing, validation, formatting, inventory, graph summaries, JSON Schema, Zod
-generation and MCP are stable capabilities in this package. DuckDB
-materialization is provided by the optional `okf-parser-duckdb` sibling package.
+generation, DuckDB SQL/export, and MCP are stable capabilities in this package.

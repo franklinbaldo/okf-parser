@@ -425,9 +425,7 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: |
-            typescript/package-lock.json
-            typescript-duckdb/package-lock.json
+          cache-dependency-path: typescript/package-lock.json
 
       - name: Verify tagged source contract
         shell: bash
@@ -443,7 +441,6 @@ jobs:
         run: |
           uv sync --frozen --all-groups --no-install-project
           npm ci --prefix typescript
-          npm ci --prefix typescript-duckdb
 
       - name: Download built wheels and sdist
         if: ${{ needs.validate-ref.outputs.mode == 'fresh' }}
@@ -481,7 +478,6 @@ jobs:
           okf_parser-{version}-py3-none-win_amd64.whl|native-npm-win32-x64|okf-core.exe|duckdb.dll|franklinbaldo-okf-parser-native-win32-x64
           EOF
           (cd typescript && npm pack --pack-destination ../release/npm --silent)
-          (cd typescript-duckdb && npm pack --pack-destination ../release/npm --silent)
 
       - name: Verify bundled native artifacts
         if: ${{ needs.validate-ref.outputs.mode == 'fresh' }}

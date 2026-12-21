@@ -297,3 +297,77 @@ def test_plan_publishes_all_five_native_npm_packages_before_parser_and_duckdb() 
         "okf-parser-duckdb",
     ]
     assert all(item["action"] == "publish" for item in plan)
+
+
+def test_plan_allows_five_native_packages_and_parser_without_npm_duckdb() -> None:
+    native_specs = (
+        ("npm-native-linux-x64", "okf-parser-native-linux-x64"),
+        ("npm-native-linux-arm64", "okf-parser-native-linux-arm64"),
+        ("npm-native-darwin-x64", "okf-parser-native-darwin-x64"),
+        ("npm-native-darwin-arm64", "okf-parser-native-darwin-arm64"),
+        ("npm-native-win32-x64", "okf-parser-native-win32-x64"),
+    )
+    artifacts: list[dict[str, object]] = [
+        {
+            "kind": "python-wheel",
+            "package": "okf-parser",
+            "version": VERSION,
+            "filename": f"okf_parser-{VERSION}-py3-none-any.whl",
+            "sha256": "a" * 64,
+            "sri": "sha512-wheel",
+        },
+        {
+            "kind": "python-sdist",
+            "package": "okf-parser",
+            "version": VERSION,
+            "filename": f"okf_parser-{VERSION}.tar.gz",
+            "sha256": "b" * 64,
+            "sri": "sha512-sdist",
+        },
+        {
+            "kind": "npm-parser",
+            "package": "okf-parser",
+            "version": VERSION,
+            "filename": f"okf-parser-{VERSION}.tgz",
+            "sha256": "c" * 64,
+            "sri": "sha512-parser",
+        },
+    ]
+    routes: dict[str, HttpResult] = {
+        f"{PYPI_BASE}/okf-parser/{VERSION}/json": _result(
+            f"{PYPI_BASE}/okf-parser/{VERSION}/json", 404
+        ),
+        f"{PYPI_BASE}/okf-parser/json": _result(f"{PYPI_BASE}/okf-parser/json", 200),
+        f"{NPM_BASE}/okf-parser/{VERSION}": _result(f"{NPM_BASE}/okf-parser/{VERSION}", 404),
+        f"{NPM_BASE}/okf-parser": _result(f"{NPM_BASE}/okf-parser", 200),
+    }
+    for index, (kind, package) in enumerate(native_specs):
+        artifacts.append(
+            {
+                "kind": kind,
+                "package": package,
+                "version": VERSION,
+                "filename": f"{package}-{VERSION}.tgz",
+                "sha256": f"{index}" * 64,
+                "sri": f"sha512-{kind}",
+            }
+        )
+        routes[f"{NPM_BASE}/{package}/{VERSION}"] = _result(f"{NPM_BASE}/{package}/{VERSION}", 404)
+        routes[f"{NPM_BASE}/{package}"] = _result(f"{NPM_BASE}/{package}", 200)
+
+    manifest: dict[str, object] = {
+        "schema_version": 1,
+        "version": VERSION,
+        "artifacts": artifacts,
+    }
+    report = inspect_registry_state(manifest, fetch=_fetcher(routes))
+    plan = cast("list[dict[str, object]]", report["plan"])
+
+    assert report["complete"] is False
+    assert report["safe_to_publish"] is True
+    assert [item["package"] for item in plan] == [
+        "okf-parser",
+        *sorted(package for _kind, package in native_specs),
+        "okf-parser",
+    ]
+    assert all(item["action"] == "publish" for item in plan)

@@ -73,18 +73,15 @@ def _manifest(text: str, name: str, version: str, pins: Mapping[str, tuple[str, 
     return text
 
 
-def _npm_lock(text: str, version: str, directory: str) -> str:
+def _npm_lock(text: str, version: str) -> str:
     data = json.loads(text)
     data["version"] = version
     # These are local workspace snapshots, never registry tarballs. Keep all
     # node_modules entries, resolved URLs, integrity hashes and links intact.
-    if directory == "typescript":
-        snapshots: tuple[tuple[str, str], ...] = (
-            ("", PARSER),
-            *((f"../{pkg_dir}", pkg_name) for pkg_dir, pkg_name in NATIVE_PACKAGES),
-        )
-    else:
-        snapshots = (("", f"{PARSER}-duckdb"), ("../typescript", PARSER))
+    snapshots: tuple[tuple[str, str], ...] = (
+        ("", PARSER),
+        *((f"../{pkg_dir}", pkg_name) for pkg_dir, pkg_name in NATIVE_PACKAGES),
+    )
     for key, name in snapshots:
         package = data["packages"][key]
         if package.get("name") != name:
@@ -95,8 +92,6 @@ def _npm_lock(text: str, version: str, directory: str) -> str:
             optional = package.setdefault("optionalDependencies", {})
             for _pkg_dir, pkg_name in NATIVE_PACKAGES:
                 optional[pkg_name] = version
-        elif name == f"{PARSER}-duckdb":
-            package.setdefault("peerDependencies", {})[PARSER] = f"^{version}"
     return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
 
@@ -192,16 +187,15 @@ def derived_files(root: Path) -> dict[Path, str]:
     native_names = tuple(pkg_name for _pkg_dir, pkg_name in NATIVE_PACKAGES)
     manifests: list[tuple[str, str, dict[str, tuple[str, ...]]]] = [
         ("typescript", PARSER, {"optionalDependencies": native_names}),
-        ("typescript-duckdb", f"{PARSER}-duckdb", {"peerDependencies": (PARSER,)}),
         *((pkg_dir, pkg_name, {}) for pkg_dir, pkg_name in NATIVE_PACKAGES),
     ]
     for directory, name, pins in manifests:
         relative = f"{directory}/package.json"
         outputs[root / relative] = _manifest(read(relative), name, version, pins)
 
-    for directory in ("typescript", "typescript-duckdb"):
-        relative = f"{directory}/package-lock.json"
-        outputs[root / relative] = _npm_lock(read(relative), version, directory)
+    outputs[root / "typescript/package-lock.json"] = _npm_lock(
+        read("typescript/package-lock.json"), version
+    )
 
     for relative, names in (
         ("Cargo.lock", CRATES),

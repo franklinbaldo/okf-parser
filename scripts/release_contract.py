@@ -85,7 +85,6 @@ Kind = Literal[
     "python-wheel-macos-arm64",
     "python-sdist",
     "npm-parser",
-    "npm-duckdb",
     "npm-native-linux-x64",
     "npm-native-linux-arm64",
     "npm-native-darwin-x64",
@@ -135,13 +134,12 @@ NPM_NATIVE_SPECS: Final[tuple[NpmNativeSpec, ...]] = (
     ),
 )
 NPM_NATIVE_KINDS: Final = tuple(spec.kind for spec in NPM_NATIVE_SPECS)
-KINDS: Final = (*WHEEL_KINDS, "python-sdist", "npm-parser", "npm-duckdb", *NPM_NATIVE_KINDS)
+KINDS: Final = (*WHEEL_KINDS, "python-sdist", "npm-parser", *NPM_NATIVE_KINDS)
 Artifact = dict[str, object]
 ROOT_PREFIXES: Final[dict[str, str | None]] = {
     **dict.fromkeys(WHEEL_KINDS),
     "python-sdist": "okf_parser-{version}/",
     "npm-parser": "package/",
-    "npm-duckdb": "package/",
     **dict.fromkeys(NPM_NATIVE_KINDS, "package/"),
 }
 FORBIDDEN_DIRECTORIES: Final = frozenset(
@@ -222,7 +220,7 @@ class ContentPolicy:
 
 _WHEEL_CONTENT_POLICY: Final = ContentPolicy(
     required=("okf_parser/__init__.py", "okf_parser/rust_core.py", "okf_parser/parser.py"),
-    forbidden_prefixes=("tests/", "scripts/", "typescript/", "typescript-duckdb/"),
+    forbidden_prefixes=("tests/", "scripts/", "typescript/"),
 )
 CONTENT_POLICIES: Final[dict[str, ContentPolicy]] = {
     **dict.fromkeys(WHEEL_KINDS, _WHEEL_CONTENT_POLICY),
@@ -239,17 +237,6 @@ CONTENT_POLICIES: Final[dict[str, ContentPolicy]] = {
             "dist/index.d.ts",
             "dist/cli.js",
             "dist/mcp.js",
-        ),
-        forbidden_prefixes=("src/", "test/", "scripts/", "tsconfig"),
-    ),
-    "npm-duckdb": ContentPolicy(
-        required=(
-            "package.json",
-            "README.md",
-            "LICENSE",
-            "dist/index.js",
-            "dist/index.d.ts",
-            "dist/cli.js",
         ),
         forbidden_prefixes=("src/", "test/", "scripts/", "tsconfig"),
     ),
@@ -345,11 +332,6 @@ def _verify_npm_contract(root: Path, version: str) -> None:
             _fail(f"native optional dependency {spec.package} must be {version}")
         native_path = root / spec.directory / "package.json"
         _verify_npm_manifest(native_path, spec.package, version)
-    adapter_path = root / "typescript-duckdb" / "package.json"
-    adapter = _verify_npm_manifest(adapter_path, "@franklinbaldo/okf-parser-duckdb", version)
-    peers = _mapping(adapter.get("peerDependencies"), "peerDependencies")
-    if _string(peers, "@franklinbaldo/okf-parser", "peerDependencies") != f"^{version}":
-        _fail(f"adapter peer dependency must be ^{version}")
 
 
 def _verify_protocol(root: Path, version: str) -> None:
@@ -428,7 +410,7 @@ def _verify_rust_crates(root: Path, version: str) -> None:
 
 
 def verify_source(root: Path, tag: str | None = None) -> SourceContract:
-    """Verify package names, versions, protocol, peer range and changelog."""
+    """Verify package names, versions, protocol and changelog."""
     try:
         version = project_version(root / "Cargo.toml")
     except VersionError as exc:
@@ -466,12 +448,6 @@ def _expected(version: str) -> tuple[ExpectedArtifact, ...]:
             "@franklinbaldo/okf-parser",
             "npm",
             filename=f"franklinbaldo-okf-parser-{version}.tgz",
-        ),
-        ExpectedArtifact(
-            "npm-duckdb",
-            "@franklinbaldo/okf-parser-duckdb",
-            "npm",
-            filename=f"franklinbaldo-okf-parser-duckdb-{version}.tgz",
         ),
         *(
             ExpectedArtifact(
