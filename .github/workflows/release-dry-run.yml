@@ -22,8 +22,6 @@ on:
       - "typescript/package.json"
       - "typescript/package-lock.json"
       - "typescript/src/version.ts"
-      - "typescript-duckdb/package.json"
-      - "typescript-duckdb/package-lock.json"
       - "uv.lock"
   workflow_dispatch:
     inputs:
@@ -424,9 +422,7 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: |
-            typescript/package-lock.json
-            typescript-duckdb/package-lock.json
+          cache-dependency-path: typescript/package-lock.json
 
       - name: Verify synchronized source contract
         shell: bash
@@ -443,7 +439,6 @@ jobs:
         run: |
           uv sync --frozen --all-groups --no-install-project
           npm ci --prefix typescript
-          npm ci --prefix typescript-duckdb
 
       - name: Download built wheels and sdist
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -478,7 +473,6 @@ jobs:
           okf_parser-{version}-py3-none-win_amd64.whl|native-npm-win32-x64|okf-core.exe|duckdb.dll|franklinbaldo-okf-parser-native-win32-x64
           EOF
           (cd typescript && npm pack --pack-destination ../release/npm --silent)
-          (cd typescript-duckdb && npm pack --pack-destination ../release/npm --silent)
 
       - name: Verify bundled Python native engine
         shell: bash
@@ -576,13 +570,18 @@ jobs:
           mkdir knowledge
           printf '%s\n' '---' 'type: Node' '---' '# Node' > knowledge/node.md
           node --input-type=module - <<'JS'
-          import { loadBundle, resolveRustCore } from "@franklinbaldo/okf-parser";
+          import { capabilityManifest, exportDuckDb, loadBundle, resolveRustCore, sql } from "@franklinbaldo/okf-parser";
+          if (capabilityManifest.capabilities.duckdb !== "stable") throw new Error("expected duckdb capability to be stable");
           const executable = resolveRustCore({ environment: { PATH: "" } });
           if (executable === undefined || !executable.includes("@franklinbaldo/okf-parser-native-linux-x64")) {
             throw new Error(`npm native companion was not selected: ${String(executable)}`);
           }
           const bundle = await loadBundle("knowledge");
           if (bundle.markdownCount !== 1) throw new Error(`unexpected native bundle count: ${String(bundle.markdownCount)}`);
+          const report = await exportDuckDb("knowledge", { database: "bundle.duckdb" });
+          if (report.concept_count !== 1) throw new Error(`unexpected export count: ${String(report.concept_count)}`);
+          const query = await sql("knowledge", "SELECT concept_type FROM concepts");
+          if (JSON.stringify(query.rows) !== '[["Node"]]') throw new Error(`unexpected SQL rows: ${JSON.stringify(query.rows)}`);
           JS
           ./node_modules/.bin/okf-parser-ts --help >/dev/null
           mkdir format-fixture
@@ -615,24 +614,6 @@ jobs:
           const bundle = await loadBundle("knowledge", { engine: "native" });
           if (bundle.markdownCount !== 1) throw new Error("portable fallback failed");
           JS
-
-      - name: Verify both npm tarballs together
-        shell: bash
-        run: |
-          set -euo pipefail
-          expected_version=$(node -p "require('./typescript/package.json').version")
-          parser_tarball="$GITHUB_WORKSPACE/release/npm/franklinbaldo-okf-parser-$expected_version.tgz"
-          adapter_tarball="$GITHUB_WORKSPACE/release/npm/franklinbaldo-okf-parser-duckdb-$expected_version.tgz"
-          consumer="$RUNNER_TEMP/duckdb-consumer"
-          mkdir "$consumer"
-          cd "$consumer"
-          npm init -y >/dev/null
-          npm install --ignore-scripts --omit=optional "$parser_tarball" >/dev/null
-          npm install --ignore-scripts "$adapter_tarball" >/dev/null
-          mkdir knowledge
-          printf '%s\n' '---' 'type: Node' '---' '# Node' > knowledge/node.md
-          ./node_modules/.bin/okf-parser-ts-duckdb knowledge --database bundle.duckdb > report.json
-          node --input-type=module -e 'import("@franklinbaldo/okf-parser-duckdb").then(async ({ exportDuckDb }) => { const result = await exportDuckDb("knowledge", { database: "second.duckdb" }); if (result.concept_count !== 1) process.exit(1) })'
 
       - name: Re-verify exact artifact bytes
         run: uv run --script scripts/release_contract.py verify-local --manifest release/manifest.json

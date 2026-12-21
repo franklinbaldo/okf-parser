@@ -71,7 +71,7 @@ def test_bump_is_offline_idempotent_and_preserves_unrelated_versions(checkout: P
         assert [p for p in old if "source" in p and p["name"] != "okf-parser"] == [
             p for p in new if "source" in p and p["name"] != "okf-parser"
         ]
-    for directory in ("typescript", "typescript-duckdb"):
+    for directory in ("typescript",):
         name = f"{directory}/package-lock.json"
         old = json.loads(before[name])["packages"]
         new = json.loads(after[name])["packages"]
@@ -89,14 +89,12 @@ def test_bump_is_offline_idempotent_and_preserves_unrelated_versions(checkout: P
         ("rust-core/Cargo.toml", 'version = "'),
         ("okf-db/Cargo.toml", 'version = "'),
         ("typescript/package.json", '"version": "'),
-        ("typescript-duckdb/package.json", '"version": "'),
         ("native-npm-darwin-arm64/package.json", '"version": "'),
         ("native-npm-darwin-x64/package.json", '"version": "'),
         ("native-npm-linux-arm64/package.json", '"version": "'),
         ("native-npm-linux-x64/package.json", '"version": "'),
         ("native-npm-win32-x64/package.json", '"version": "'),
         ("typescript/package-lock.json", '"version": "'),
-        ("typescript-duckdb/package-lock.json", '"version": "'),
         ("Cargo.lock", 'name = "okf-core"\nversion = "'),
         ("duckdb-extension/Cargo.lock", 'name = "okf-engine"\nversion = "'),
         ("typescript/src/version.ts", 'PROTOCOL_VERSION = "'),
@@ -136,7 +134,7 @@ def test_generated_files_can_be_recreated(checkout: Path, relative: str) -> None
 
 def test_malformed_input_does_not_partially_write(checkout: Path) -> None:
     _bump(checkout)
-    (checkout / "typescript-duckdb/package.json").write_text("not JSON")
+    (checkout / "typescript/package.json").write_text("not JSON")
     before = _snapshot(checkout)
     assert main(["--root", str(checkout)]) == 1
     assert _snapshot(checkout) == before
@@ -166,8 +164,6 @@ def test_readme_ref_is_replaced_in_full(checkout: Path, suffix: str) -> None:
     ("directory", "key", "section"),
     [
         ("typescript", "", "optionalDependencies"),
-        ("typescript-duckdb", "", "peerDependencies"),
-        ("typescript-duckdb", "../typescript", "optionalDependencies"),
     ],
 )
 def test_missing_lock_pins_are_regenerated(

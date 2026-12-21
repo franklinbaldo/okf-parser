@@ -40,7 +40,6 @@ BUILD_CONTEXT = BuildContext(
 
 def _write_source(root: Path, *, protocol_version: str = VERSION) -> None:
     (root / "typescript" / "src").mkdir(parents=True)
-    (root / "typescript-duckdb").mkdir()
     (root / "changelog").mkdir()
     (root / "Cargo.toml").write_text(
         '[workspace]\nmembers = ["okf-engine", "okf-db", "rust-core"]\n'
@@ -66,16 +65,6 @@ def _write_source(root: Path, *, protocol_version: str = VERSION) -> None:
             json.dumps({"name": spec.package, "version": VERSION}),
             encoding="utf-8",
         )
-    (root / "typescript-duckdb" / "package.json").write_text(
-        json.dumps(
-            {
-                "name": "@franklinbaldo/okf-parser-duckdb",
-                "version": VERSION,
-                "peerDependencies": {"@franklinbaldo/okf-parser": f"^{VERSION}"},
-            }
-        ),
-        encoding="utf-8",
-    )
     (root / "typescript" / "src" / "version.ts").write_text(
         f'export const PROTOCOL_VERSION = "{protocol_version}";\n', encoding="utf-8"
     )
@@ -186,7 +175,6 @@ def _write_artifacts(release: Path, extra: dict[str, tuple[str, ...]] | None = N
     # published name and the tarball name differ for every scoped package.
     kinds = {
         "@franklinbaldo/okf-parser": ("npm-parser", "franklinbaldo-okf-parser"),
-        "@franklinbaldo/okf-parser-duckdb": ("npm-duckdb", "franklinbaldo-okf-parser-duckdb"),
     }
     for package, (kind, stem) in kinds.items():
         with tarfile.open(npm_dir / f"{stem}-{VERSION}.tgz", mode="w:gz") as archive:
@@ -407,7 +395,6 @@ def test_verify_contents_rejects_missing_module(tmp_path: Path) -> None:
         ("python-sdist", ".github/workflows/release.yml", "excluded directory"),
         ("python-sdist", "src/okf_parser/__pycache__/cli.pyc", "excluded directory"),
         ("npm-parser", "src/index.ts", "source-only or development path"),
-        ("npm-duckdb", ".npmrc", "excluded file name"),
         ("npm-native-linux-x64", ".npmrc", "excluded file name"),
         ("npm-native-win32-x64", ".npmrc", "excluded file name"),
         ("python-wheel-linux-x86_64", "okf_parser/signing.pem", "excluded file type"),

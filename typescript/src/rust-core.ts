@@ -6,6 +6,37 @@ import { fileURLToPath } from "node:url";
 
 import type { Bundle, Diagnostic, MarkdownFacts } from "./core.js";
 
+export const NATIVE_PROTOCOL_VERSION = 1 as const;
+
+export type ProtocolErrorKind =
+  | "request"
+  | "spec_template"
+  | "declared_schema"
+  | "relational_schema"
+  | "query"
+  | "io"
+  | "schema_cast"
+  | "schema_name_collision"
+  | "graphql_name_collision"
+  | "schema_reference"
+  | "projection"
+  | "schema_export";
+
+const PROTOCOL_ERROR_KINDS: ReadonlySet<string> = new Set<ProtocolErrorKind>([
+  "request",
+  "spec_template",
+  "declared_schema",
+  "relational_schema",
+  "query",
+  "io",
+  "schema_cast",
+  "schema_name_collision",
+  "graphql_name_collision",
+  "schema_reference",
+  "projection",
+  "schema_export",
+]);
+
 export type EngineMode = "auto" | "native";
 
 export type EngineSelection =
@@ -515,6 +546,113 @@ export async function rustMarkdownFactsBatch(
   } catch (error) {
     throw new RustCoreError(
       `invalid okf-core response: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+export function requireRustCore(
+  options: {
+    readonly explicit?: string;
+    readonly environment?: NodeJS.ProcessEnv;
+  } = {},
+): string {
+  const selection: EngineSelection =
+    options.explicit === undefined
+      ? { kind: "rust" }
+      : { kind: "rust", rustBinary: options.explicit };
+  const resolved = resolveEngine(selection, options.environment ?? process.env);
+  if (resolved.kind !== "rust") {
+    throw new RustCoreError("Rust core executable not found");
+  }
+  return resolved.executable;
+}
+
+export async function callRustProtocol(
+  command: string,
+  request: unknown,
+  options: {
+    readonly rustCore?: string;
+    readonly signal?: AbortSignal;
+    readonly errors?: Partial<Record<ProtocolErrorKind, (message: string) => Error>>;
+  } = {},
+): Promise<Readonly<Record<string, unknown>>> {
+  const executable = requireRustCore(
+    options.rustCore === undefined ? {} : { explicit: options.rustCore },
+  );
+  const outcome = await runRustProcess({
+    executable,
+    args: [command],
+    stdinData: JSON.stringify(request),
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  });
+  const stdout = unwrapProcessStdout(outcome, command, options.signal);
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout.toString("utf8"));
+  } catch (error) {
+    throw new RustCoreError(
+      `invalid okf-core ${command} response: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  let envelope: Readonly<Record<string, unknown>>;
+  try {
+    envelope = expectObject(parsed, "response");
+  } catch (error) {
+    throw new RustCoreError(
+      `invalid okf-core ${command} response: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  const keys = Object.keys(envelope);
+  const hasResult = Object.hasOwn(envelope, "result");
+  const hasError = Object.hasOwn(envelope, "error");
+  if (
+    envelope.protocol !== NATIVE_PROTOCOL_VERSION ||
+    keys.length !== 2 ||
+    hasResult === hasError
+  ) {
+    throw new RustCoreError(
+      `invalid okf-core ${command} response: expected protocol ${NATIVE_PROTOCOL_VERSION} with exactly one of result or error`,
+    );
+  }
+
+  if (hasError) {
+    let errorObj: Readonly<Record<string, unknown>>;
+    let kind: string;
+    let message: string;
+    try {
+      errorObj = expectObject(envelope.error, "error");
+      const errorKeys = Object.keys(errorObj);
+      if (errorKeys.length !== 2 || !Object.hasOwn(errorObj, "kind") || !Object.hasOwn(errorObj, "message")) {
+        throw new Error("error must contain exactly kind and message");
+      }
+      kind = expectString(errorObj.kind, "error.kind");
+      if (!PROTOCOL_ERROR_KINDS.has(kind)) {
+        throw new Error(`unknown error kind: ${kind}`);
+      }
+      message = expectString(errorObj.message, "error.message");
+    } catch (error) {
+      throw new RustCoreError(
+        `invalid okf-core ${command} response: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    const mapper = options.errors?.[kind as ProtocolErrorKind];
+    if (mapper !== undefined) {
+      throw mapper(message);
+    }
+    if (kind === "request") {
+      throw new Error(message);
+    }
+    throw new RustCoreError(message);
+  }
+
+  try {
+    return expectObject(envelope.result, "result");
+  } catch (error) {
+    throw new RustCoreError(
+      `invalid okf-core ${command} response: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
 }

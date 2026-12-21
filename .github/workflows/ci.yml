@@ -271,11 +271,21 @@ jobs:
       - name: Install locked dependencies
         run: npm ci --prefix typescript
 
+      - name: Download Linux x64 native engine artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ci-okf-core-linux-x64
+          path: ${{ runner.temp }}/ci-okf-core-linux-x64
+
       - name: Check TypeScript
         run: npm run check --prefix typescript
 
       - name: Run TypeScript and shared conformance tests
-        run: npm test --prefix typescript
+        env:
+          OKF_CORE_TEST_BIN: ${{ runner.temp }}/ci-okf-core-linux-x64/okf-core
+        run: |
+          chmod +x "$OKF_CORE_TEST_BIN"
+          npm test --prefix typescript
 
       - name: Build ESM and declarations
         run: npm run build --prefix typescript
@@ -303,12 +313,6 @@ jobs:
       - name: Exercise the MCP stdio binary
         run: node typescript/scripts/smoke-mcp-stdio.mjs
 
-      - name: Download Linux x64 native engine artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: ci-okf-core-linux-x64
-          path: ${{ runner.temp }}/ci-okf-core-linux-x64
-
       - name: Pack and install into a clean project
         shell: bash
         run: |
@@ -323,7 +327,7 @@ jobs:
           cd "$RUNNER_TEMP/consumer"
           npm init -y >/dev/null
           npm install --ignore-scripts "$RUNNER_TEMP/$native_tarball" "$RUNNER_TEMP/$parser_tarball" >/dev/null
-          EXPECTED_VERSION="$expected_version" node --input-type=module -e "import('@franklinbaldo/okf-parser').then(({ capabilityManifest }) => { if (capabilityManifest.protocol_version !== process.env.EXPECTED_VERSION || capabilityManifest.capabilities.format !== 'stable') process.exit(1) })"
+          EXPECTED_VERSION="$expected_version" node --input-type=module -e "import('@franklinbaldo/okf-parser').then(({ capabilityManifest }) => { if (capabilityManifest.protocol_version !== process.env.EXPECTED_VERSION || capabilityManifest.capabilities.format !== 'stable' || capabilityManifest.capabilities.duckdb !== 'stable') process.exit(1) })"
           ./node_modules/.bin/okf-parser-ts --help >/dev/null
           mkdir format-fixture
           printf '# Heading\n\n-   item\n' > format-fixture/concept.md
@@ -338,57 +342,4 @@ jobs:
           mkdir rust-fixture
           printf -- '---\ntype: Note\n---\n\n# Note\n' > rust-fixture/note.md
           node_bin="$(command -v node)"
-          env -u OKF_CORE PATH="" "$node_bin" --input-type=module -e "import assert from 'node:assert/strict'; import { loadBundle, resolveRustCore } from '@franklinbaldo/okf-parser'; const exe = resolveRustCore({ environment: { PATH: '' } }); assert.ok(exe && exe.includes('@franklinbaldo/okf-parser-native-linux-x64'), 'expected packaged linux-x64 okf-core, got ' + String(exe)); const bundle = await loadBundle('rust-fixture', { engine: 'auto' }); assert.equal(bundle.concepts.length, 1); assert.equal(bundle.concepts[0].conceptType, 'Note');"
-
-  typescript-duckdb-quality:
-    name: TypeScript DuckDB / Node ${{ matrix.node }}
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        node: [22, 24]
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install Node.js
-        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
-        with:
-          node-version: ${{ matrix.node }}
-          cache: npm
-          cache-dependency-path: |
-            typescript/package-lock.json
-            typescript-duckdb/package-lock.json
-
-      - name: Build the parser package
-        run: |
-          npm ci --prefix typescript
-          npm run build --prefix typescript
-
-      - name: Install adapter dependencies
-        run: npm ci --prefix typescript-duckdb
-
-      - name: Check adapter TypeScript
-        run: npm run check --prefix typescript-duckdb
-
-      - name: Run adapter integration tests
-        run: npm test --prefix typescript-duckdb
-
-      - name: Build adapter ESM and declarations
-        run: npm run build --prefix typescript-duckdb
-
-      - name: Pack both packages and install into a clean project
-        shell: bash
-        run: |
-          set -euo pipefail
-          parser_tarball=$(cd typescript && npm pack --pack-destination "$RUNNER_TEMP" --silent)
-          adapter_tarball=$(cd typescript-duckdb && npm pack --pack-destination "$RUNNER_TEMP" --silent)
-          mkdir "$RUNNER_TEMP/duckdb-consumer"
-          cd "$RUNNER_TEMP/duckdb-consumer"
-          npm init -y >/dev/null
-          npm install --ignore-scripts "$RUNNER_TEMP/$parser_tarball" >/dev/null
-          npm install --ignore-scripts "$RUNNER_TEMP/$adapter_tarball" >/dev/null
-          mkdir knowledge
-          printf '%s\n' '---' 'type: Node' '---' '# Node' > knowledge/node.md
-          ./node_modules/.bin/okf-parser-ts-duckdb knowledge --database bundle.duckdb > report.json
-          node --input-type=module -e "import('@franklinbaldo/okf-parser-duckdb').then(async ({ exportDuckDb }) => { const result = await exportDuckDb('knowledge', { database: 'second.duckdb' }); if (result.concept_count !== 1) process.exit(1) })"
+          env -u OKF_CORE PATH="" "$node_bin" --input-type=module -e "import assert from 'node:assert/strict'; import { capabilityManifest, exportDuckDb, loadBundle, resolveRustCore, sql } from '@franklinbaldo/okf-parser'; assert.equal(capabilityManifest.capabilities.duckdb, 'stable'); const exe = resolveRustCore({ environment: { PATH: '' } }); assert.ok(exe && exe.includes('@franklinbaldo/okf-parser-native-linux-x64'), 'expected packaged linux-x64 okf-core, got ' + String(exe)); const bundle = await loadBundle('rust-fixture', { engine: 'auto' }); assert.equal(bundle.concepts.length, 1); assert.equal(bundle.concepts[0].conceptType, 'Note'); const exported = await exportDuckDb('rust-fixture', { database: 'bundle.duckdb' }); assert.equal(exported.concept_count, 1); const query = await sql('rust-fixture', 'SELECT concept_type FROM concepts'); assert.deepEqual(query.rows, [['Note']]);"

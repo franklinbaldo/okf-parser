@@ -6,12 +6,11 @@ description: Build, verify and publish synchronized Python and TypeScript releas
 
 # Releasing okf-parser
 
-The repository publishes one synchronized protocol version across one Python project and three npm packages:
+The repository publishes one synchronized protocol version across one Python project and the npm packages:
 
 - Python `okf-parser` on PyPI;
 - TypeScript `@franklinbaldo/okf-parser` on npm;
-- TypeScript `@franklinbaldo/okf-parser-duckdb` on npm;
-- platform npm companion `@franklinbaldo/okf-parser-native-linux-x64` on npm.
+- platform npm companions `@franklinbaldo/okf-parser-native-{linux-x64,linux-arm64,darwin-x64,darwin-arm64,win32-x64}` on npm.
 
 The npm packages are scoped and the PyPI distribution is not. npm refuses the unscoped name `okf-parser`, whose similarity filter considers it too close to the existing `oxc-parser`, and that refusal only happens on upload. The scope is therefore a constraint npm imposes, not a naming preference.
 
@@ -29,10 +28,13 @@ release/
 │   ├── okf_parser-X.Y.Z-<platform>.whl
 │   └── okf_parser-X.Y.Z.tar.gz
 ├── npm/
-│   ├── franklinbaldo-okf-parser-X.Y.Z.tgz
-│   └── franklinbaldo-okf-parser-duckdb-X.Y.Z.tgz
+│   └── franklinbaldo-okf-parser-X.Y.Z.tgz
 ├── native-npm/
-│   └── franklinbaldo-okf-parser-native-linux-x64-X.Y.Z.tgz
+│   ├── franklinbaldo-okf-parser-native-linux-x64-X.Y.Z.tgz
+│   ├── franklinbaldo-okf-parser-native-linux-arm64-X.Y.Z.tgz
+│   ├── franklinbaldo-okf-parser-native-darwin-x64-X.Y.Z.tgz
+│   ├── franklinbaldo-okf-parser-native-darwin-arm64-X.Y.Z.tgz
+│   └── franklinbaldo-okf-parser-native-win32-x64-X.Y.Z.tgz
 ├── manifest.json
 ├── registry-state.json
 └── SHA256SUMS

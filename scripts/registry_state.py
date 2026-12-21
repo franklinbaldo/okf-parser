@@ -152,7 +152,8 @@ def _string(mapping: dict[str, object], key: str, label: str) -> str:
 # e.g. "python-wheel-linux-x86_64") so adding/removing a target platform
 # never requires touching this file. Any kind other than npm package kinds is
 # treated as a PyPI artifact for okf-parser.
-_NPM_BASE_KINDS: Final = {"npm-parser", "npm-duckdb"}
+_NPM_BASE_KINDS: Final = {"npm-parser"}
+_NPM_OPTIONAL_KINDS: Final = {"npm-duckdb"}
 _MIN_PYPI_ARTIFACTS: Final = 2  # at least one wheel + the sdist
 
 
@@ -236,7 +237,9 @@ def _parse_manifest(manifest: dict[str, object]) -> ManifestSpec:
     if not _NPM_BASE_KINDS.issubset(indexed):
         _fail("manifest artifact set is missing an npm package")
     npm_kinds = sorted(
-        kind for kind in indexed if kind in _NPM_BASE_KINDS or _is_npm_native_kind(kind)
+        kind
+        for kind in indexed
+        if kind in _NPM_BASE_KINDS or kind in _NPM_OPTIONAL_KINDS or _is_npm_native_kind(kind)
     )
     pypi_kinds = sorted(set(indexed) - set(npm_kinds))
     unknown_npm = sorted(kind for kind in pypi_kinds if kind.startswith("npm-"))
@@ -510,15 +513,20 @@ def inspect_registry_state(
 
     pypi_entry = _pypi_state(spec.version, spec.pypi, active_fetch, timeout)
     parser_entry = _npm_state(spec.npm["npm-parser"], active_fetch, timeout)
-    duckdb_entry = _npm_state(spec.npm["npm-duckdb"], active_fetch, timeout)
-    entries = [pypi_entry, parser_entry, duckdb_entry]
+    entries = [pypi_entry, parser_entry]
+    duckdb_entry: RegistryEntry | None = None
+    if "npm-duckdb" in spec.npm:
+        duckdb_entry = _npm_state(spec.npm["npm-duckdb"], active_fetch, timeout)
+        entries.append(duckdb_entry)
     plan_entries = [pypi_entry]
     for kind in sorted(k for k in spec.npm if _is_npm_native_kind(k)):
         native_entry = _npm_state(spec.npm[kind], active_fetch, timeout)
         entries.append(native_entry)
-        # Publish all native companions before npm-parser (optionalDependencies) and npm-duckdb.
+        # Publish native companions before npm-parser (and legacy npm-duckdb).
         plan_entries.append(native_entry)
-    plan_entries.extend((parser_entry, duckdb_entry))
+    plan_entries.append(parser_entry)
+    if duckdb_entry is not None:
+        plan_entries.append(duckdb_entry)
 
     states = [TargetState(str(entry["state"])) for entry in entries]
     release_state = _release_state(states)

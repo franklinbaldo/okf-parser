@@ -106,9 +106,38 @@ export {
 } from "./type-specs.js";
 export { PROTOCOL_VERSION } from "./version.js";
 export {
+  BundleExportError,
+  DeclaredSchemaError,
+  RelationalSchemaError,
+  SpecTemplateError,
+  SqlError,
+  exportDuckDb,
+  parseDeclaredSchema,
+  parseRelationalSchema,
+  sql,
+  sqlResultToObjects,
+} from "./duckdb.js";
+export type {
+  DeclaredColumn,
+  DeclaredSchema,
+  ExportDuckDbOptions,
+  ExportDuckDbReport,
+  ForeignKeyConstraint,
+  KeyConstraint,
+  LogicalType,
+  LogicalTypeFamily,
+  RelationalSchema,
+  SqlColumn,
+  SqlOptions,
+  SqlResult,
+} from "./duckdb.js";
+export {
+  NATIVE_PROTOCOL_VERSION,
   RustCoreError,
+  callRustProtocol,
   nativePackageNameFor,
   packagedRustCore,
+  requireRustCore,
   resolveEngine,
   resolveRustCore,
   runRustProcess,
@@ -119,6 +148,7 @@ export type {
   EngineMode,
   EngineSelection,
   ProcessOutcome,
+  ProtocolErrorKind,
   ResolvedEngine,
   RustProcessSpec,
 } from "./rust-core.js";
@@ -134,7 +164,7 @@ export const capabilityManifest = Object.freeze({
     schema_json: "stable",
     schema_zod: "stable",
     format: "stable",
-    duckdb: "not_implemented",
+    duckdb: "stable",
     mcp: "stable",
   }),
 });
