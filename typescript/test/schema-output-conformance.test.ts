@@ -5,6 +5,9 @@ import path from "node:path";
 import { expect, test } from "vitest";
 
 import { exportJsonSchema, exportZod } from "../src/index.js";
+import { ensureTestRustCore } from "./test-env.js";
+
+ensureTestRustCore();
 
 interface DocumentCase {
   readonly name: string;

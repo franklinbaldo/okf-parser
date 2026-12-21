@@ -5,6 +5,9 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "vitest";
 
 import { parseDocumentContent } from "../src/core.js";
+import { ensureTestRustCore } from "./test-env.js";
+
+ensureTestRustCore();
 
 interface DigestCase {
   readonly name: string;
@@ -20,11 +23,12 @@ async function vectors(): Promise<readonly DigestCase[]> {
 }
 
 describe("content digest conformance", () => {
-  test("matches shared source and parsed digest vectors", async () => {
+  test("matches shared source and parsed digest vectors via Rust", async () => {
     for (const item of await vectors()) {
-      const parsed = parseDocumentContent(item.source, `${item.name}.md`);
+      const parsed = await parseDocumentContent(item.source, `${item.name}.md`);
       expect(parsed.sourceDigest).toBe(item.source_digest);
       expect(parsed.parsedDigest).toBe(item.parsed_digest);
+      expect(JSON.parse(parsed.frontmatterJson)).toEqual(parsed.frontmatter);
     }
   });
 
@@ -32,13 +36,5 @@ describe("content digest conformance", () => {
     const [canonical, physical] = await vectors();
     expect(canonical?.source_digest).not.toBe(physical?.source_digest);
     expect(canonical?.parsed_digest).toBe(physical?.parsed_digest);
-  });
-
-  test("canonicalJson rejects non-frontmatter values, non-plain objects, and undefined fields", async () => {
-    const { canonicalJson } = await import("../src/digests.js");
-    expect(() => canonicalJson(42 as never)).toThrow(TypeError);
-    expect(() => canonicalJson(new Date() as never)).toThrow(TypeError);
-    expect(() => canonicalJson({ a: undefined } as never)).toThrow(TypeError);
-    expect(canonicalJson({ a: null, b: "ok" })).toBe('{"a":null,"b":"ok"}');
   });
 });

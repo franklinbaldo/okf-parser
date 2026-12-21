@@ -6,25 +6,18 @@ import { describe, expect, test } from "vitest";
 
 import { OkfParserError, loadBundle } from "../src/index.js";
 import {
+  NATIVE_PROTOCOL_VERSION,
   RustCoreError,
-  resolveEngine,
+  callRustProtocol,
+  nativePackageNameFor,
+  requireRustCore,
   resolveRustCore,
   runRustProcess,
   rustLoadBundle,
   rustMarkdownFactsBatch,
 } from "../src/rust-core.js";
 
-describe("Rust engine resolution", () => {
-  test("native mode disables explicit and ambient Rust", () => {
-    expect(
-      resolveRustCore({
-        engine: "native",
-        explicit: "/explicit/core",
-        environment: { OKF_CORE: "/env/core", PATH: "/path" },
-      }),
-    ).toBeUndefined();
-  });
-
+describe("Rust engine resolution and protocol", () => {
   test("explicit path wins over environment", () => {
     expect(
       resolveRustCore({
@@ -34,13 +27,14 @@ describe("Rust engine resolution", () => {
     ).toBe("/explicit/core");
   });
 
-  test("rejects empty explicit executable path instead of spawning empty string", () => {
+  test("rejects empty explicit executable path and missing ambient binary", () => {
     expect(() => resolveRustCore({ explicit: "" })).toThrow(RustCoreError);
     expect(() => resolveRustCore({ explicit: "   " })).toThrow(RustCoreError);
-    expect(() => resolveEngine({ kind: "rust", rustBinary: "" })).toThrow(RustCoreError);
-    expect(() =>
-      resolveEngine({ kind: "rust" }, { OKF_CORE: "", PATH: "" }),
-    ).toThrow(RustCoreError);
+    expect(() => requireRustCore({ explicit: "" })).toThrow(RustCoreError);
+    expect(() => requireRustCore({ environment: { OKF_CORE: "", PATH: "" } })).toThrow(
+      RustCoreError,
+    );
+    expect(resolveRustCore({ environment: { OKF_CORE: "   ", PATH: "" } })).toBeUndefined();
   });
 
   test("environment and PATH resolution", async () => {
@@ -55,45 +49,29 @@ describe("Rust engine resolution", () => {
     );
     expect(resolveRustCore({ environment: { PATH: directory } })).toBe(binary);
     expect(resolveRustCore({ environment: { PATH: "" } })).toBeUndefined();
-    expect(resolveEngine({ kind: "native" })).toEqual({ kind: "native" });
-    expect(resolveEngine({ kind: "rust" }, { PATH: directory })).toEqual({
-      kind: "rust",
-      executable: binary,
-    });
+    expect(requireRustCore({ environment: { PATH: directory } })).toBe(binary);
   });
 
-  test("loadBundle validates readConcurrency before engine selection or spawn", async () => {
+  test("loadBundle validates readConcurrency before resolving or spawning Rust", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "okf-engine-concurrency-"));
-    await expect(
-      loadBundle(root, { readConcurrency: 0, rustCore: "" }),
-    ).rejects.toMatchObject({
+    await expect(loadBundle(root, { readConcurrency: 0, rustCore: "" })).rejects.toMatchObject({
       name: "OkfParserError",
       code: "OKF_READ_CONCURRENCY",
     } satisfies Partial<OkfParserError>);
     await expect(
       loadBundle(root, { readConcurrency: 0, rustCore: path.join(root, "missing") }),
-    ).rejects.toMatchObject({
-      code: "OKF_READ_CONCURRENCY",
-    });
+    ).rejects.toMatchObject({ code: "OKF_READ_CONCURRENCY" });
   });
 
   test("runRustProcess wraps spawn errors, guards stdin EPIPE, and escalates abort to SIGKILL", async () => {
     const missing = "/nonexistent/okf-core-missing-binary";
     const spawnOutcome = await runRustProcess({ executable: missing, args: [] });
     expect(spawnOutcome.kind).toBe("spawn_error");
-    await expect(
-      rustLoadBundle("/tmp", missing, { readConcurrency: 1 }),
-    ).rejects.toBeInstanceOf(RustCoreError);
+    await expect(rustLoadBundle("/tmp", missing, { readConcurrency: 1 })).rejects.toBeInstanceOf(
+      RustCoreError,
+    );
     await expect(
       rustMarkdownFactsBatch(["# Large\n".repeat(1000)], process.execPath),
-    ).rejects.toBeInstanceOf(RustCoreError);
-
-    // Child exits immediately without reading stdin: must not raise unhandled EPIPE.
-    await expect(
-      rustMarkdownFactsBatch(
-        ["# One\n".repeat(5000)],
-        process.execPath,
-      ),
     ).rejects.toBeInstanceOf(RustCoreError);
 
     const immediateExitOutcome = await runRustProcess({
@@ -103,7 +81,6 @@ describe("Rust engine resolution", () => {
     });
     expect(immediateExitOutcome.kind).toBe("exited");
 
-    // Child traps SIGTERM: abort must escalate to SIGKILL and resolve as aborted.
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 30);
     const abortOutcome = await runRustProcess({
@@ -116,8 +93,8 @@ describe("Rust engine resolution", () => {
     expect(abortOutcome.kind).toBe("aborted");
   });
 
-  test("ignores blank OKF_CORE, rejects negative abortGraceMs, and validates Rust payloads", async () => {
-    expect(resolveRustCore({ environment: { OKF_CORE: "   ", PATH: "" } })).toBeUndefined();
+  test("validates protocol-1 envelopes and maps error kinds", async () => {
+    expect(NATIVE_PROTOCOL_VERSION).toBe(1);
     const badGrace = await runRustProcess({
       executable: process.execPath,
       args: ["-e", "process.exit(0)"],
@@ -141,10 +118,31 @@ describe("Rust engine resolution", () => {
       mode: 0o755,
     });
     await expect(rustMarkdownFactsBatch(["# ok"], badFacts)).rejects.toBeInstanceOf(RustCoreError);
+
+    const badEnvelope = path.join(scriptDir, "bad-envelope.sh");
+    await writeFile(badEnvelope, '#!/bin/sh\necho \'{"protocol":1,"result":{},"error":{"kind":"io","message":"x"}}\'\n', {
+      mode: 0o755,
+    });
+    await expect(callRustProtocol("__fake", {}, { rustCore: badEnvelope })).rejects.toBeInstanceOf(
+      RustCoreError,
+    );
+
+    const mappedErr = path.join(scriptDir, "mapped-err.sh");
+    await writeFile(
+      mappedErr,
+      '#!/bin/sh\necho \'{"protocol":1,"error":{"kind":"query","message":"bad sql"}}\'\n',
+      { mode: 0o755 },
+    );
+    class CustomError extends Error {}
+    await expect(
+      callRustProtocol("__fake", {}, {
+        rustCore: mappedErr,
+        errors: { query: (message) => new CustomError(message) },
+      }),
+    ).rejects.toThrow(CustomError);
   });
 
-  test("maps all five supported platform/arch pairs to native companion packages", async () => {
-    const { nativePackageNameFor } = await import("../src/index.js");
+  test("maps all five supported platform/arch pairs to native companion packages", () => {
     expect(nativePackageNameFor("linux", "x64")).toBe("@franklinbaldo/okf-parser-native-linux-x64");
     expect(nativePackageNameFor("linux", "arm64")).toBe(
       "@franklinbaldo/okf-parser-native-linux-arm64",

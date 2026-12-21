@@ -5,6 +5,9 @@ import path from "node:path";
 import { expect, test } from "vitest";
 
 import { checkBundle } from "../src/core.js";
+import { ensureTestRustCore } from "./test-env.js";
+
+ensureTestRustCore();
 
 async function write(root: string, relative: string, text: string): Promise<void> {
   const destination = path.join(root, relative);

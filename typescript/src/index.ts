@@ -1,52 +1,55 @@
 export {
   DocumentParseError,
-  ExclusionFileError,
-  ExclusionRules,
   OkfParserError,
   checkBundle,
   compareDiagnostics,
-  conceptId,
   discoverMarkdown,
   graphBundle,
-  hasMarkdownSuffix,
   inventoryBundle,
-  isMarkdownFilename,
   isReservedDocument,
-  iterHeadings,
-  iterMarkdownLinks,
-  looksLikeFrontmatterLink,
+  loadBundle,
   parseDocument,
   parseDocumentContent,
-  resolveLocalTarget,
-  splitOptionalFrontmatter,
+  parseTexts,
+  renderDocuments,
+  validateReadConcurrency,
 } from "./core.js";
 export type {
   Bundle,
   CheckOptions,
   CheckReport,
+  ClassificationReport,
   ConceptRecord,
   Diagnostic,
-  FrontmatterValue,
   DigestRecord,
+  FrontmatterArray,
+  FrontmatterObject,
+  FrontmatterValue,
   GraphReport,
   InventoryOptions,
   InventoryReport,
+  InventoryTypeCount,
+  JsonArray,
+  JsonObject,
   JsonValue,
   LinkRecord,
   LoadOptions,
+  MarkdownFacts,
   ParsedDocument,
+  ParsedTextResult,
+  RenderDocumentInput,
   ReservedRecord,
   Severity,
 } from "./core.js";
+export { runCli } from "./cli.js";
+export type { RunCliOptions } from "./cli.js";
 export {
   GitCommitMessageError,
   formatGitCommitMessage,
   parseGitCommitMessage,
   validateGitCommitMessage,
 } from "./git-commit.js";
-export type { GitCommitMessage } from "./git-commit.js";
-export { loadBundle } from "./engine.js";
-export type { EngineLoadOptions } from "./engine.js";
+export type { GitCommitMessage, GitCommitOptions } from "./git-commit.js";
 export { ingestDocuments } from "./ingestion.js";
 export type {
   DocumentEnvelope,
@@ -55,56 +58,37 @@ export type {
 } from "./ingestion.js";
 export {
   formatMarkdown,
+  formatMarkdownBatch,
   formatPath,
-  protectedBlockSignature,
-  safeFormatMarkdown,
 } from "./formatting.js";
 export type {
   FormatOptions,
   FormatReport,
-  ProtectedAttribute,
-  ProtectedBlockRecord,
+  FormatTextOutcome,
+  SkippedDocument,
 } from "./formatting.js";
+export { mcpServerArgs, spawnMcpServer } from "./mcp.js";
+export type { McpServerOptions } from "./mcp.js";
 export {
-  canClassifyAs,
-  canClassifyValue,
-  classifyLexemes,
-  isIsoDateLexeme,
-  isIsoDateTimeLexeme,
-} from "./lexemes.js";
-export type { LexemeKind } from "./lexemes.js";
-export { createMcpServer } from "./mcp.js";
-export {
+  GraphqlNameCollisionError,
+  ProjectionError,
   SchemaCastError,
   SchemaExportError,
   SchemaNameCollisionError,
-  compileBundleTypeContracts,
+  SchemaReferenceError,
   compileTypeContracts,
-  exportBundleJsonSchema,
+  exportGraphql,
   exportJsonSchema,
   exportZod,
 } from "./schema.js";
 export type {
-  CastKind,
-  ContractNode,
-  DeclaredLogicalType,
-  DeclaredTypesByType,
-  FieldContract,
   JsonSchema,
-  ScalarKind,
+  RefsMode,
   SchemaOptions,
   SchemaReport,
-  TypeContract,
   ZodImport,
   ZodOptions,
 } from "./schema.js";
-export {
-  SPEC_SLUG_PLACEHOLDER,
-  missingTypeSpecs,
-  specRelativePath,
-  typeSlug,
-} from "./type-specs.js";
-export { PROTOCOL_VERSION } from "./version.js";
 export {
   BundleExportError,
   DeclaredSchemaError,
@@ -138,20 +122,17 @@ export {
   nativePackageNameFor,
   packagedRustCore,
   requireRustCore,
-  resolveEngine,
   resolveRustCore,
   runRustProcess,
   rustLoadBundle,
   rustMarkdownFactsBatch,
 } from "./rust-core.js";
 export type {
-  EngineMode,
-  EngineSelection,
   ProcessOutcome,
   ProtocolErrorKind,
-  ResolvedEngine,
   RustProcessSpec,
 } from "./rust-core.js";
+export { PROTOCOL_VERSION } from "./version.js";
 import { PROTOCOL_VERSION } from "./version.js";
 
 export const capabilityManifest = Object.freeze({

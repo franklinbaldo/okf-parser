@@ -5,6 +5,9 @@ import path from "node:path";
 import { expect, test } from "vitest";
 
 import { ingestDocuments } from "../src/index.js";
+import { ensureTestRustCore } from "./test-env.js";
+
+ensureTestRustCore();
 
 test("identity projection emits ordered envelopes without parsing content", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "okf-ingestion-identity-"));
@@ -31,7 +34,9 @@ test("projects frontmatter and Markdown facts without retaining body", async () 
   for await (const envelope of ingestDocuments(root, {
     capabilities: ["frontmatter", "markdown_facts"],
     readConcurrency: 1,
-  })) envelopes.push(envelope);
+  })) {
+    envelopes.push(envelope);
+  }
 
   expect(envelopes[0]).toMatchObject({
     classification: "typed:Note",
@@ -40,7 +45,6 @@ test("projects frontmatter and Markdown facts without retaining body", async () 
   });
   expect(envelopes[0]?.body).toBeUndefined();
 });
-
 
 test("digest capability composes with projection pushdown", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "okf-ingest-digest-"));

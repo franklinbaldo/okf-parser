@@ -595,24 +595,25 @@ jobs:
           grep -qx -- '- item' format-fixture/concept.md
           node "$GITHUB_WORKSPACE/typescript/scripts/smoke-mcp-stdio.mjs" ./node_modules/.bin/okf-parser-ts-mcp
 
-      - name: Verify npm portable fallback without optional package
+      - name: Verify npm fails cleanly without native companion
         shell: bash
         run: |
           set -euo pipefail
           expected_version=$(node -p "require('./typescript/package.json').version")
           parser_tarball="$GITHUB_WORKSPACE/release/npm/franklinbaldo-okf-parser-$expected_version.tgz"
-          consumer="$RUNNER_TEMP/npm-portable-consumer"
+          consumer="$RUNNER_TEMP/npm-no-native-consumer"
           mkdir "$consumer"
           cd "$consumer"
           npm init -y >/dev/null
           npm install --ignore-scripts --omit=optional "$parser_tarball" >/dev/null
           mkdir knowledge
           printf '%s\n' '---' 'type: Node' '---' '# Node' > knowledge/node.md
-          node --input-type=module - <<'JS'
-          import { loadBundle, resolveRustCore } from "@franklinbaldo/okf-parser";
-          if (resolveRustCore({ environment: { PATH: "" } }) !== undefined) throw new Error("portable install unexpectedly found Rust");
-          const bundle = await loadBundle("knowledge", { engine: "native" });
-          if (bundle.markdownCount !== 1) throw new Error("portable fallback failed");
+          node_bin="$(command -v node)"
+          env -u OKF_CORE PATH="" "$node_bin" --input-type=module - <<'JS'
+          import assert from "node:assert/strict";
+          import { RustCoreError, loadBundle, resolveRustCore } from "@franklinbaldo/okf-parser";
+          if (resolveRustCore({ environment: { PATH: "" } }) !== undefined) throw new Error("install without optional package unexpectedly found Rust");
+          await assert.rejects(() => loadBundle("knowledge"), RustCoreError);
           JS
 
       - name: Re-verify exact artifact bytes

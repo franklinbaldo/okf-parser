@@ -126,7 +126,7 @@ describe("Rust-backed DuckDB integration", () => {
     expect(limited.truncated).toBe(true);
     expect(limited.rows).toEqual([["alpha"]]);
 
-    const bundle = await loadBundle(root, { engine: "auto", rustCore });
+    const bundle = await loadBundle(root, { rustCore });
     const links = await sql(
       bundle,
       "SELECT source_id, raw_target, target_id, exists FROM links",

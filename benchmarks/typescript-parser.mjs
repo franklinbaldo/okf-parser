@@ -5,11 +5,11 @@ import { performance } from "node:perf_hooks";
 import { parseArgs } from "node:util";
 
 import {
-  iterHeadings,
-  iterMarkdownLinks,
   discoverMarkdown,
   loadBundle,
-  parseDocumentContent,
+  parseTexts,
+  requireRustCore,
+  rustMarkdownFactsBatch,
 } from "../typescript/dist/index.js";
 
 function documentSource(index, bodyParagraphs) {
@@ -115,24 +115,30 @@ async function writeCorpusBounded(root, documents, concurrency = 32) {
   );
 }
 
-async function measure(size, bodyParagraphs, rounds) {
+async function measure(size, bodyParagraphs, rounds, rustBinary) {
   const documents = Array.from({ length: size }, (_, index) => documentSource(index, bodyParagraphs));
   const bodies = documents.map((source) => splitFrontmatterSource(source)[1]);
+  const parsePayload = documents.map((text) => ({ text, optional: false }));
 
   const splitNs = medianNs(() => documents.map(splitFrontmatterSource), rounds);
-  const parseNs = medianNs(
-    () => documents.map((source, index) => parseDocumentContent(source, `concept-${index}.md`)),
+  const parseNs = await medianAsyncNs(
+    () => parseTexts(parsePayload, { rustCore: rustBinary }),
     rounds,
   );
-  const linksNs = medianNs(() => bodies.map(iterMarkdownLinks), rounds);
-  const headingsNs = medianNs(() => bodies.map(iterHeadings), rounds);
+  const factsNs = await medianAsyncNs(
+    () => rustMarkdownFactsBatch(bodies, rustBinary),
+    rounds,
+  );
 
   const root = await mkdtemp(path.join(tmpdir(), "okf-parser-benchmark-"));
   try {
     await writeFile(path.join(root, "index.md"), "# Benchmark bundle\n", "utf8");
     await writeCorpusBounded(root, documents);
-    const paths = await discoverMarkdown(root);
-    const discoveryNs = await medianAsyncNs(() => discoverMarkdown(root), rounds);
+    const paths = await discoverMarkdown(root, { rustCore: rustBinary });
+    const discoveryNs = await medianAsyncNs(
+      () => discoverMarkdown(root, { rustCore: rustBinary }),
+      rounds,
+    );
     const sequentialReadNs = await medianAsyncNs(async () => {
       for (const filePath of paths) await readFile(filePath);
     }, rounds);
@@ -144,39 +150,23 @@ async function measure(size, bodyParagraphs, rounds) {
       );
       concurrentReadNs[String(concurrency)] = Math.trunc(elapsed / paths.length);
     }
-    const loadNs = await medianAsyncNs(() => loadBundle(root, { engine: "native" }), rounds);
-    if (rustCore !== undefined) {
-      const nativeBundle = await loadBundle(root, { engine: "native" });
-      const rustBundle = await loadBundle(root, { engine: "auto", rustCore });
-      if (JSON.stringify(nativeBundle) !== JSON.stringify(rustBundle)) {
-        throw new Error("native and Rust bundles differ");
-      }
-    }
-    const rustLoadNs = rustCore === undefined
-      ? undefined
-      : await medianAsyncNs(() => loadBundle(root, { engine: "auto", rustCore }), rounds);
-    const result = {
+    const loadNs = await medianAsyncNs(
+      () => loadBundle(root, { rustCore: rustBinary }),
+      rounds,
+    );
+    return {
       documents: size,
       markdown_files: paths.length,
       source_bytes: documents.reduce((total, source) => total + Buffer.byteLength(source), 0),
-      baseline_engine: "native",
       frontmatter_split_ns_per_document: Math.trunc(splitNs / size),
       document_parse_ns_per_document: Math.trunc(parseNs / size),
-      markdown_links_ns_per_document: Math.trunc(linksNs / size),
-      markdown_headings_ns_per_document: Math.trunc(headingsNs / size),
+      markdown_facts_ns_per_document: Math.trunc(factsNs / size),
       filesystem_discovery_ns_per_file: Math.trunc(discoveryNs / paths.length),
       filesystem_sequential_read_ns_per_file: Math.trunc(sequentialReadNs / paths.length),
       filesystem_read_ns_per_file_by_concurrency: concurrentReadNs,
       bundle_load_ns_per_document: Math.trunc(loadNs / size),
       bundle_load_ms: Math.trunc(loadNs / 1_000_000),
     };
-    if (rustLoadNs !== undefined) {
-      result.rust_engine = "rust";
-      result.rust_bundle_load_ns_per_document = Math.trunc(rustLoadNs / size);
-      result.rust_bundle_load_ms = Math.trunc(rustLoadNs / 1_000_000);
-      result.rust_bundle_speedup = loadNs / rustLoadNs;
-    }
-    return result;
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -205,6 +195,7 @@ if (!Number.isSafeInteger(rounds) || rounds < 1) {
   throw new Error("--rounds must be a positive integer");
 }
 const rustCore = values["rust-core"] || undefined;
+const rustBinary = requireRustCore(rustCore === undefined ? {} : { explicit: rustCore });
 const readConcurrencies = values["read-concurrencies"]
   .split(",")
   .filter(Boolean)
@@ -216,14 +207,14 @@ if (
   throw new Error("--read-concurrencies must contain positive integers");
 }
 const results = [];
-for (const size of sizes) results.push(await measure(size, bodyParagraphs, rounds));
+for (const size of sizes) results.push(await measure(size, bodyParagraphs, rounds, rustBinary));
 
 console.log(
   JSON.stringify(
     {
       runtime: "typescript",
       runtime_version: process.version,
-      baseline_engine: "native",
+      native_binary: rustBinary,
       rounds,
       body_paragraphs: bodyParagraphs,
       read_concurrencies: readConcurrencies,

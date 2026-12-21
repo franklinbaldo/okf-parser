@@ -5,6 +5,14 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import type { Bundle, Diagnostic, MarkdownFacts } from "./core.js";
+import {
+  expectArray,
+  expectBoolean,
+  expectNonNegativeInt,
+  expectNullableString,
+  expectObject,
+  expectString,
+} from "./wire.js";
 
 export const NATIVE_PROTOCOL_VERSION = 1 as const;
 
@@ -36,17 +44,6 @@ const PROTOCOL_ERROR_KINDS: ReadonlySet<string> = new Set<ProtocolErrorKind>([
   "projection",
   "schema_export",
 ]);
-
-export type EngineMode = "auto" | "native";
-
-export type EngineSelection =
-  | { readonly kind: "native" }
-  | { readonly kind: "auto"; readonly rustBinary?: string }
-  | { readonly kind: "rust"; readonly rustBinary?: string };
-
-export type ResolvedEngine =
-  | { readonly kind: "native" }
-  | { readonly kind: "rust"; readonly executable: string };
 
 export interface RustProcessSpec {
   readonly executable: string;
@@ -144,59 +141,31 @@ function findAmbientRustBinary(environment: NodeJS.ProcessEnv): string | undefin
   return pathRustCore(environment);
 }
 
-export function engineSelectionFromOptions(
-  options: {
-    readonly engine?: EngineMode;
-    readonly explicit?: string;
-  } = {},
-): EngineSelection {
-  const engine = options.engine ?? "auto";
-  if (engine === "native") return { kind: "native" };
-  if (engine !== "auto") throw new TypeError(`unsupported OKF engine mode: ${String(engine)}`);
-  return options.explicit === undefined
-    ? { kind: "auto" }
-    : { kind: "auto", rustBinary: options.explicit };
-}
-
-export function resolveEngine(
-  selection: EngineSelection,
-  environment: NodeJS.ProcessEnv = process.env,
-): ResolvedEngine {
-  switch (selection.kind) {
-    case "native":
-      return { kind: "native" };
-    case "auto": {
-      if (selection.rustBinary !== undefined) {
-        return { kind: "rust", executable: resolveExplicitBinary(selection.rustBinary) };
-      }
-      const ambient = findAmbientRustBinary(environment);
-      return ambient === undefined ? { kind: "native" } : { kind: "rust", executable: ambient };
-    }
-    case "rust": {
-      if (selection.rustBinary !== undefined) {
-        return { kind: "rust", executable: resolveExplicitBinary(selection.rustBinary) };
-      }
-      const ambient = findAmbientRustBinary(environment);
-      if (ambient === undefined) {
-        throw new RustCoreError("Rust core executable not found");
-      }
-      return { kind: "rust", executable: ambient };
-    }
-  }
-}
-
 export function resolveRustCore(
   options: {
-    readonly engine?: EngineMode;
     readonly explicit?: string;
     readonly environment?: NodeJS.ProcessEnv;
   } = {},
 ): string | undefined {
-  const resolved = resolveEngine(
-    engineSelectionFromOptions(options),
-    options.environment ?? process.env,
-  );
-  return resolved.kind === "rust" ? resolved.executable : undefined;
+  if (options.explicit !== undefined) {
+    return resolveExplicitBinary(options.explicit);
+  }
+  return findAmbientRustBinary(options.environment ?? process.env);
+}
+
+export function requireRustCore(
+  options: {
+    readonly explicit?: string;
+    readonly environment?: NodeJS.ProcessEnv;
+  } = {},
+): string {
+  const executable = resolveRustCore(options);
+  if (executable === undefined) {
+    throw new RustCoreError(
+      "Rust core executable (okf-core) not found; install the platform @franklinbaldo/okf-parser-native-* package or set OKF_CORE",
+    );
+  }
+  return executable;
 }
 
 export async function runRustProcess(spec: RustProcessSpec): Promise<ProcessOutcome> {
@@ -351,52 +320,10 @@ function unwrapProcessStdout(
   }
 }
 
-function expectObject(value: unknown, label: string): Readonly<Record<string, unknown>> {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error(`${label} must be an object`);
-  }
-  return value as Readonly<Record<string, unknown>>;
-}
-
-function expectArray(value: unknown, label: string): readonly unknown[] {
-  if (!Array.isArray(value)) {
-    throw new Error(`${label} must be an array`);
-  }
-  return value;
-}
-
-function expectString(value: unknown, label: string): string {
-  if (typeof value !== "string") {
-    throw new Error(`${label} must be a string`);
-  }
-  return value;
-}
-
-function expectNullableString(value: unknown, label: string): string | null {
-  if (value !== null && typeof value !== "string") {
-    throw new Error(`${label} must be a string or null`);
-  }
-  return value;
-}
-
-function expectBoolean(value: unknown, label: string): boolean {
-  if (typeof value !== "boolean") {
-    throw new Error(`${label} must be a boolean`);
-  }
-  return value;
-}
-
-function expectNonNegativeInt(value: unknown, label: string): number {
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
-    throw new Error(`${label} must be a non-negative integer`);
-  }
-  return value;
-}
-
 function validateBundleResponse(payload: unknown): Bundle {
   const value = expectObject(payload, "response");
-  if ("protocol" in value && value.protocol !== 1) {
-    throw new Error("protocol must be 1");
+  if ("protocol" in value && value.protocol !== NATIVE_PROTOCOL_VERSION) {
+    throw new Error(`protocol must be ${NATIVE_PROTOCOL_VERSION}`);
   }
   const root = expectString(value.root, "root");
   const markdownCount = expectNonNegativeInt(value.markdown_count, "markdown_count");
@@ -550,23 +477,6 @@ export async function rustMarkdownFactsBatch(
   }
 }
 
-export function requireRustCore(
-  options: {
-    readonly explicit?: string;
-    readonly environment?: NodeJS.ProcessEnv;
-  } = {},
-): string {
-  const selection: EngineSelection =
-    options.explicit === undefined
-      ? { kind: "rust" }
-      : { kind: "rust", rustBinary: options.explicit };
-  const resolved = resolveEngine(selection, options.environment ?? process.env);
-  if (resolved.kind !== "rust") {
-    throw new RustCoreError("Rust core executable not found");
-  }
-  return resolved.executable;
-}
-
 export async function callRustProtocol(
   command: string,
   request: unknown,
@@ -625,7 +535,11 @@ export async function callRustProtocol(
     try {
       errorObj = expectObject(envelope.error, "error");
       const errorKeys = Object.keys(errorObj);
-      if (errorKeys.length !== 2 || !Object.hasOwn(errorObj, "kind") || !Object.hasOwn(errorObj, "message")) {
+      if (
+        errorKeys.length !== 2 ||
+        !Object.hasOwn(errorObj, "kind") ||
+        !Object.hasOwn(errorObj, "message")
+      ) {
         throw new Error("error must contain exactly kind and message");
       }
       kind = expectString(errorObj.kind, "error.kind");

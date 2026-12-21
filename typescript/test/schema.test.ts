@@ -6,11 +6,16 @@ import { expect, test } from "vitest";
 
 import {
   SchemaCastError,
+  SchemaExportError,
   SchemaNameCollisionError,
   compileTypeContracts,
+  exportGraphql,
   exportJsonSchema,
   exportZod,
 } from "../src/index.js";
+import { ensureTestRustCore } from "./test-env.js";
+
+ensureTestRustCore();
 
 async function writeConcept(root: string, name: string, frontmatter: string): Promise<void> {
   await writeFile(path.join(root, name), `---\n${frontmatter}---\nBody\n`);
@@ -63,132 +68,21 @@ test("preserves Unicode names and rejects normalized collisions", async () => {
   await expect(exportJsonSchema(collision)).rejects.toBeInstanceOf(SchemaNameCollisionError);
 });
 
-test("exposes one deeply immutable deterministic TypeContract per authored type", async () => {
+test("returns contracts, GraphQL SDL, and maps Rust schema error kinds", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "okf-contract-ts-"));
-  await writeConcept(root, "one.md", "type: Note\nrank: 1\nvalues: [1, 2]\n");
-  await writeConcept(root, "two.md", "type: Note\nvalues: [3]\n");
+  await writeConcept(root, "one.md", "type: Note\nrank: 1\n");
 
   const contracts = await compileTypeContracts(root, { inferTypes: true });
-  const contract = contracts[0];
-  const rank = contract?.root.fields.find((field) => field.name === "rank");
-  const values = contract?.root.fields.find((field) => field.name === "values");
-
-  expect(Object.isFrozen(contracts)).toBe(true);
-  expect(Object.isFrozen(contract)).toBe(true);
-  expect(Object.isFrozen(contract?.root)).toBe(true);
-  expect(Object.isFrozen(contract?.root.fields)).toBe(true);
-  expect(Object.isFrozen(rank)).toBe(true);
-  expect(Object.isFrozen(rank?.value)).toBe(true);
-  expect(Object.isFrozen(values)).toBe(true);
-  expect(Object.isFrozen(values?.value)).toBe(true);
-  if (values?.value.kind === "list") expect(Object.isFrozen(values.value.item)).toBe(true);
-
   expect(contracts).toHaveLength(1);
-  expect(contract?.conceptType).toBe("Note");
-  expect(contract?.modelName).toBe("NoteConcept");
-  expect(contract?.root.fields).toEqual(expect.arrayContaining([
-    expect.objectContaining({ name: "type", required: true, nullable: false }),
-    expect.objectContaining({ name: "rank", required: false, nullable: false }),
-  ]));
-});
+  expect(contracts[0]).toMatchObject({ concept_type: "Note" });
 
-test("preserves declared DuckDB identity in TypeContract, JSON Schema, and Zod", async () => {
-  const root = await mkdtemp(path.join(tmpdir(), "okf-declared-contract-ts-"));
-  await writeConcept(root, "one.md", "type: Registro\nvalor: '12.34'\nsequencia: '9007199254740993'\n");
-  const declaredTypesByType = {
-    Registro: {
-      valor: { sql: "DECIMAL(18,4)", family: "decimal", precision: 18, scale: 4 },
-      sequencia: { sql: "BIGINT", family: "integer", isJsSafeInteger: false },
-      criado_em: { sql: "TIMESTAMP", family: "timestamp" },
-    },
-  } as const;
-
-  const contracts = await compileTypeContracts(root, { declaredTypesByType });
-  const fields = contracts[0]?.root.fields ?? [];
-  const valor = fields.find((field) => field.name === "valor")?.value;
-  const criadoEm = fields.find((field) => field.name === "criado_em")?.value;
-  expect(valor).toMatchObject({
-    declaredType: { sql: "DECIMAL(18,4)", family: "decimal" },
-  });
-  expect(Object.isFrozen(valor)).toBe(true);
-  if (valor?.kind === "scalar") expect(Object.isFrozen(valor.declaredType)).toBe(true);
-  expect(criadoEm).toMatchObject({
-    kind: "scalar",
-    scalar: "datetime",
-    declaredType: { sql: "TIMESTAMP", family: "timestamp" },
-  });
-  expect(fields.find((field) => field.name === "criado_em")?.required).toBe(false);
-
-  const schema = await exportJsonSchema(root, { declaredTypesByType });
-  const properties = (schema.schemas.Registro as { properties: Record<string, Record<string, unknown>> }).properties;
-  expect(properties.valor).toMatchObject({ type: "number", multipleOf: 0.0001, "x-okf-duckdb-type": "DECIMAL(18,4)" });
-  expect(properties.criado_em).toMatchObject({ type: "string", "x-okf-temporal-kind": "timestamp-without-time-zone" });
-
-  const zod = await exportZod(root, { declaredTypesByType });
-  expect(zod).toContain('"valor": z.string()');
-  expect(zod).toContain('"sequencia": z.union([z.number().int(), z.bigint()])');
-});
-
-test("nested objects do not inherit root type/title/description and null-only fields do not mark usedCasts", async () => {
-  const root = await mkdtemp(path.join(tmpdir(), "okf-schema-nested-null-ts-"));
-  await writeConcept(root, "one.md", "type: Item\nmeta:\n  type: inner\nempty_field: null\n");
-
-  const report = await exportJsonSchema(root);
-  const metaSchema = (
-    report.schemas.Item as {
-      properties: { meta: { properties: Record<string, Record<string, unknown>> } };
-    }
-  ).properties.meta;
-  expect(metaSchema.properties.type).toEqual({ type: "string", title: "Type" });
-  expect(metaSchema.properties.title).toBeUndefined();
-  expect(metaSchema.properties.description).toBeUndefined();
+  const sdl = await exportGraphql(root, { inferTypes: true });
+  expect(sdl).toContain("type ");
 
   await expect(
-    exportJsonSchema(root, { casts: ["empty_field=integer"] }),
+    exportJsonSchema(root, { casts: ["invalid-cast-spec"] }),
   ).rejects.toBeInstanceOf(SchemaCastError);
   await expect(
-    exportJsonSchema(root, { casts: ["title=integer"] }),
-  ).rejects.toBeInstanceOf(SchemaCastError);
-});
-
-test("validates zodImport, folds declared columns case-insensitively, and propagates nested list nullability", async () => {
-  const root = await mkdtemp(path.join(tmpdir(), "okf-schema-wave5-"));
-  await writeConcept(root, "one.md", "type: Item\nvalor: '1.5'\nmatrix: [[1, null]]\n");
-  const declaredTypesByType = {
-    Item: {
-      Valor: { sql: "DECIMAL(10,2)", family: "decimal", precision: 10, scale: 2 },
-      matrix: {
-        sql: "INTEGER[][]",
-        family: "list",
-        element: {
-          sql: "INTEGER[]",
-          family: "list",
-          element: { sql: "INTEGER", family: "integer", isJsSafeInteger: true },
-        },
-      },
-    },
-  } as const;
-
-  const contracts = await compileTypeContracts(root, { declaredTypesByType });
-  const fields = contracts[0]?.root.fields ?? [];
-  expect(fields.filter((field) => field.name.toLowerCase() === "valor")).toHaveLength(1);
-  expect(fields.find((field) => field.name === "Valor")?.required).toBe(true);
-  const matrix = fields.find((field) => field.name === "matrix")?.value;
-  expect(matrix).toMatchObject({
-    kind: "list",
-    item: { kind: "list", itemNullable: true },
-  });
-
-  await expect(exportZod(root, { zodImport: "invalid" as never })).rejects.toMatchObject({
-    code: "OKF_SCHEMA_OPTIONS",
-  });
-  await expect(
-    compileTypeContracts(root, {
-      declaredTypesByType: {
-        Item: {
-          bad: { sql: "DECIMAL(2,4)", family: "decimal", precision: 2, scale: 4 },
-        },
-      },
-    }),
-  ).rejects.toMatchObject({ code: "OKF_SCHEMA_TYPE" });
+    exportGraphql(root, { refs: "embed" }),
+  ).rejects.toBeInstanceOf(SchemaExportError);
 });

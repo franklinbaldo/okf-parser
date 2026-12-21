@@ -1,138 +1,132 @@
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import readline from "node:readline";
 
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { afterEach, expect, test } from "vitest";
+import { expect, test } from "vitest";
 
-import { createMcpServer } from "../src/mcp.js";
-import { PROTOCOL_VERSION } from "../src/version.js";
+import { mcpServerArgs, spawnMcpServer } from "../src/mcp.js";
+import { ensureTestRustCore } from "./test-env.js";
 
-const openConnections: Array<{ close(): Promise<void> }> = [];
+const rustCore = ensureTestRustCore();
 
-afterEach(async () => {
-  await Promise.all(openConnections.splice(0).map((connection) => connection.close()));
-});
-
-async function connectedClient(): Promise<Client> {
-  const server = createMcpServer();
-  const client = new Client({ name: "okf-parser-test", version: PROTOCOL_VERSION });
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
-  openConnections.push(client, server);
-  return client;
+interface JsonRpcResponse {
+  readonly id?: number;
+  readonly result?: Record<string, unknown>;
+  readonly error?: Record<string, unknown>;
 }
 
-async function bundle(): Promise<string> {
-  const root = await mkdtemp(path.join(tmpdir(), "okf-parser-mcp-"));
-  await writeFile(
-    path.join(root, "sample.md"),
-    "---\ntype: Reference\ntitle: Sample\ncount: 0012\n---\n# Sample\n",
-  );
-  return root;
+async function talkToMcp(
+  options: { readonly allowWrite?: boolean },
+  callback: (send: (method: string, params: unknown) => Promise<JsonRpcResponse>) => Promise<void>,
+): Promise<void> {
+  const child = spawnMcpServer({ ...options, rustCore, stdio: "pipe" });
+  const lines = readline.createInterface({ input: child.stdout! });
+  const pending = new Map<number, (msg: JsonRpcResponse) => void>();
+  let nextId = 1;
+
+  lines.on("line", (line) => {
+    if (line.trim() === "") return;
+    const message = JSON.parse(line) as JsonRpcResponse;
+    if (message.id !== undefined) {
+      const resolve = pending.get(message.id);
+      if (resolve !== undefined) {
+        pending.delete(message.id);
+        resolve(message);
+      }
+    }
+  });
+
+  const send = (method: string, params: unknown): Promise<JsonRpcResponse> =>
+    new Promise((resolve) => {
+      const id = nextId++;
+      pending.set(id, resolve);
+      child.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    });
+
+  try {
+    const init = await send("initialize", {
+      protocolVersion: "2025-03-26",
+      capabilities: {},
+      clientInfo: { name: "vitest-mcp", version: "0.49.0" },
+    });
+    expect(init.result).toBeDefined();
+    child.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+    await callback(send);
+    child.stdin!.end();
+    await new Promise<void>((resolve) => child.once("close", () => resolve()));
+  } finally {
+    lines.close();
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+    }
+  }
 }
 
-test("discovers the stable read-only tools", async () => {
-  const client = await connectedClient();
-
-  const result = await client.listTools();
-
-  expect(result.tools.map((tool) => tool.name)).toEqual(["check", "inventory", "graph", "schema"]);
-});
-
-test("returns structured validation and schema results", async () => {
-  const client = await connectedClient();
-  const root = await bundle();
-
-  const check = await client.callTool({
-    name: "check",
-    arguments: { path: root, classify: true },
-  });
-  expect(check.isError).not.toBe(true);
-  expect(check.structuredContent).toMatchObject({
-    conformant: true,
-    concept_count: 1,
-    classification: {
-      concepts: ["sample.md"],
-      reserved: [],
-      ignored: [],
-      invalid_or_untyped: [],
-    },
-  });
-
-  const inventory = await client.callTool({
-    name: "inventory",
-    arguments: { path: root, digests: true },
-  });
-  expect(inventory.structuredContent).toMatchObject({
-    digests: [
-      {
-        concept_id: "sample",
-        path: "sample.md",
-        source_digest: expect.stringMatching(/^sha256:/u),
-        parsed_digest: expect.stringMatching(/^okf-parsed-v1-jcs-sha256:/u),
-      },
-    ],
-  });
-
-  const schema = await client.callTool({
-    name: "schema",
-    arguments: { path: root, infer_types: true },
-  });
-  expect(schema.structuredContent).toMatchObject({
-    total_types: 1,
-    inferred_types: true,
-  });
-});
-
-test("reports domain failures as tool errors without closing the session", async () => {
-  const client = await connectedClient();
-  const missingPath = "/path/that/does/not/exist";
-
-  const failed = await client.callTool({
-    name: "check",
-    arguments: { path: missingPath },
-  });
-  expect(failed.isError).toBe(true);
-  expect(failed.content).toEqual([
-    expect.objectContaining({ type: "text", text: expect.stringContaining(missingPath) }),
+test("mcpServerArgs builds serve flags deterministically", () => {
+  expect(mcpServerArgs()).toEqual(["serve"]);
+  expect(
+    mcpServerArgs({
+      allowWrite: true,
+      transport: "http",
+      host: "127.0.0.1",
+      port: 8080,
+      allowedHosts: ["localhost", "example.com"],
+    }),
+  ).toEqual([
+    "serve",
+    "--allow-write",
+    "--transport",
+    "http",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "8080",
+    "--allowed-host",
+    "localhost",
+    "--allowed-host",
+    "example.com",
   ]);
-
-  await expect(client.listTools()).resolves.toHaveProperty("tools");
 });
 
-test("rejects coupled MCP parameters like normative_spec without require_spec and zod_import with json format", async () => {
-  const client = await connectedClient();
-  const root = await bundle();
+test("spawnMcpServer launches okf-core serve with 10 read-only tools and handles check", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "okf-mcp-ts-"));
+  try {
+    await writeFile(path.join(root, "note.md"), "---\ntype: Note\n---\n# Note\n", "utf8");
+    await talkToMcp({}, async (send) => {
+      const list = await send("tools/list", {});
+      const names = ((list.result?.tools as readonly { readonly name: string }[]) ?? [])
+        .map((tool) => tool.name)
+        .sort();
+      expect(names).toEqual([
+        "apply_preview",
+        "check",
+        "format_check",
+        "graph",
+        "import_preview",
+        "init_preview",
+        "inventory",
+        "schema",
+        "search",
+        "sql",
+      ]);
 
-  const badCheck = await client.callTool({
-    name: "check",
-    arguments: { path: root, normative_spec: true },
-  });
-  expect(badCheck.isError).toBe(true);
+      const check = await send("tools/call", { name: "check", arguments: { path: root } });
+      expect(check.result?.isError).not.toBe(true);
+      expect(check.result?.structuredContent).toMatchObject({
+        conformant: true,
+        concept_count: 1,
+      });
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
-  const badSchemaAstro = await client.callTool({
-    name: "schema",
-    arguments: { path: root, format: "json", zod_import: "astro" },
+test("spawnMcpServer exposes 15 tools when allowWrite is true", async () => {
+  await talkToMcp({ allowWrite: true }, async (send) => {
+    const list = await send("tools/list", {});
+    const tools = (list.result?.tools as readonly { readonly name: string }[]) ?? [];
+    expect(tools).toHaveLength(15);
   });
-  expect(badSchemaAstro.isError).toBe(true);
-
-  const badSchemaZod = await client.callTool({
-    name: "schema",
-    arguments: { path: root, format: "json", zod_import: "zod" },
-  });
-  expect(badSchemaZod.isError).toBe(true);
-
-  const blankPath = await client.callTool({
-    name: "check",
-    arguments: { path: "   " },
-  });
-  expect(blankPath.isError).toBe(true);
-
-  const blankSpec = await client.callTool({
-    name: "check",
-    arguments: { path: root, require_spec: "   " },
-  });
-  expect(blankSpec.isError).toBe(true);
 });

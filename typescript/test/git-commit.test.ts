@@ -10,6 +10,9 @@ import {
   parseGitCommitMessage,
   validateGitCommitMessage,
 } from "../src/git-commit.js";
+import { ensureTestRustCore } from "./test-env.js";
+
+ensureTestRustCore();
 
 interface ValidCase {
   readonly name: string;
@@ -43,9 +46,9 @@ async function vectors(): Promise<{
 }
 
 describe("Git commit message conformance", () => {
-  test("matches shared valid vectors", async () => {
+  test("matches shared valid vectors via Rust", async () => {
     for (const item of (await vectors()).valid) {
-      const parsed = parseGitCommitMessage(item.source);
+      const parsed = await parseGitCommitMessage(item.source);
       expect(parsed.subject).toBe(item.subject);
       expect(parsed.authoredMetadata).toEqual(item.authored_metadata);
       expect(parsed.effectiveFrontmatter).toEqual(item.effective_frontmatter);
@@ -54,19 +57,19 @@ describe("Git commit message conformance", () => {
       expect(parsed.sourceDigest).toBe(item.source_digest);
       expect(parsed.parsedDigest).toBe(item.parsed_digest);
 
-      const formatted = formatGitCommitMessage(parsed);
+      const formatted = await formatGitCommitMessage(parsed);
       expect(formatted).toBe(item.formatted);
-      const reparsed = parseGitCommitMessage(formatted);
-      expect(formatGitCommitMessage(reparsed)).toBe(formatted);
+      const reparsed = await parseGitCommitMessage(formatted);
+      expect(await formatGitCommitMessage(reparsed)).toBe(formatted);
       expect(reparsed.effectiveFrontmatter).toEqual(parsed.effectiveFrontmatter);
       expect(reparsed.body).toBe(parsed.body);
     }
   });
 
-  test("matches shared invalid vectors", async () => {
+  test("matches shared invalid vectors via Rust", async () => {
     for (const item of (await vectors()).invalid) {
       try {
-        parseGitCommitMessage(item.source);
+        await parseGitCommitMessage(item.source);
         throw new Error(`expected ${item.name} to fail`);
       } catch (error) {
         expect(error).toBeInstanceOf(GitCommitMessageError);
@@ -75,18 +78,18 @@ describe("Git commit message conformance", () => {
     }
   });
 
-  test("policy can require envelopes without changing legacy parsing", () => {
+  test("policy can require envelopes without changing legacy parsing", async () => {
     const source = "Legacy commit\n\nStill readable.";
-    expect(parseGitCommitMessage(source).hasEnvelope).toBe(false);
-    expect(() => validateGitCommitMessage(source, { requireEnvelope: true })).toThrow(
+    expect((await parseGitCommitMessage(source)).hasEnvelope).toBe(false);
+    await expect(validateGitCommitMessage(source, { requireEnvelope: true })).rejects.toThrow(
       /requires an OKF commit envelope/u,
     );
   });
 
-  test("effective title and default type participate in parsed digest", () => {
-    const first = parseGitCommitMessage("First subject\n\nSame body");
-    const second = parseGitCommitMessage("Second subject\n\nSame body");
-    const typed = parseGitCommitMessage(
+  test("effective title and default type participate in parsed digest", async () => {
+    const first = await parseGitCommitMessage("First subject\n\nSame body");
+    const second = await parseGitCommitMessage("Second subject\n\nSame body");
+    const typed = await parseGitCommitMessage(
       "First subject\n\n--- okf\ntype: Change\n---\n\nSame body",
     );
 
@@ -94,72 +97,59 @@ describe("Git commit message conformance", () => {
     expect(first.parsedDigest).not.toBe(typed.parsedDigest);
   });
 
-  test("reports accurate 1-based line numbers without blank separator and rejects contradictory authoredMetadata", () => {
-    try {
-      parseGitCommitMessage("Subject\n--- okf\ntype: Change\n---\nBody");
-      throw new Error("expected GIT_MESSAGE_BODY_SEPARATOR");
-    } catch (error) {
-      expect(error).toBeInstanceOf(GitCommitMessageError);
-      expect((error as GitCommitMessageError).code).toBe("GIT_MESSAGE_BODY_SEPARATOR");
-      expect((error as GitCommitMessageError).line).toBe(5);
-    }
+  test("reports accurate 1-based line numbers and rejects contradictory authoredMetadata", async () => {
+    await expect(
+      parseGitCommitMessage("Subject\n--- okf\ntype: Change\n---\nBody"),
+    ).rejects.toMatchObject({ code: "GIT_MESSAGE_BODY_SEPARATOR", line: 5 });
 
-    try {
-      parseGitCommitMessage("Subject\n--- okf\ntype: Change\n");
-      throw new Error("expected GIT_MESSAGE_UNTERMINATED_ENVELOPE");
-    } catch (error) {
-      expect(error).toBeInstanceOf(GitCommitMessageError);
-      expect((error as GitCommitMessageError).code).toBe("GIT_MESSAGE_UNTERMINATED_ENVELOPE");
-      expect((error as GitCommitMessageError).line).toBe(2);
-    }
+    await expect(
+      parseGitCommitMessage("Subject\n--- okf\ntype: Change\n"),
+    ).rejects.toMatchObject({ code: "GIT_MESSAGE_UNTERMINATED_ENVELOPE", line: 2 });
 
-    try {
-      parseGitCommitMessage("Subject\n--- okf\ntitle: Override\n---");
-      throw new Error("expected GIT_MESSAGE_RESERVED_KEY");
-    } catch (error) {
-      expect(error).toBeInstanceOf(GitCommitMessageError);
-      expect((error as GitCommitMessageError).code).toBe("GIT_MESSAGE_RESERVED_KEY");
-      expect((error as GitCommitMessageError).line).toBe(2);
-    }
+    await expect(
+      parseGitCommitMessage("Subject\n--- okf\ntitle: Override\n---"),
+    ).rejects.toMatchObject({ code: "GIT_MESSAGE_RESERVED_KEY", line: 2 });
 
-    const base = parseGitCommitMessage("Plain subject\n\nBody");
-    expect(() =>
+    const base = await parseGitCommitMessage("Plain subject\n\nBody");
+    await expect(
       formatGitCommitMessage({
         ...base,
         hasEnvelope: false,
         authoredMetadata: { tag: "unexpected" },
       }),
-    ).toThrow(GitCommitMessageError);
+    ).rejects.toBeInstanceOf(GitCommitMessageError);
   });
 
-  test("parses block scalars containing '--- ' and validates formatGitCommitMessage invariants", () => {
-    const parsed = parseGitCommitMessage(
+  test("parses block scalars containing '--- ' and validates formatGitCommitMessage invariants", async () => {
+    const parsed = await parseGitCommitMessage(
       "Subject\n\n--- okf\ntype: Change\nnote: |\n  before\n  --- \n  after\n---\n\nBody",
     );
     expect(parsed.authoredMetadata.note).toBe("before\n--- \nafter\n");
 
-    const base = parseGitCommitMessage("Plain subject\n\nBody");
-    expect(() => formatGitCommitMessage({ ...base, subject: "   " })).toThrow(GitCommitMessageError);
-    expect(() => formatGitCommitMessage({ ...base, subject: "Line 1\nLine 2" })).toThrow(
+    const base = await parseGitCommitMessage("Plain subject\n\nBody");
+    await expect(formatGitCommitMessage({ ...base, subject: "   " })).rejects.toBeInstanceOf(
       GitCommitMessageError,
     );
-    expect(() =>
+    await expect(
+      formatGitCommitMessage({ ...base, subject: "Line 1\nLine 2" }),
+    ).rejects.toBeInstanceOf(GitCommitMessageError);
+    await expect(
       formatGitCommitMessage({ ...base, hasEnvelope: false, body: "--- okf\ntype: Change\n---" }),
-    ).toThrow(GitCommitMessageError);
-    expect(() =>
+    ).rejects.toBeInstanceOf(GitCommitMessageError);
+    await expect(
       formatGitCommitMessage({
         ...base,
         hasEnvelope: true,
         authoredMetadata: { title: "Override" },
       }),
-    ).toThrow(GitCommitMessageError);
-    expect(() =>
+    ).rejects.toBeInstanceOf(GitCommitMessageError);
+    await expect(
       formatGitCommitMessage({
         ...base,
         hasEnvelope: true,
         authoredMetadata: { type: "Change" },
         body: "text\n--- okf\ntype: Other\n---",
       }),
-    ).toThrow(GitCommitMessageError);
+    ).rejects.toBeInstanceOf(GitCommitMessageError);
   });
 });

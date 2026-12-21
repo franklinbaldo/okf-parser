@@ -1,47 +1,30 @@
+import { execFile } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+
 import { expect, test } from "vitest";
 
-import { parseCliCommand } from "../src/cli.js";
-import { OkfParserError } from "../src/index.js";
+import { runCli } from "../src/cli.js";
+import { ensureTestRustCore } from "./test-env.js";
 
-test("parses command-specific discriminated CliCommand options", () => {
-  expect(parseCliCommand(["--help"])).toEqual({ kind: "help" });
-  expect(
-    parseCliCommand(["check", "./bundle", "--require-spec", ".okf/specs/{slug}.md", "--normative-spec", "--classify"]),
-  ).toEqual({
-    kind: "check",
-    root: "./bundle",
-    exclude: [],
-    requireSpec: ".okf/specs/{slug}.md",
-    normativeSpec: true,
-    classify: true,
-  });
-  expect(
-    parseCliCommand(["schema", "./bundle", "--format", "zod", "--zod-import", "astro", "--infer-types"]),
-  ).toEqual({
-    kind: "schema",
-    root: "./bundle",
-    exclude: [],
-    inferTypes: true,
-    casts: [],
-    target: { format: "zod", zodImport: "astro" },
-  });
-  expect(parseCliCommand(["format", "./bundle", "--write"])).toEqual({
-    kind: "format",
-    root: "./bundle",
-    exclude: [],
-    write: true,
-  });
-});
+const rustCore = ensureTestRustCore();
+const execFileAsync = promisify(execFile);
 
-test("rejects mismatched or invalid coupled CLI flags", () => {
-  expect(() => parseCliCommand(["check", "./bundle", "--normative-spec"])).toThrow(OkfParserError);
-  expect(() => parseCliCommand(["schema", "./bundle", "--format", "json", "--zod-import", "astro"])).toThrow(
-    OkfParserError,
-  );
-  expect(() => parseCliCommand(["graph", "./bundle", "--write"])).toThrow(OkfParserError);
-  expect(() => parseCliCommand(["check", "./bundle", "--nope"])).toThrow(OkfParserError);
-  expect(() => parseCliCommand(["check", "   "])).toThrow(OkfParserError);
-  expect(() => parseCliCommand(["check", "./bundle", "--require-spec", "   "])).toThrow(
-    OkfParserError,
-  );
+test("runCli forwards help and check exit codes to okf-core", async () => {
+  expect(await runCli(["--help"], { rustCore })).toBe(0);
+
+  const root = await mkdtemp(path.join(tmpdir(), "okf-cli-test-"));
+  try {
+    await writeFile(path.join(root, "valid.md"), "---\ntype: Note\n---\n# Valid\n", "utf8");
+    const valid = await execFileAsync(rustCore, ["check", root]);
+    expect(JSON.parse(valid.stdout)).toMatchObject({ conformant: true, concept_count: 1 });
+    expect(await runCli(["check", root], { rustCore })).toBe(0);
+
+    await writeFile(path.join(root, "invalid.md"), "# Missing frontmatter\n", "utf8");
+    expect(await runCli(["check", root], { rustCore })).toBe(1);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
