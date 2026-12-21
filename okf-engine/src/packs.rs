@@ -354,6 +354,84 @@ fn canonical_or_self(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+enum PlannedFile<'a> {
+    Unchanged(&'a str),
+    Collision(&'a str),
+    Create {
+        relative: &'a str,
+        target: PathBuf,
+        content: &'a [u8],
+    },
+}
+
+struct CreatedFiles(Vec<PathBuf>);
+
+impl CreatedFiles {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn push(&mut self, path: PathBuf) {
+        self.0.push(path);
+    }
+
+    fn disarm(mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for CreatedFiles {
+    fn drop(&mut self) {
+        for path in self.0.drain(..) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+enum InstallOutcome {
+    DryRun {
+        planned: Vec<String>,
+        unchanged: Vec<String>,
+    },
+    Blocked {
+        planned: Vec<String>,
+        unchanged: Vec<String>,
+        collisions: Vec<String>,
+    },
+    Written {
+        planned: Vec<String>,
+        unchanged: Vec<String>,
+        written: Vec<String>,
+    },
+}
+
+impl InstallOutcome {
+    fn into_report<'a>(self, pack: &'a Pack, destination: &Path, write: bool) -> InstallReport<'a> {
+        let (planned, unchanged, collisions, written) = match self {
+            Self::DryRun { planned, unchanged } => (planned, unchanged, Vec::new(), Vec::new()),
+            Self::Blocked {
+                planned,
+                unchanged,
+                collisions,
+            } => (planned, unchanged, collisions, Vec::new()),
+            Self::Written {
+                planned,
+                unchanged,
+                written,
+            } => (planned, unchanged, Vec::new(), written),
+        };
+        InstallReport {
+            pack: pack.summary(),
+            destination: destination.display().to_string(),
+            write,
+            planned,
+            unchanged,
+            collisions,
+            written,
+        }
+    }
+}
+
 /// Preview, and with `write` perform, copying a pack into `destination`.
 ///
 /// Files already identical are left alone; any other existing file is a
@@ -369,67 +447,82 @@ pub fn install<'a>(
             path: destination.to_path_buf(),
         });
     }
+    let mut plan = Vec::with_capacity(pack.files.len());
+    for file in &pack.files {
+        let target = safe_target(destination, &file.path)?;
+        let entry = match fs::symlink_metadata(&target) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => PlannedFile::Create {
+                relative: &file.path,
+                target,
+                content: file.content.as_bytes(),
+            },
+            Err(error) => return Err(error.into()),
+            Ok(metadata) if !metadata.is_file() => PlannedFile::Collision(&file.path),
+            Ok(_) => match fs::read(&target) {
+                Ok(existing) if existing == file.content.as_bytes() => {
+                    PlannedFile::Unchanged(&file.path)
+                }
+                Ok(_) => PlannedFile::Collision(&file.path),
+                Err(error) => return Err(error.into()),
+            },
+        };
+        plan.push(entry);
+    }
+
     let mut planned = Vec::new();
     let mut unchanged = Vec::new();
     let mut collisions = Vec::new();
-    let mut targets = Vec::new();
-    for file in &pack.files {
-        let target = safe_target(destination, &file.path)?;
-        match fs::symlink_metadata(&target) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                planned.push(file.path.clone());
-                targets.push((target, file));
+    let mut to_create = Vec::new();
+    for entry in plan {
+        match entry {
+            PlannedFile::Unchanged(path) => unchanged.push(path.to_owned()),
+            PlannedFile::Collision(path) => collisions.push(path.to_owned()),
+            PlannedFile::Create {
+                relative,
+                target,
+                content,
+            } => {
+                planned.push(relative.to_owned());
+                to_create.push((relative, target, content));
             }
-            Err(error) => return Err(error.into()),
-            Ok(metadata) if !metadata.is_file() => collisions.push(file.path.clone()),
-            Ok(_) => match fs::read(&target) {
-                Ok(existing) if existing == file.content.as_bytes() => {
-                    unchanged.push(file.path.clone());
-                }
-                Ok(_) => collisions.push(file.path.clone()),
-                Err(error) => return Err(error.into()),
-            },
         }
     }
 
-    let mut written = Vec::new();
-    if write && collisions.is_empty() {
-        let mut created: Vec<&Path> = Vec::new();
-        let outcome = targets.iter().try_for_each(|(target, file)| {
+    let outcome = if !collisions.is_empty() {
+        InstallOutcome::Blocked {
+            planned,
+            unchanged,
+            collisions,
+        }
+    } else if !write {
+        InstallOutcome::DryRun { planned, unchanged }
+    } else {
+        let mut created = CreatedFiles::new();
+        let mut written = Vec::with_capacity(to_create.len());
+        for (relative, target, content) in to_create {
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
-            if create_exclusive(target, file.content.as_bytes())? {
+            if create_exclusive(&target, content)? {
                 created.push(target);
-                written.push(file.path.clone());
-                Ok(())
+                written.push(relative.to_owned());
             } else {
-                Err(io::Error::new(
+                return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
-                    format!(
-                        "{} was created while the pack was being installed",
-                        file.path
-                    ),
-                ))
+                    format!("{relative} was created while the pack was being installed"),
+                )
+                .into());
             }
-        });
-        if let Err(error) = outcome {
-            for path in created {
-                let _ = fs::remove_file(path);
-            }
-            return Err(error.into());
         }
-    }
+        created.disarm();
+        InstallOutcome::Written {
+            planned,
+            unchanged,
+            written,
+        }
+    };
 
-    Ok(InstallReport {
-        pack: pack.summary(),
-        destination: destination.display().to_string(),
-        write,
-        planned,
-        unchanged,
-        collisions,
-        written,
-    })
+    Ok(outcome.into_report(pack, destination, write))
 }
 
 #[cfg(test)]
@@ -554,6 +647,40 @@ mod tests {
         }
         assert!(safe_target(&dest, "specs/a.md").is_ok());
         assert!(safe_target(&dest.join("not-yet"), "specs/a.md").is_ok());
+        fs::remove_dir_all(dest).unwrap();
+    }
+
+    #[test]
+    fn install_rolls_back_created_files_on_mid_loop_error() {
+        let dest = temp_dir("rollback");
+        let pack = Pack {
+            manifest: Manifest {
+                name: "rollback-test".into(),
+                version: "1".into(),
+                description: "test".into(),
+                types: vec![],
+                standard: None,
+                standard_version: None,
+                standard_schema: None,
+                files: None,
+            },
+            files: vec![
+                PackFile {
+                    path: "docs/a.md".into(),
+                    content: "first\n".into(),
+                },
+                PackFile {
+                    path: "docs/a.md/sub/b.md".into(),
+                    content: "second\n".into(),
+                },
+            ],
+        };
+
+        let error = install(&pack, &dest, true).unwrap_err();
+        assert!(
+            !dest.join("docs/a.md").exists(),
+            "CreatedFiles guard should remove earlier file after error: {error}"
+        );
         fs::remove_dir_all(dest).unwrap();
     }
 }

@@ -400,3 +400,29 @@ def test_yaml_sensitive_strings_unicode_and_body_round_trip() -> None:
     assert parsed.frontmatter == dict(document.frontmatter)
     assert parsed.body == document.body
     assert dumps(document) == text
+
+
+def test_render_documents_routes_errors_through_native_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from okf_parser.rust_core import RustCoreError  # noqa: PLC0415
+    from okf_parser.serialization import render_documents  # noqa: PLC0415
+
+    class _Completed:
+        returncode = 0
+        stderr = ""
+
+        def __init__(self, stdout: str) -> None:
+            self.stdout = stdout
+
+    payload = '{"protocol": 1, "error": {"kind": "request", "message": "bad render"}}'
+    monkeypatch.setattr(
+        "okf_parser.rust_core.subprocess.run",
+        lambda *_args, **_kwargs: _Completed(payload),
+    )
+    with pytest.raises(ValueError, match="bad render"):
+        render_documents([({"type": "Note"}, "body")])
+
+    payload = '{"protocol": 1}'
+    with pytest.raises(RustCoreError, match="invalid okf-parser __render response"):
+        render_documents([({"type": "Note"}, "body")])

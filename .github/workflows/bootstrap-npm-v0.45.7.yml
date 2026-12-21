@@ -126,6 +126,27 @@ jobs:
             exit 1
           }
 
+          lookup_npm_integrity() {
+            spec="$1"
+            out_file="$RUNNER_TEMP/npm-view.out"
+            err_file="$RUNNER_TEMP/npm-view.err"
+            if npm view "$spec" dist.integrity --registry=https://registry.npmjs.org >"$out_file" 2>"$err_file"; then
+              integrity="$(tr -d '[:space:]' < "$out_file")"
+              if [ -z "$integrity" ]; then
+                echo "::error::${spec} exists on npm without dist.integrity" >&2
+                return 1
+              fi
+              printf '%s' "$integrity"
+              return 0
+            fi
+            if grep -qE '^npm (error|ERR!) code E404$' "$err_file"; then
+              return 0
+            fi
+            echo "::error::npm view failed for ${spec} (non-404 registry error)" >&2
+            cat "$err_file" >&2
+            return 1
+          }
+
           publish_exact() {
             package="$1"
             tarball="$2"
@@ -139,7 +160,7 @@ jobs:
           NODE
             })"
 
-            remote_integrity="$(npm view "${package}@${RELEASE_VERSION}" dist.integrity --registry=https://registry.npmjs.org 2>/dev/null || true)"
+            remote_integrity="$(lookup_npm_integrity "${package}@${RELEASE_VERSION}")"
             if [ -n "$remote_integrity" ]; then
               if [ "$remote_integrity" != "$expected_integrity" ]; then
                 echo "::error::${package}@${RELEASE_VERSION} exists with different integrity"
@@ -154,7 +175,7 @@ jobs:
             npm publish "$tarball" --access public --registry=https://registry.npmjs.org
 
             for attempt in $(seq 1 30); do
-              remote_integrity="$(npm view "${package}@${RELEASE_VERSION}" dist.integrity --registry=https://registry.npmjs.org 2>/dev/null || true)"
+              remote_integrity="$(lookup_npm_integrity "${package}@${RELEASE_VERSION}")"
               if [ "$remote_integrity" = "$expected_integrity" ]; then
                 echo "${package}@${RELEASE_VERSION} is public with the expected integrity"
                 return

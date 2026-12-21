@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from okf_parser import validate_path
+
+if TYPE_CHECKING:
+    from types import ModuleType
 
 SKILL_ROOT = Path(__file__).parents[1] / "skills" / "codebase-to-okf"
 ONE_SHOT = SKILL_ROOT / "scripts" / "codebase_to_okf.py"
@@ -120,3 +125,50 @@ def test_one_shot_projects_manifest_without_overclaiming_usage(tmp_path: Path) -
     repeated = _run(ONE_SHOT, source, output, "--force")
     assert repeated.returncode == 0, repeated.stderr
     assert _snapshot(output) == before
+
+
+def test_invalid_pep508_preserves_prior_manifest_concepts_and_hardens_frontmatter(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    output = tmp_path / "bundle"
+    _write_fixture(source)
+
+    initial = _run(ONE_SHOT, source, output)
+    assert initial.returncode == 0, initial.stderr
+    before = _snapshot(output)
+
+    (source / "pyproject.toml").write_text(
+        '[project]\nname = "example-agent-app"\ndependencies = ["not a valid == =="]\n',
+        encoding="utf-8",
+    )
+    failed = _run(MANIFEST_SCRIPT, source, output)
+    assert failed.returncode == 2
+    assert "invalid dependency declaration" in failed.stderr
+    assert _snapshot(output) == before
+
+    metadata_module = _load_script(MANIFEST_SCRIPT)
+    is_own = metadata_module.__dict__["_is_own_concept"]
+
+    for content in (
+        "---\n[]\n---\n\n# list\n",
+        "---\nnull\n---\n\n# null\n",
+        "---\ntype: CodeProject\ngenerated_by: codebase-to-okf\n---\n\n# yaml\n",
+        "---\n[1, 2]\n...\n\n# yaml ellipsis\n",
+    ):
+        probe = tmp_path / "probe.md"
+        probe.write_text(content, encoding="utf-8")
+        assert is_own(probe, "CodeProject") is False
+
+
+def _load_script(path: Path) -> ModuleType:
+    script_dir = str(path.parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[path.stem] = module
+    spec.loader.exec_module(module)
+    return module

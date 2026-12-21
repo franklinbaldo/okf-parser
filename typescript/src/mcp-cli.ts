@@ -4,25 +4,57 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 
 import { createMcpServer } from "./mcp.js";
 
-const server = createMcpServer();
+type ServerLifecycle =
+  | { readonly kind: "connecting" }
+  | { readonly kind: "running" }
+  | { readonly kind: "closing"; readonly promise: Promise<void> }
+  | { readonly kind: "stopped" };
 
-async function close(): Promise<void> {
-  await server.close();
+const server = createMcpServer();
+let lifecycle: ServerLifecycle = { kind: "connecting" };
+
+function shutdown(exitCode: number): Promise<void> {
+  switch (lifecycle.kind) {
+    case "stopped":
+      return Promise.resolve();
+    case "closing":
+      return lifecycle.promise;
+    case "connecting":
+    case "running": {
+      const promise = server
+        .close()
+        .catch((error: unknown) => {
+          const message = error instanceof Error ? error.stack ?? error.message : String(error);
+          process.stderr.write(`${message}\n`);
+          process.exitCode = 1;
+        })
+        .finally(() => {
+          lifecycle = { kind: "stopped" };
+          if (process.exitCode === undefined) process.exitCode = exitCode;
+        });
+      lifecycle = { kind: "closing", promise };
+      return promise;
+    }
+  }
 }
 
 process.once("SIGINT", () => {
-  void close().finally(() => {
-    process.exitCode = 130;
-  });
+  void shutdown(130);
 });
 process.once("SIGTERM", () => {
-  void close().finally(() => {
-    process.exitCode = 143;
-  });
+  void shutdown(143);
 });
 
-server.connect(new StdioServerTransport()).catch((error: unknown) => {
-  const message = error instanceof Error ? error.stack ?? error.message : String(error);
-  process.stderr.write(`${message}\n`);
-  process.exitCode = 1;
-});
+server.connect(new StdioServerTransport()).then(
+  () => {
+    if (lifecycle.kind === "connecting") {
+      lifecycle = { kind: "running" };
+    }
+  },
+  (error: unknown) => {
+    const message = error instanceof Error ? error.stack ?? error.message : String(error);
+    process.stderr.write(`${message}\n`);
+    process.exitCode = 1;
+    void shutdown(1);
+  },
+);

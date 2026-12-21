@@ -17,14 +17,15 @@ import sys
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import NoReturn
 
+from codebase_okf_contract import GENERATED_BY, ResolutionStatus, is_own_generated_concept
 from packaging.requirements import InvalidRequirement, Requirement
 
 from okf_parser import validate_path
 
 PROJECT_TYPE = "CodeProject"
 DEPENDENCY_TYPE = "CodeDependency"
-GENERATED_BY = "codebase-to-okf"
 MANIFEST_NAME = "pyproject.toml"
 
 
@@ -45,7 +46,7 @@ class DependencyRecord:
     url: str
 
 
-def _fail(message: str) -> None:
+def _fail(message: str) -> NoReturn:
     """Raise an expected manifest projection failure."""
     raise ManifestError(message)
 
@@ -85,24 +86,45 @@ def _parse_requirement(group: str, declaration: str) -> DependencyRecord:
     )
 
 
+def _parse_dependency_group(
+    group: str,
+    values: object,
+    field_name: str,
+) -> list[DependencyRecord]:
+    """Validate and parse one PEP 621 dependency array."""
+    if not isinstance(values, list):
+        _fail(f"{field_name} must be an array of PEP 508 strings")
+    parsed: list[DependencyRecord] = []
+    for item in values:
+        if not isinstance(item, str):
+            _fail(f"{field_name} must be an array of PEP 508 strings")
+        parsed.append(_parse_requirement(group, item))
+    return parsed
+
+
 def _dependency_records(project: dict[str, object]) -> tuple[DependencyRecord, ...]:
     """Collect PEP 621 runtime and optional dependency declarations in stable order."""
-    records: list[DependencyRecord] = []
-    dependencies = project.get("dependencies", [])
-    if not isinstance(dependencies, list) or not all(
-        isinstance(item, str) for item in dependencies
-    ):
-        _fail("[project].dependencies must be an array of PEP 508 strings")
-    records.extend(_parse_requirement("runtime", item) for item in dependencies)
-
+    records = _parse_dependency_group(
+        "runtime",
+        project.get("dependencies", []),
+        "[project].dependencies",
+    )
     optional = project.get("optional-dependencies", {})
     if not isinstance(optional, dict):
         _fail("[project].optional-dependencies must be a table")
-    for group in sorted(optional):
-        values = optional[group]
-        if not isinstance(values, list) or not all(isinstance(item, str) for item in values):
-            _fail(f"[project].optional-dependencies.{group} must be an array of PEP 508 strings")
-        records.extend(_parse_requirement(f"optional:{group}", item) for item in values)
+    optional_by_group: dict[str, object] = {}
+    for key, values in optional.items():
+        if not isinstance(key, str):
+            _fail("[project].optional-dependencies keys must be strings")
+        optional_by_group[key] = values
+    for group in sorted(optional_by_group):
+        records.extend(
+            _parse_dependency_group(
+                f"optional:{group}",
+                optional_by_group[group],
+                f"[project].optional-dependencies.{group}",
+            )
+        )
     return tuple(records)
 
 
@@ -122,7 +144,7 @@ def _render_dependency(
         "group": record.group,
         "declaration": record.declaration,
         "dependency_name": record.name,
-        "resolution": "manifest-declared",
+        "resolution": ResolutionStatus.MANIFEST_DECLARED.value,
         "generated_by": GENERATED_BY,
     }
     if record.extras:
@@ -142,7 +164,7 @@ def _render_dependency(
         "",
         f"Authored requirement: `{record.declaration}`.",
         "",
-        "Resolution status: `manifest-declared`.",
+        f"Resolution status: `{ResolutionStatus.MANIFEST_DECLARED.value}`.",
         "",
         "This concept proves only that the dependency is declared in project metadata. It does ",
         "not prove installation, import, reachability, or runtime use.",
@@ -193,13 +215,7 @@ def _render_project(
 
 def _is_own_concept(path: Path, expected_type: str) -> bool:
     """Return whether a generated Markdown file belongs to this metadata projector."""
-    try:
-        text = path.read_text(encoding="utf-8")
-        _, raw_frontmatter, _ = text.split("---", 2)
-        fields = json.loads(raw_frontmatter.strip())
-    except (OSError, ValueError, json.JSONDecodeError):
-        return False
-    return fields.get("type") == expected_type and fields.get("generated_by") == GENERATED_BY
+    return is_own_generated_concept(path, expected_type)
 
 
 def _clear_previous(root: Path) -> None:
@@ -212,6 +228,8 @@ def _clear_previous(root: Path) -> None:
         for path in sorted(target.glob("*.md")):
             if _is_own_concept(path, expected_type):
                 path.unlink()
+        if not any(target.iterdir()):
+            target.rmdir()
 
 
 def _load_project(source: Path) -> dict[str, object] | None:
@@ -232,10 +250,10 @@ def _load_project(source: Path) -> dict[str, object] | None:
 
 
 def _write_projection(source: Path, root: Path) -> tuple[int, int, list[str]]:
-    """Write project and dependency concepts, returning counts and groups."""
+    """Validate and render metadata before clearing prior concepts, then write to disk."""
     project = _load_project(source)
-    _clear_previous(root)
     if project is None:
+        _clear_previous(root)
         return 0, 0, []
 
     dependencies = _dependency_records(project)
@@ -244,23 +262,28 @@ def _write_projection(source: Path, root: Path) -> tuple[int, int, list[str]]:
     project_filename = _stable_filename("project", project_name, identity)
     project_path = f"project/{project_filename}"
 
-    dependency_paths: list[str] = []
-    (root / "dependencies").mkdir(parents=True, exist_ok=True)
+    rendered_dependencies: list[tuple[str, str]] = []
     for record in dependencies:
-        identity = f"{project_name}:{record.group}:{record.declaration}"
-        filename = _stable_filename("dependency", record.name, identity)
+        dep_identity = f"{project_name}:{record.group}:{record.declaration}"
+        filename = _stable_filename("dependency", record.name, dep_identity)
         relative = f"dependencies/{filename}"
-        (root / relative).write_text(
-            _render_dependency(project_name, project_path, record),
-            encoding="utf-8",
+        rendered_dependencies.append(
+            (relative, _render_dependency(project_name, project_path, record))
         )
-        dependency_paths.append(relative)
+    rendered_project = _render_project(
+        project,
+        dependencies,
+        tuple(relative for relative, _ in rendered_dependencies),
+    )
+
+    _clear_previous(root)
+    if rendered_dependencies:
+        (root / "dependencies").mkdir(parents=True, exist_ok=True)
+        for relative, content in rendered_dependencies:
+            (root / relative).write_text(content, encoding="utf-8")
 
     (root / "project").mkdir(parents=True, exist_ok=True)
-    (root / project_path).write_text(
-        _render_project(project, dependencies, tuple(dependency_paths)),
-        encoding="utf-8",
-    )
+    (root / project_path).write_text(rendered_project, encoding="utf-8")
     groups = list(dict.fromkeys(record.group for record in dependencies))
     return 1, len(dependencies), groups
 

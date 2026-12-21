@@ -53,3 +53,23 @@ test("digest capability composes with projection pushdown", async () => {
   expect(rows[0]?.body).toBeUndefined();
   expect(rows[0]?.frontmatter).toBeUndefined();
 });
+
+test("validates readConcurrency upfront in identity-only mode and trims conceptType like core", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "okf-ingest-regression-"));
+  await writeFile(path.join(root, "blank.md"), "---\ntype:   \n---\nBody\n");
+  await writeFile(path.join(root, "trimmed.md"), "---\ntype:  Note \n---\nBody\n");
+
+  const identityIterator = ingestDocuments(root, { readConcurrency: 0 });
+  await expect(identityIterator.next()).rejects.toMatchObject({
+    code: "OKF_READ_CONCURRENCY",
+  });
+
+  const rows = [];
+  for await (const row of ingestDocuments(root, { capabilities: ["frontmatter"] })) {
+    rows.push(row);
+  }
+  expect(rows.map((row) => [row.path, row.classification])).toEqual([
+    ["blank.md", "untyped"],
+    ["trimmed.md", "typed:Note"],
+  ]);
+});

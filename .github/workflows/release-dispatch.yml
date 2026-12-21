@@ -65,6 +65,9 @@ jobs:
             exit 1
           fi
 
+          uv run --script scripts/sync_versions.py --check
+          uv run --script scripts/release_contract.py verify-source --tag "$tag"
+
           if git rev-parse --verify --quiet "refs/tags/${tag}" >/dev/null; then
             tag_sha="$(git rev-list -n 1 "$tag")"
             if [ "$tag_sha" != "$head_sha" ]; then
@@ -73,7 +76,9 @@ jobs:
             fi
             echo "${tag} already identifies current main; reusing it"
           else
-            git tag "$tag" "$head_sha"
+            git -c user.name="github-actions[bot]" \
+                -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+                tag -a "$tag" "$head_sha" -m "Release ${tag}"
             git push origin "refs/tags/${tag}"
           fi
 

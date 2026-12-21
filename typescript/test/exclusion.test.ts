@@ -70,3 +70,30 @@ test("an excluded directory is still pruned without any negation", async () => {
     path.join("items", "tarefa.md"),
   ]);
 });
+
+test("escaped backslashes before trailing slash preserve directory-only matching", () => {
+  const rules = new ExclusionRules(["dir\\\\/"]);
+  expect(rules.excludes("dir\\", { isDir: true })).toBe(true);
+  expect(rules.excludes("dir\\", { isDir: false })).toBe(false);
+  expect(rules.excludes("dir\\/note.md")).toBe(true);
+});
+
+test("escaped closing brackets inside character classes are matched cleanly", () => {
+  const escapedBracket = new ExclusionRules(["[\\]].md"]);
+  expect(escapedBracket.excludes("].md")).toBe(true);
+  expect(escapedBracket.excludes("a.md")).toBe(false);
+
+  const mixedClass = new ExclusionRules(["/[a\\]b].md"]);
+  expect(mixedClass.excludes("a.md")).toBe(true);
+  expect(mixedClass.excludes("].md")).toBe(true);
+  expect(mixedClass.excludes("b.md")).toBe(true);
+  expect(mixedClass.excludes("c.md")).toBe(false);
+
+  const negatedEscaped = new ExclusionRules(["/[!\\]].md"]);
+  expect(negatedEscaped.excludes("].md")).toBe(false);
+  expect(negatedEscaped.excludes("x.md")).toBe(true);
+
+  const unclosedClass = new ExclusionRules(["/[abc.md"]);
+  expect(unclosedClass.excludes("[abc.md")).toBe(true);
+  expect(unclosedClass.excludes("a.md")).toBe(false);
+});

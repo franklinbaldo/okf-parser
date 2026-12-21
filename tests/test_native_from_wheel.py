@@ -56,7 +56,7 @@ def test_verify_rejects_a_rebuilt_or_changed_native_binary(tmp_path: Path) -> No
     _wheel(wheel, b"wheel-binary")
     _npm(tarball, b"different-build")
 
-    with pytest.raises(ArtifactError, match="native executable mismatch"):
+    with pytest.raises(ArtifactError, match=r"native executable mismatch \(okf-core\)"):
         verify(wheel, tarball)
 
 
@@ -66,7 +66,7 @@ def test_verify_rejects_a_different_library(tmp_path: Path) -> None:
     _wheel(wheel, b"same-binary")
     _npm(tarball, b"same-binary", library=b"another-duckdb")
 
-    with pytest.raises(ArtifactError, match="native executable mismatch"):
+    with pytest.raises(ArtifactError, match=r"native library mismatch \(libduckdb\.so\)"):
         verify(wheel, tarball)
 
 

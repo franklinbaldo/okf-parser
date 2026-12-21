@@ -93,4 +93,42 @@ describe("Git commit message conformance", () => {
     expect(first.parsedDigest).not.toBe(second.parsedDigest);
     expect(first.parsedDigest).not.toBe(typed.parsedDigest);
   });
+
+  test("reports accurate 1-based line numbers without blank separator and rejects contradictory authoredMetadata", () => {
+    try {
+      parseGitCommitMessage("Subject\n--- okf\ntype: Change\n---\nBody");
+      throw new Error("expected GIT_MESSAGE_BODY_SEPARATOR");
+    } catch (error) {
+      expect(error).toBeInstanceOf(GitCommitMessageError);
+      expect((error as GitCommitMessageError).code).toBe("GIT_MESSAGE_BODY_SEPARATOR");
+      expect((error as GitCommitMessageError).line).toBe(5);
+    }
+
+    try {
+      parseGitCommitMessage("Subject\n--- okf\ntype: Change\n");
+      throw new Error("expected GIT_MESSAGE_UNTERMINATED_ENVELOPE");
+    } catch (error) {
+      expect(error).toBeInstanceOf(GitCommitMessageError);
+      expect((error as GitCommitMessageError).code).toBe("GIT_MESSAGE_UNTERMINATED_ENVELOPE");
+      expect((error as GitCommitMessageError).line).toBe(2);
+    }
+
+    try {
+      parseGitCommitMessage("Subject\n--- okf\ntitle: Override\n---");
+      throw new Error("expected GIT_MESSAGE_RESERVED_KEY");
+    } catch (error) {
+      expect(error).toBeInstanceOf(GitCommitMessageError);
+      expect((error as GitCommitMessageError).code).toBe("GIT_MESSAGE_RESERVED_KEY");
+      expect((error as GitCommitMessageError).line).toBe(2);
+    }
+
+    const base = parseGitCommitMessage("Plain subject\n\nBody");
+    expect(() =>
+      formatGitCommitMessage({
+        ...base,
+        hasEnvelope: false,
+        authoredMetadata: { tag: "unexpected" },
+      }),
+    ).toThrow(GitCommitMessageError);
+  });
 });

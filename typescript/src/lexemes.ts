@@ -36,20 +36,43 @@ export function isIsoDateTimeLexeme(value: string): boolean {
   );
 }
 
-export function classifyLexemes(values: readonly string[]): LexemeKind {
-  if (values.length === 0) return "string";
-  if (values.every((value) => /^(?:true|false)$/iu.test(value))) return "boolean";
-  if (values.every((value) => INTEGER_RE.test(value))) return "integer";
-  if (values.every((value) => NUMBER_RE.test(value))) return "number";
-  if (values.every(isIsoDateLexeme)) return "date";
-  if (values.every(isIsoDateTimeLexeme)) return "datetime";
+export function classifyOne(value: string): LexemeKind {
+  if (/^(?:true|false)$/iu.test(value)) return "boolean";
+  if (INTEGER_RE.test(value)) return "integer";
+  if (NUMBER_RE.test(value)) return "number";
+  if (isIsoDateLexeme(value)) return "date";
+  if (isIsoDateTimeLexeme(value)) return "datetime";
   return "string";
 }
 
+export function joinLexemeKind(left: LexemeKind, right: LexemeKind): LexemeKind {
+  if (left === right) return left;
+  if ((left === "integer" && right === "number") || (left === "number" && right === "integer")) {
+    return "number";
+  }
+  if ((left === "date" && right === "datetime") || (left === "datetime" && right === "date")) {
+    return "datetime";
+  }
+  return "string";
+}
+
+export function isAssignable(actual: LexemeKind, target: LexemeKind): boolean {
+  if (target === "string" || actual === target) return true;
+  if (target === "number") return actual === "integer";
+  if (target === "datetime") return actual === "date";
+  return false;
+}
+
+export function classifyLexemes(values: readonly string[]): LexemeKind {
+  if (values.length === 0) return "string";
+  let kind = classifyOne(values[0] ?? "");
+  for (let index = 1; index < values.length; index += 1) {
+    kind = joinLexemeKind(kind, classifyOne(values[index] ?? ""));
+    if (kind === "string") return "string";
+  }
+  return kind;
+}
+
 export function canClassifyAs(values: readonly string[], kind: LexemeKind): boolean {
-  if (values.length === 0 || kind === "string") return true;
-  const inferred = classifyLexemes(values);
-  if (kind === "number") return inferred === "integer" || inferred === "number";
-  if (kind === "datetime") return inferred === "date" || inferred === "datetime";
-  return inferred === kind;
+  return values.every((value) => isAssignable(classifyOne(value), kind));
 }

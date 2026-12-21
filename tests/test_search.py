@@ -190,3 +190,18 @@ def test_bundle_search_is_the_method_form(tmp_path: Path) -> None:
     assert load_bundle(tmp_path).search("NEEDLE", mode="literal", detail="score") == (
         "location\tscore\tsnippet\na.md#B1\t1\tneedle here"
     )
+
+
+def test_search_validates_tsv_and_full_response_shapes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from pydantic import ValidationError  # noqa: PLC0415
+
+    _write_concept(tmp_path / "a.md", "Tese", "needle here")
+    bundle = load_bundle(tmp_path)
+
+    monkeypatch.setattr("okf_parser.search.native_result", lambda *_args, **_kwargs: {"bad": 1})
+    with pytest.raises(ValidationError):
+        search_bundle(bundle, "needle", detail="compact")
+    with pytest.raises(ValidationError):
+        search_bundle(bundle, "needle", detail="full")

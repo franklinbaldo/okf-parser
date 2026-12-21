@@ -98,3 +98,75 @@ def test_projection_exposes_bidirectional_immediate_lexical_containment(tmp_path
     repeated = _run(ONE_SHOT, source, output, "--force")
     assert repeated.returncode == 0, repeated.stderr
     assert _snapshot(output) == before
+
+
+def test_nested_headers_attribute_to_enclosing_scope_without_leaking_bodies(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    output = tmp_path / "bundle"
+    source.mkdir()
+    (source / "nested.py").write_text(
+        "def outer() -> None:\n"
+        "    @make_decorator(dec_arg())\n"
+        "    def inner(x: int = default_arg(), *, y: int = kw_default_arg()) -> int:\n"
+        "        return inner_only()\n"
+        "\n"
+        "    @cls_dec(cls_dec_arg())\n"
+        "    class Inner(make_base(), metaclass=make_meta()):\n"
+        "        attr = class_body_call()\n"
+        "\n"
+        "        def method(self) -> None:\n"
+        "            method_only()\n"
+        "\n"
+        "    outer_direct()\n",
+        encoding="utf-8",
+    )
+
+    generated = _run(ONE_SHOT, source, output)
+    assert generated.returncode == 0, generated.stderr
+
+    outer_calls = {
+        row["callee"]
+        for row in _query(output, "--type", "CodeCall", "--caller", "outer", "--limit", "50")
+        if row["caller"] == "outer"
+    }
+    assert outer_calls == {
+        "make_decorator",
+        "dec_arg",
+        "default_arg",
+        "kw_default_arg",
+        "cls_dec",
+        "cls_dec_arg",
+        "make_base",
+        "make_meta",
+        "outer_direct",
+    }
+
+    outer_fn = _query(output, "--type", "CodeFunction", "--name", "outer", "--full")
+    assert len(outer_fn) == 1
+    calls_raw = outer_fn[0]["calls_raw"]
+    assert isinstance(calls_raw, list)
+    assert set(calls_raw) == outer_calls
+
+    inner_calls = {
+        row["callee"]
+        for row in _query(output, "--type", "CodeCall", "--caller", "outer.inner", "--limit", "20")
+        if row["caller"] == "outer.inner"
+    }
+    assert inner_calls == {"inner_only"}
+
+    method_calls = {
+        row["callee"]
+        for row in _query(
+            output,
+            "--type",
+            "CodeCall",
+            "--caller",
+            "outer.Inner.method",
+            "--limit",
+            "20",
+        )
+        if row["caller"] == "outer.Inner.method"
+    }
+    assert method_calls == {"method_only"}

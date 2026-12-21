@@ -52,6 +52,8 @@ jobs:
             cargo build --locked -p okf-engine --manifest-path Cargo.toml --timings
 
       - name: Fetch pinned prebuilt libduckdb
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-libduckdb
         run: uv run --script scripts/fetch_libduckdb.py --github-env --runtime
 
       - name: Measure cold full development build

@@ -22,12 +22,14 @@ import tomllib
 import zipfile
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
-from typing import Final, Literal, Never, cast
+from typing import TYPE_CHECKING, Final, Literal, Never, cast
 
-if __package__:
+if TYPE_CHECKING or __package__:
+    from .changelog_notes import FragmentError, fragment_paths, validate_fragment
     from .project_version import VersionError, project_version
 else:
     # PEP 723/path execution places scripts/ rather than its parent on sys.path.
+    from changelog_notes import FragmentError, fragment_paths, validate_fragment
     from project_version import VersionError, project_version
 
 FULL_SHA: Final = re.compile(r"^[0-9a-f]{40}$")
@@ -189,7 +191,7 @@ CONTENT_POLICIES: Final[dict[str, ContentPolicy]] = {
         forbidden_prefixes=("src/", "test/", "scripts/", "tsconfig"),
     ),
     "npm-native": ContentPolicy(
-        required=("package.json", "README.md", "bin/okf-core"),
+        required=("package.json", "README.md", "bin/okf-core", "bin/libduckdb.so"),
         forbidden_prefixes=("src/", "test/", "scripts/", "tsconfig"),
     ),
 }
@@ -237,26 +239,6 @@ def _string(mapping: dict[str, object], key: str, label: str) -> str:
     if not isinstance(value, str) or not value:
         _fail(f"expected {label}.{key} to be a non-empty string")
     return value
-
-
-def _frontmatter(path: Path) -> dict[str, str]:
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeError) as exc:
-        _fail(f"cannot read {path}: {exc}")
-    if not lines or lines[0] != "---":
-        _fail(f"{path} has no frontmatter")
-    try:
-        end = lines.index("---", 1)
-    except ValueError:
-        _fail(f"{path} has unterminated frontmatter")
-    result: dict[str, str] = {}
-    for line in lines[1:end]:
-        key, separator, value = line.partition(":")
-        if not separator or not key.strip() or not value.strip():
-            _fail(f"unsupported frontmatter line in {path}: {line!r}")
-        result[key.strip()] = value.strip()
-    return result
 
 
 def _verify_python_metadata(root: Path) -> None:
@@ -339,19 +321,13 @@ def _verify_changelog(root: Path, version: str) -> Path:
     needs at least one, and each must be a readable note -- the assembled body
     is what reaches the GitHub Release.
     """
-    directory = root / "changelog" / version
-    if not directory.is_dir():
-        _fail(f"changelog/{version}/ does not exist; a release needs at least one note fragment")
-    fragments = sorted(path for path in directory.glob("*.md") if path.is_file())
-    if not fragments:
-        _fail(f"changelog/{version}/ has no *.md fragment")
-    for fragment in fragments:
-        metadata = _frontmatter(fragment)
-        if metadata.get("type") != "Release Note":
-            _fail(f"{fragment.relative_to(root).as_posix()} must declare type: Release Note")
-        if not metadata.get("title"):
-            _fail(f"{fragment.relative_to(root).as_posix()} must declare a title")
-    return directory
+    try:
+        fragments = fragment_paths(root, version)
+        for fragment in fragments:
+            validate_fragment(fragment, root=root)
+    except FragmentError as exc:
+        _fail(str(exc))
+    return root / "changelog" / version
 
 
 def _verify_rust_crates(root: Path, version: str) -> None:
@@ -371,8 +347,8 @@ def _verify_rust_crates(root: Path, version: str) -> None:
         inherited = package.get("version")
         if (
             not isinstance(inherited, dict)
-            or set(inherited) != {"workspace"}
-            or inherited["workspace"] is not True
+            or set(cast("dict[str, object]", inherited)) != {"workspace"}
+            or cast("dict[str, object]", inherited)["workspace"] is not True
         ):
             _fail(f"{name} crate version must inherit version.workspace = true")
         if not internal:

@@ -2,9 +2,12 @@ import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
+import { DuckDBConnection } from "@duckdb/node-api";
 import { expect, test } from "vitest";
 
 import {
+  SessionClosedError,
+  TypedTableCollisionError,
   loadDeclaredSchemas,
   materializeTypedBundle,
   openOkfSession,
@@ -171,4 +174,53 @@ test("session materialization is a snapshot of the one loaded Bundle", async () 
   } finally {
     session.close();
   }
+});
+
+test("materializeTypedBundle restores caller TimeZone on both success and failure", async () => {
+  const root = await fixture();
+  const connection = await DuckDBConnection.create();
+  try {
+    await connection.run("SET TimeZone = 'America/Sao_Paulo'");
+    const declarations = await loadDeclaredSchemas(
+      root,
+      ["Registro"],
+      "docs/types/{slug}.md",
+    );
+    const { loadBundle } = await import("@franklinbaldo/okf-parser");
+    const bundle = await loadBundle(root);
+
+    await materializeTypedBundle(connection, bundle, declarations);
+    const afterSuccess = await connection.runAndReadAll("SELECT current_setting('TimeZone')");
+    expect(afterSuccess.getRowsJS()[0]?.[0]).toBe("America/Sao_Paulo");
+
+    await expect(
+      materializeTypedBundle(connection, bundle, declarations),
+    ).rejects.toBeInstanceOf(TypedTableCollisionError);
+    const afterFailure = await connection.runAndReadAll("SELECT current_setting('TimeZone')");
+    expect(afterFailure.getRowsJS()[0]?.[0]).toBe("America/Sao_Paulo");
+  } finally {
+    connection.closeSync();
+  }
+});
+
+test("session lifecycle throws SessionClosedError after idempotent close or dispose and skips empty typed schema", async () => {
+  const root = await fixture();
+  const session = await openOkfSession(root);
+  try {
+    expect(session.typed).toEqual({
+      schema: "okf_types",
+      tables: [],
+      unrecognized_tables: [],
+    });
+    const schemas = await session.getConnection().runAndReadAll(
+      "SELECT schema_name FROM information_schema.schemata WHERE schema_name = 'okf_types'",
+    );
+    expect(schemas.getRowsJS()).toEqual([]);
+  } finally {
+    session[Symbol.dispose]();
+    session.close();
+  }
+
+  expect(() => session.getConnection()).toThrow(SessionClosedError);
+  expect(() => session.connection).toThrow(SessionClosedError);
 });

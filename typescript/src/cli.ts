@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 import {
@@ -33,92 +35,252 @@ Options:
   --help              Show this help
 `;
 
-function writeJson(value: unknown): void {
-  process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
+export type CliCommand =
+  | { readonly kind: "help" }
+  | {
+      readonly kind: "check";
+      readonly root: string;
+      readonly exclude: readonly string[];
+      readonly requireSpec?: string;
+      readonly normativeSpec: boolean;
+      readonly classify: boolean;
+    }
+  | {
+      readonly kind: "inventory";
+      readonly root: string;
+      readonly exclude: readonly string[];
+      readonly digests: boolean;
+    }
+  | {
+      readonly kind: "graph";
+      readonly root: string;
+      readonly exclude: readonly string[];
+    }
+  | {
+      readonly kind: "schema";
+      readonly root: string;
+      readonly exclude: readonly string[];
+      readonly inferTypes: boolean;
+      readonly casts: readonly string[];
+      readonly target:
+        | { readonly format: "json" }
+        | { readonly format: "zod"; readonly zodImport: "zod" | "astro" };
+    }
+  | {
+      readonly kind: "format";
+      readonly root: string;
+      readonly exclude: readonly string[];
+      readonly write: boolean;
+    };
+
+function rejectDisallowedOptions(
+  command: string,
+  values: Readonly<Record<string, unknown>>,
+  allowed: ReadonlySet<string>,
+): void {
+  for (const [key, value] of Object.entries(values)) {
+    if (value !== undefined && !allowed.has(key)) {
+      throw new OkfParserError(
+        "OKF_CLI_USAGE",
+        `option --${key} is not valid for command ${command}\n\n${USAGE.trimEnd()}`,
+      );
+    }
+  }
 }
 
-async function main(argv: readonly string[]): Promise<number> {
+export function parseCliCommand(argv: readonly string[]): CliCommand {
   const parsed = parseArgs({
     args: [...argv],
     allowPositionals: true,
     strict: true,
     options: {
-      exclude: { type: "string", multiple: true, default: [] },
+      exclude: { type: "string", multiple: true },
       "require-spec": { type: "string" },
-      "normative-spec": { type: "boolean", default: false },
-      classify: { type: "boolean", default: false },
-      digests: { type: "boolean", default: false },
-      "infer-types": { type: "boolean", default: false },
-      cast: { type: "string", multiple: true, default: [] },
-      format: { type: "string", default: "json" },
-      "zod-import": { type: "string", default: "zod" },
-      write: { type: "boolean", default: false },
-      help: { type: "boolean", short: "h", default: false },
+      "normative-spec": { type: "boolean" },
+      classify: { type: "boolean" },
+      digests: { type: "boolean" },
+      "infer-types": { type: "boolean" },
+      cast: { type: "string", multiple: true },
+      format: { type: "string" },
+      "zod-import": { type: "string" },
+      write: { type: "boolean" },
+      help: { type: "boolean", short: "h" },
     },
   });
-  if (parsed.values.help) {
-    process.stdout.write(USAGE);
-    return 0;
+  if (parsed.values.help === true) {
+    return { kind: "help" };
   }
   const [command, root, ...extra] = parsed.positionals;
   if (command === undefined || root === undefined || extra.length > 0) {
     throw new OkfParserError("OKF_CLI_USAGE", USAGE.trimEnd());
   }
-  const common = { exclude: parsed.values.exclude };
-  if (command === "check") {
-    const requireSpec = parsed.values["require-spec"];
-    const report = await checkBundle(root, {
-      ...common,
-      ...(requireSpec === undefined ? {} : { requireSpec }),
-      normativeSpec: parsed.values["normative-spec"],
-      classify: parsed.values.classify,
-    });
-    writeJson(report);
-    return report.conformant ? 0 : 1;
-  }
-  if (command === "inventory") {
-    writeJson(await inventoryBundle(root, { ...common, digests: parsed.values.digests }));
-    return 0;
-  }
-  if (command === "graph") {
-    writeJson(await graphBundle(root, common));
-    return 0;
-  }
-  if (command === "schema") {
-    const schemaOptions = {
-      ...common,
-      inferTypes: parsed.values["infer-types"],
-      casts: parsed.values.cast,
-    };
-    if (parsed.values.format === "zod") {
-      const zodImport = parsed.values["zod-import"];
-      if (zodImport !== "zod" && zodImport !== "astro") {
-        throw new OkfParserError("OKF_CLI_USAGE", "--zod-import must be zod or astro");
+
+  const exclude = parsed.values.exclude ?? [];
+  switch (command) {
+    case "check": {
+      rejectDisallowedOptions(
+        command,
+        parsed.values,
+        new Set(["exclude", "require-spec", "normative-spec", "classify"]),
+      );
+      const requireSpec = parsed.values["require-spec"];
+      const normativeSpec = parsed.values["normative-spec"] ?? false;
+      if (normativeSpec && requireSpec === undefined) {
+        throw new OkfParserError("OKF_CLI_USAGE", "--normative-spec requires --require-spec");
       }
-      process.stdout.write(await exportZod(root, { ...schemaOptions, zodImport }));
-      return 0;
+      return {
+        kind: "check",
+        root,
+        exclude,
+        ...(requireSpec === undefined ? {} : { requireSpec }),
+        normativeSpec,
+        classify: parsed.values.classify ?? false,
+      };
     }
-    if (parsed.values.format !== "json") {
-      throw new OkfParserError("OKF_CLI_USAGE", "--format must be json or zod");
+    case "inventory": {
+      rejectDisallowedOptions(command, parsed.values, new Set(["exclude", "digests"]));
+      return {
+        kind: "inventory",
+        root,
+        exclude,
+        digests: parsed.values.digests ?? false,
+      };
     }
-    writeJson(await exportJsonSchema(root, schemaOptions));
-    return 0;
+    case "graph": {
+      rejectDisallowedOptions(command, parsed.values, new Set(["exclude"]));
+      return { kind: "graph", root, exclude };
+    }
+    case "schema": {
+      rejectDisallowedOptions(
+        command,
+        parsed.values,
+        new Set(["exclude", "infer-types", "cast", "format", "zod-import"]),
+      );
+      const format = parsed.values.format ?? "json";
+      const inferTypes = parsed.values["infer-types"] ?? false;
+      const casts = parsed.values.cast ?? [];
+      if (format === "zod") {
+        const zodImport = parsed.values["zod-import"] ?? "zod";
+        if (zodImport !== "zod" && zodImport !== "astro") {
+          throw new OkfParserError("OKF_CLI_USAGE", "--zod-import must be zod or astro");
+        }
+        return {
+          kind: "schema",
+          root,
+          exclude,
+          inferTypes,
+          casts,
+          target: { format: "zod", zodImport },
+        };
+      }
+      if (format !== "json") {
+        throw new OkfParserError("OKF_CLI_USAGE", "--format must be json or zod");
+      }
+      if (parsed.values["zod-import"] !== undefined) {
+        throw new OkfParserError("OKF_CLI_USAGE", "--zod-import requires --format zod");
+      }
+      return {
+        kind: "schema",
+        root,
+        exclude,
+        inferTypes,
+        casts,
+        target: { format: "json" },
+      };
+    }
+    case "format": {
+      rejectDisallowedOptions(command, parsed.values, new Set(["exclude", "write"]));
+      return {
+        kind: "format",
+        root,
+        exclude,
+        write: parsed.values.write ?? false,
+      };
+    }
+    default:
+      throw new OkfParserError("OKF_CLI_USAGE", `unknown command: ${command}\n\n${USAGE.trimEnd()}`);
   }
-  if (command === "format") {
-    const report = await formatPath(root, { ...common, write: parsed.values.write });
-    writeJson(report);
-    return report.succeeded ? 0 : 1;
-  }
-  throw new OkfParserError("OKF_CLI_USAGE", `unknown command: ${command}\n\n${USAGE.trimEnd()}`);
 }
 
-main(process.argv.slice(2)).then(
-  (status) => {
-    process.exitCode = status;
-  },
-  (error: unknown) => {
-    const message = error instanceof Error ? error.message : String(error);
-    process.stderr.write(`${message}\n`);
-    process.exitCode = 2;
-  },
-);
+function writeJson(value: unknown): void {
+  process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
+}
+
+async function main(argv: readonly string[]): Promise<number> {
+  const command = parseCliCommand(argv);
+  switch (command.kind) {
+    case "help":
+      process.stdout.write(USAGE);
+      return 0;
+    case "check": {
+      const report = await checkBundle(command.root, {
+        exclude: command.exclude,
+        ...(command.requireSpec === undefined ? {} : { requireSpec: command.requireSpec }),
+        normativeSpec: command.normativeSpec,
+        classify: command.classify,
+      });
+      writeJson(report);
+      return report.conformant ? 0 : 1;
+    }
+    case "inventory":
+      writeJson(
+        await inventoryBundle(command.root, {
+          exclude: command.exclude,
+          digests: command.digests,
+        }),
+      );
+      return 0;
+    case "graph":
+      writeJson(await graphBundle(command.root, { exclude: command.exclude }));
+      return 0;
+    case "schema": {
+      const schemaOptions = {
+        exclude: command.exclude,
+        inferTypes: command.inferTypes,
+        casts: command.casts,
+      };
+      if (command.target.format === "zod") {
+        process.stdout.write(
+          await exportZod(command.root, {
+            ...schemaOptions,
+            zodImport: command.target.zodImport,
+          }),
+        );
+        return 0;
+      }
+      writeJson(await exportJsonSchema(command.root, schemaOptions));
+      return 0;
+    }
+    case "format": {
+      const report = await formatPath(command.root, {
+        exclude: command.exclude,
+        write: command.write,
+      });
+      writeJson(report);
+      return report.succeeded ? 0 : 1;
+    }
+  }
+}
+
+function isDirectEntrypoint(): boolean {
+  const entry = process.argv[1];
+  if (entry === undefined || entry === "") return false;
+  try {
+    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectEntrypoint()) {
+  main(process.argv.slice(2)).then(
+    (status) => {
+      process.exitCode = status;
+    },
+    (error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`${message}\n`);
+      process.exitCode = 2;
+    },
+  );
+}

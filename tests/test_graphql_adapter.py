@@ -233,3 +233,16 @@ def test_graphql_type_name_collisions_fail_explicitly(tmp_path: Path) -> None:
     (tmp_path / "b.md").write_text("---\ntype: Acao\n---\n# B\n", encoding="utf-8")
     with pytest.raises(GraphQLNameCollisionError, match=r"Ação.*Acao|Acao.*Ação"):
         export_graphql_sdl(str(tmp_path))
+
+
+def test_graphql_runtime_rejects_bundle_types_missing_from_projection(tmp_path: Path) -> None:
+    from okf_parser.bundle import load_bundle  # noqa: PLC0415
+    from okf_parser.graphql_adapter import _Projection, _Runtime  # noqa: PLC0415
+    from okf_parser.schema_contract import SchemaExportError  # noqa: PLC0415
+
+    (tmp_path / "a.md").write_text("---\ntype: Rotina\n---\n# A\n", encoding="utf-8")
+    bundle = load_bundle(tmp_path)
+    empty_projection = _Projection(sdl="type Query { ping: String }", type_names={}, fields={})
+
+    with pytest.raises(SchemaExportError, match="absent from GraphQL projection: 'Rotina'"):
+        _Runtime(bundle, empty_projection, {})

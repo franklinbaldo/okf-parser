@@ -240,3 +240,27 @@ def test_a_batch_reports_each_failure_without_failing_the_others() -> None:
     assert good.frontmatter == {"type": "A"}
     assert isinstance(bad, DocumentParseError)
     assert parse_texts([]) == ()
+
+
+def test_parsed_text_enforces_frontmatter_and_digest_pairing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from pydantic import ValidationError  # noqa: PLC0415
+
+    from okf_parser.parser import ParsedText, parse_document_text  # noqa: PLC0415
+    from okf_parser.rust_core import RustCoreError  # noqa: PLC0415
+
+    with pytest.raises(ValidationError, match="both be present or both be None"):
+        ParsedText(frontmatter=None, body="", source_digest="src", parsed_digest="digest")
+
+    with pytest.raises(ValidationError, match="both be present or both be None"):
+        ParsedText(frontmatter={}, body="", source_digest="src", parsed_digest=None)
+
+    monkeypatch.setattr(
+        "okf_parser.parser.parse_texts",
+        lambda _texts, **_kwargs: (
+            ParsedText(frontmatter=None, body="body", source_digest="src", parsed_digest=None),
+        ),
+    )
+    with pytest.raises(RustCoreError, match="without frontmatter or digest"):
+        parse_document_text(tmp_path / "a.md", "body")

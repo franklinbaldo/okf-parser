@@ -10,7 +10,7 @@ use unicode_general_category::{GeneralCategory, get_general_category};
 use unicode_normalization::UnicodeNormalization;
 
 use super::SchemaError;
-use crate::catalog::{LogicalType, TypeFamily};
+use crate::catalog::{LogicalKind, LogicalType, ScalarType, TypeFamily};
 
 /// The scalar vocabulary observations and casts share.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -60,17 +60,77 @@ impl CastKind {
             TypeFamily::List | TypeFamily::Unsupported => None,
         }
     }
+
+    /// The observation kind a declared scalar type stands for.
+    pub const fn of_scalar(scalar: &ScalarType) -> Option<Self> {
+        match scalar {
+            ScalarType::String | ScalarType::Uuid => Some(Self::String),
+            ScalarType::Boolean => Some(Self::Boolean),
+            ScalarType::Integer { .. } => Some(Self::Integer),
+            ScalarType::Float | ScalarType::Decimal { .. } => Some(Self::Number),
+            ScalarType::Date => Some(Self::Date),
+            ScalarType::Timestamp | ScalarType::Timestamptz => Some(Self::Datetime),
+            ScalarType::Unsupported => None,
+        }
+    }
+}
+
+/// Scalar payload: either an inferred/cast kind or a declared SQL catalog type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScalarNode {
+    Inferred(CastKind),
+    Declared(LogicalType),
+}
+
+impl ScalarNode {
+    pub fn kind(&self) -> CastKind {
+        match self {
+            Self::Inferred(kind) => *kind,
+            Self::Declared(declared) => match &declared.kind {
+                LogicalKind::Scalar(scalar) => {
+                    CastKind::of_scalar(scalar).unwrap_or(CastKind::String)
+                }
+                LogicalKind::List(_) => CastKind::String,
+            },
+        }
+    }
+
+    pub const fn declared_type(&self) -> Option<&LogicalType> {
+        match self {
+            Self::Inferred(_) => None,
+            Self::Declared(declared) => Some(declared),
+        }
+    }
+}
+
+impl serde::Serialize for ScalarNode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct WireScalar<'a> {
+            kind: CastKind,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            declared_type: Option<&'a LogicalType>,
+        }
+        match self {
+            Self::Inferred(kind) => WireScalar {
+                kind: *kind,
+                declared_type: None,
+            }
+            .serialize(serializer),
+            Self::Declared(declared) => WireScalar {
+                kind: self.kind(),
+                declared_type: Some(declared),
+            }
+            .serialize(serializer),
+        }
+    }
 }
 
 /// One node of a contract tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "node", rename_all = "snake_case")]
 pub enum Node {
-    Scalar {
-        kind: CastKind,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        declared_type: Option<LogicalType>,
-    },
+    Scalar(ScalarNode),
     /// The concept's own `type`.
     Literal {
         value: String,
@@ -90,25 +150,64 @@ pub enum Node {
     },
 }
 
-/// A reference: the carried value plus the declared foreign key it follows.
+/// Foreign key target metadata shared by keyed and embedded references.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Reference {
+pub struct ForeignKeyMeta {
     pub concept_type: String,
     pub columns: Vec<String>,
     pub referenced_columns: Vec<String>,
-    pub position: usize,
-    pub value: Box<Node>,
-    pub embedded: bool,
+}
+
+/// A reference: either a keyed scalar value with its FK position or an embedded target object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reference {
+    Keyed {
+        meta: ForeignKeyMeta,
+        position: usize,
+        value: Box<Node>,
+    },
+    Embedded {
+        meta: ForeignKeyMeta,
+    },
 }
 
 impl Reference {
+    pub const fn meta(&self) -> &ForeignKeyMeta {
+        match self {
+            Self::Keyed { meta, .. } | Self::Embedded { meta } => meta,
+        }
+    }
+
+    pub fn concept_type(&self) -> &str {
+        &self.meta().concept_type
+    }
+
+    pub fn columns(&self) -> &[String] {
+        &self.meta().columns
+    }
+
+    pub fn referenced_columns(&self) -> &[String] {
+        &self.meta().referenced_columns
+    }
+
+    pub const fn position(&self) -> usize {
+        match self {
+            Self::Keyed { position, .. } => *position,
+            Self::Embedded { .. } => 0,
+        }
+    }
+
+    pub const fn is_embedded(&self) -> bool {
+        matches!(self, Self::Embedded { .. })
+    }
+
     /// The metadata every format publishes about a reference.
     pub fn metadata(&self) -> Value {
         serde_json::json!({
-            "type": self.concept_type,
-            "columns": self.columns,
-            "referencedColumns": self.referenced_columns,
-            "position": self.position,
+            "type": self.concept_type(),
+            "columns": self.columns(),
+            "referencedColumns": self.referenced_columns(),
+            "position": self.position(),
         })
     }
 
@@ -116,9 +215,41 @@ impl Reference {
     pub fn description(&self) -> String {
         format!(
             "references {}({})",
-            self.concept_type,
-            self.referenced_columns.join(", ")
+            self.concept_type(),
+            self.referenced_columns().join(", ")
         )
+    }
+}
+
+impl serde::Serialize for Reference {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct WireReference<'a> {
+            concept_type: &'a str,
+            columns: &'a [String],
+            referenced_columns: &'a [String],
+            position: usize,
+            value: &'a Node,
+            embedded: bool,
+        }
+        let dummy = Node::Scalar(ScalarNode::Inferred(CastKind::String));
+        let (meta, position, value, embedded) = match self {
+            Self::Keyed {
+                meta,
+                position,
+                value,
+            } => (meta, *position, value.as_ref(), false),
+            Self::Embedded { meta } => (meta, 0, &dummy, true),
+        };
+        WireReference {
+            concept_type: &meta.concept_type,
+            columns: &meta.columns,
+            referenced_columns: &meta.referenced_columns,
+            position,
+            value,
+            embedded,
+        }
+        .serialize(serializer)
     }
 }
 
@@ -287,6 +418,19 @@ pub fn unique_model_names<'a>(
     Ok(names)
 }
 
+/// Input documents for one concept type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeSource {
+    Observed(Vec<Map<String, Value>>),
+    DeclaredOnly,
+}
+
+#[derive(Clone, Copy)]
+enum Scope<'a> {
+    Root { concept_type: &'a str },
+    Nested { path: &'a str },
+}
+
 /// Compile options shared by every type.
 pub struct CompileOptions<'a> {
     pub infer_types: bool,
@@ -301,7 +445,7 @@ struct Compiler<'a> {
 
 /// Compile every type's documents into one contract each, ordered by type.
 pub fn compile_contracts(
-    documents_by_type: &BTreeMap<String, Vec<Map<String, Value>>>,
+    documents_by_type: &BTreeMap<String, TypeSource>,
     options: CompileOptions<'_>,
 ) -> Result<Vec<Contract>, SchemaError> {
     let names = unique_model_names(documents_by_type.keys().map(String::as_str), "Concept")?;
@@ -310,9 +454,12 @@ pub fn compile_contracts(
         used_casts: BTreeSet::new(),
     };
     let mut contracts = Vec::with_capacity(documents_by_type.len());
-    for (concept_type, documents) in documents_by_type {
-        let documents: Vec<&Map<String, Value>> = documents.iter().collect();
-        let fields = compiler.object(&documents, "", Some(concept_type))?;
+    for (concept_type, source) in documents_by_type {
+        let documents: Vec<&Map<String, Value>> = match source {
+            TypeSource::Observed(documents) => documents.iter().collect(),
+            TypeSource::DeclaredOnly => Vec::new(),
+        };
+        let fields = compiler.object(&documents, Scope::Root { concept_type })?;
         contracts.push(Contract {
             concept_type: concept_type.clone(),
             model_name: names[concept_type].clone(),
@@ -339,44 +486,47 @@ impl Compiler<'_> {
     fn object(
         &mut self,
         documents: &[&Map<String, Value>],
-        parent: &str,
-        concept_type: Option<&str>,
+        scope: Scope<'_>,
     ) -> Result<Vec<Field>, SchemaError> {
         let mut keys: BTreeSet<String> = documents
             .iter()
             .flat_map(|document| document.keys().cloned())
             .collect();
-        if let Some(concept_type) = concept_type {
+        if let Scope::Root { concept_type } = scope {
             keys.extend(["type", "title", "description"].map(str::to_owned));
-            if parent.is_empty()
-                && let Some(declared) = self.options.declared.get(concept_type)
-            {
+            if let Some(declared) = self.options.declared.get(concept_type) {
                 keys.extend(declared.keys().cloned());
             }
         }
         let mut fields = Vec::with_capacity(keys.len());
         for name in keys {
-            let path = if parent.is_empty() {
-                name.clone()
-            } else {
-                format!("{parent}.{name}")
+            let path = match scope {
+                Scope::Root { .. } => name.clone(),
+                Scope::Nested { path } => format!("{path}.{name}"),
             };
             let present: Vec<&Value> = documents
                 .iter()
                 .filter_map(|document| document.get(&name))
                 .collect();
-            let (required, nullable, value) = match concept_type {
-                Some(concept_type) if name == "type" => (
-                    true,
-                    false,
-                    Node::Literal {
-                        value: concept_type.to_owned(),
-                    },
-                ),
+            let (required, nullable, value) = match scope {
+                Scope::Root { concept_type } if name == "type" => {
+                    if self.options.casts.contains_key("type") {
+                        return Err(SchemaError::Cast(
+                            "cannot cast 'type': the field is the concept type literal".to_owned(),
+                        ));
+                    }
+                    (
+                        true,
+                        false,
+                        Node::Literal {
+                            value: concept_type.to_owned(),
+                        },
+                    )
+                }
                 _ => (
-                    present.len() == documents.len(),
+                    documents.is_empty() || present.len() == documents.len(),
                     present.iter().any(|value| value.is_null()),
-                    self.value(&present, &path, concept_type)?,
+                    self.value(&present, &path, scope)?,
                 ),
             };
             fields.push(Field {
@@ -393,11 +543,11 @@ impl Compiler<'_> {
         &mut self,
         values: &[&Value],
         path: &str,
-        concept_type: Option<&str>,
+        scope: Scope<'_>,
     ) -> Result<Node, SchemaError> {
         let non_null: Vec<&Value> = values.iter().copied().filter(|v| !v.is_null()).collect();
-        let declared = match concept_type {
-            Some(concept_type) if !self.options.casts.contains_key(path) => self
+        let declared = match scope {
+            Scope::Root { concept_type } if !self.options.casts.contains_key(path) => self
                 .options
                 .declared
                 .get(concept_type)
@@ -422,7 +572,7 @@ impl Compiler<'_> {
                 .filter_map(|value| value.as_object())
                 .collect();
             return Ok(Node::Object {
-                fields: self.object(&documents, path, None)?,
+                fields: self.object(&documents, Scope::Nested { path })?,
             });
         }
         if non_null.iter().all(|value| value.is_array()) {
@@ -432,7 +582,7 @@ impl Compiler<'_> {
                 .flatten()
                 .collect();
             return Ok(Node::List {
-                item: Box::new(self.value(&items, path, None)?),
+                item: Box::new(self.value(&items, path, Scope::Nested { path })?),
                 item_nullable: items.iter().any(|item| item.is_null()),
                 declared_type: None,
             });
@@ -457,31 +607,31 @@ impl Compiler<'_> {
         if let Some(&explicit) = self.options.casts.get(path) {
             self.used_casts.insert(path.to_owned());
             if !can_classify_as(values, explicit) {
-                let sample = values
+                if let Some(sample) = values
                     .iter()
                     .find(|value| !can_classify_as(std::slice::from_ref(value), explicit))
-                    .unwrap_or(&values[0]);
+                {
+                    return Err(SchemaError::Cast(format!(
+                        "cannot cast {} to {}: {} is incompatible",
+                        py_repr(path),
+                        explicit.name(),
+                        py_repr(sample)
+                    )));
+                }
                 return Err(SchemaError::Cast(format!(
-                    "cannot cast {} to {}: {} is incompatible",
+                    "cannot cast {} to {}",
                     py_repr(path),
                     explicit.name(),
-                    py_repr(sample)
                 )));
             }
-            return Ok(Node::Scalar {
-                kind: explicit,
-                declared_type: None,
-            });
+            return Ok(Node::Scalar(ScalarNode::Inferred(explicit)));
         }
         let kind = if self.options.infer_types {
             classify_lexemes(values)
         } else {
             CastKind::String
         };
-        Ok(Node::Scalar {
-            kind,
-            declared_type: None,
-        })
+        Ok(Node::Scalar(ScalarNode::Inferred(kind)))
     }
 }
 
@@ -494,8 +644,8 @@ fn scalar_text(value: &Value) -> String {
 }
 
 fn declared_node(declared: &LogicalType, non_null: &[&Value]) -> Node {
-    match (&declared.family, &declared.element) {
-        (TypeFamily::List, Some(element)) => {
+    match &declared.kind {
+        LogicalKind::List(element) => {
             let item_nullable = non_null
                 .iter()
                 .filter_map(|value| value.as_array())
@@ -507,10 +657,7 @@ fn declared_node(declared: &LogicalType, non_null: &[&Value]) -> Node {
                 declared_type: Some(declared.clone()),
             }
         }
-        _ => Node::Scalar {
-            kind: CastKind::of_family(declared.family).unwrap_or(CastKind::String),
-            declared_type: Some(declared.clone()),
-        },
+        LogicalKind::Scalar(_) => Node::Scalar(ScalarNode::Declared(declared.clone())),
     }
 }
 

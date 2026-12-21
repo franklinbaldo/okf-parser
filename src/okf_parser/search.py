@@ -9,7 +9,7 @@ containing the case-folded query. ``compact`` and ``score`` answer TSV rows,
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, overload
 
 from pydantic import BaseModel, ConfigDict, JsonValue
 
@@ -43,6 +43,82 @@ class _SearchRequest(BaseModel):
     profile: str | None
 
 
+class _TsvSearchResult(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    rows: str
+
+
+class _FullSearchHit(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    rank: int
+    score: float
+    concept_id: str
+    concept_type: str
+    path: str
+    location: str
+    body_start_line: int
+    body_end_line: int
+    source_digest: str
+    text: str
+
+
+class _FullSearchResult(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    query: str
+    mode: str
+    profile: str | None = None
+    results: tuple[_FullSearchHit, ...]
+    diagnostics: dict[str, JsonValue]
+
+
+@overload
+def search_bundle(
+    bundle: Bundle,
+    query: str,
+    *,
+    mode: SearchMode | str = "lexical",
+    limit: int = 10,
+    context: int = 0,
+    concept_type: str | None = None,
+    path_glob: str | None = None,
+    detail: Literal["compact", "score"] = "compact",
+    profile: str | None = None,
+) -> str: ...
+
+
+@overload
+def search_bundle(
+    bundle: Bundle,
+    query: str,
+    *,
+    mode: SearchMode | str = "lexical",
+    limit: int = 10,
+    context: int = 0,
+    concept_type: str | None = None,
+    path_glob: str | None = None,
+    detail: Literal["full"],
+    profile: str | None = None,
+) -> dict[str, object]: ...
+
+
+@overload
+def search_bundle(
+    bundle: Bundle,
+    query: str,
+    *,
+    mode: SearchMode | str = "lexical",
+    limit: int = 10,
+    context: int = 0,
+    concept_type: str | None = None,
+    path_glob: str | None = None,
+    detail: str,
+    profile: str | None = None,
+) -> str | dict[str, object]: ...
+
+
 def search_bundle(  # noqa: PLR0913 - the RFC 0016 request is intentionally flat.
     bundle: Bundle,
     query: str,
@@ -71,5 +147,10 @@ def search_bundle(  # noqa: PLR0913 - the RFC 0016 request is intentionally flat
         ),
         {"request": SearchError},
     )
-    rows = result.get("rows")
-    return rows if isinstance(rows, str) else dict(result)
+    if detail in {"compact", "score"}:
+        return _TsvSearchResult.model_validate(result).rows
+    if detail == "full":
+        _FullSearchResult.model_validate(result)
+        return dict(result)
+    msg = f"unsupported search detail: {detail}"
+    raise SearchError(msg)

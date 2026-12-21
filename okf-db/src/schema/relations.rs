@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, Value};
 
 use super::SchemaError;
-use super::contract::{CastKind, Contract, Field, Node, Reference, py_repr, unique_model_names};
+use super::contract::{
+    Contract, Field, ForeignKeyMeta, Node, Reference, py_repr, unique_model_names,
+};
 use crate::relational::ForeignKeyConstraint;
 
 /// The authored `type` of a projection document.
@@ -68,7 +70,13 @@ fn referenced(
     let mut positions: BTreeMap<&str, (&ForeignKeyConstraint, usize)> = BTreeMap::new();
     for key in foreign_keys {
         for (position, column) in key.columns.iter().enumerate() {
-            positions.insert(column.as_str(), (key, position));
+            if positions.insert(column.as_str(), (key, position)).is_some() {
+                return Err(reference_error(format!(
+                    "{}.{} participates in more than one declared foreign key; a column can carry \
+                     only one reference",
+                    key.table, column
+                )));
+            }
         }
     }
     let present: BTreeSet<&str> = contract.fields.iter().map(|f| f.name.as_str()).collect();
@@ -90,21 +98,20 @@ fn referenced(
             fields.push(field.clone());
             continue;
         };
-        if matches!(field.value, Node::Ref(_)) {
-            return Err(reference_error(format!(
-                "{}.{} participates in more than one declared foreign key; a column can carry \
-                 only one reference",
-                key.table, field.name
-            )));
-        }
+        let meta = ForeignKeyMeta {
+            concept_type: key.referenced_table.clone(),
+            columns: key.columns.clone(),
+            referenced_columns: key.referenced_columns.clone(),
+        };
         fields.push(Field {
-            value: Node::Ref(Reference {
-                concept_type: key.referenced_table.clone(),
-                columns: key.columns.clone(),
-                referenced_columns: key.referenced_columns.clone(),
-                position: *position,
-                value: Box::new(field.value.clone()),
-                embedded: embed,
+            value: Node::Ref(if embed {
+                Reference::Embedded { meta }
+            } else {
+                Reference::Keyed {
+                    meta,
+                    position: *position,
+                    value: Box::new(field.value.clone()),
+                }
             }),
             ..field.clone()
         });
@@ -115,6 +122,12 @@ fn referenced(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelationDirection {
+    ToOne,
+    ToMany,
+}
+
 /// One declared member of a projection, resolved to its foreign key.
 #[derive(Debug, Clone)]
 pub struct Member {
@@ -122,7 +135,7 @@ pub struct Member {
     concept_type: String,
     columns: Vec<String>,
     referenced_columns: Vec<String>,
-    collection: bool,
+    direction: RelationDirection,
     optional: bool,
 }
 
@@ -180,7 +193,7 @@ fn member(
     let unrecognized: Vec<&str> = entry
         .keys()
         .map(String::as_str)
-        .filter(|key| !matches!(*key, "relation" | "as" | "optional"))
+        .filter(|key| !matches!(*key, "relation" | "as" | "optional" | "direction"))
         .collect();
     if !unrecognized.is_empty() {
         return Err(projection_error(format!(
@@ -241,18 +254,76 @@ fn member(
             )));
         }
     };
-    // RFC 0007 makes N:1 the primitive: a key pointing at the root is the
-    // root's list; a key on the root (or a self-reference) is one value.
-    let collection = key.table != root;
-    if collection && key.referenced_table != root {
-        return Err(projection_error(format!(
-            "projection {}: {} connects {} to {}, not {root}",
-            py_repr(name),
-            py_repr(relation),
-            key.referenced_table,
-            key.table
-        )));
-    }
+    let explicit_direction = match entry.get("direction") {
+        None => None,
+        Some(Value::String(value)) => match value.as_str() {
+            "outgoing" | "to-one" | "to_one" => Some(RelationDirection::ToOne),
+            "incoming" | "to-many" | "to_many" => Some(RelationDirection::ToMany),
+            other => {
+                return Err(projection_error(format!(
+                    "projection {}: {} direction must be 'outgoing', 'incoming', 'to-one', or \
+                     'to-many', got {}",
+                    py_repr(name),
+                    py_repr(relation),
+                    py_repr(other)
+                )));
+            }
+        },
+        Some(other) => {
+            return Err(projection_error(format!(
+                "projection {}: {} direction must be a string, got {}",
+                py_repr(name),
+                py_repr(relation),
+                value_repr(other)
+            )));
+        }
+    };
+    // RFC 0007 defaults N:1 by key ownership (a key on the root, including a
+    // self-reference, is ToOne; a key pointing at the root is ToMany). An
+    // explicit `direction` overrides that default for incoming self-references.
+    let direction = match explicit_direction {
+        Some(RelationDirection::ToOne) => {
+            if key.table != root {
+                return Err(projection_error(format!(
+                    "projection {}: {} connects {} to {}, so direction cannot be outgoing from \
+                     {root}",
+                    py_repr(name),
+                    py_repr(relation),
+                    key.referenced_table,
+                    key.table
+                )));
+            }
+            RelationDirection::ToOne
+        }
+        Some(RelationDirection::ToMany) => {
+            if key.referenced_table != root {
+                return Err(projection_error(format!(
+                    "projection {}: {} connects {} to {}, so direction cannot be incoming to \
+                     {root}",
+                    py_repr(name),
+                    py_repr(relation),
+                    key.referenced_table,
+                    key.table
+                )));
+            }
+            RelationDirection::ToMany
+        }
+        None => {
+            if key.table == root {
+                RelationDirection::ToOne
+            } else if key.referenced_table == root {
+                RelationDirection::ToMany
+            } else {
+                return Err(projection_error(format!(
+                    "projection {}: {} connects {} to {}, not {root}",
+                    py_repr(name),
+                    py_repr(relation),
+                    key.referenced_table,
+                    key.table
+                )));
+            }
+        }
+    };
     let optional = match entry.get("optional") {
         None => false,
         Some(Value::Bool(flag)) => *flag,
@@ -269,14 +340,13 @@ fn member(
     };
     Ok(Member {
         alias: alias.to_owned(),
-        concept_type: if collection {
-            key.table.clone()
-        } else {
-            key.referenced_table.clone()
+        concept_type: match direction {
+            RelationDirection::ToOne => key.referenced_table.clone(),
+            RelationDirection::ToMany => key.table.clone(),
         },
         columns: key.columns.clone(),
         referenced_columns: key.referenced_columns.clone(),
-        collection,
+        direction,
         optional,
     })
 }
@@ -402,29 +472,24 @@ pub fn compile_projections(
                     py_repr(&member.alias)
                 )));
             }
-            let reference = Node::Ref(Reference {
-                concept_type: member.concept_type.clone(),
-                columns: member.columns.clone(),
-                referenced_columns: member.referenced_columns.clone(),
-                position: 0,
-                value: Box::new(Node::Scalar {
-                    kind: CastKind::String,
-                    declared_type: None,
-                }),
-                embedded: true,
+            let reference = Node::Ref(Reference::Embedded {
+                meta: ForeignKeyMeta {
+                    concept_type: member.concept_type.clone(),
+                    columns: member.columns.clone(),
+                    referenced_columns: member.referenced_columns.clone(),
+                },
             });
             fields.push(Field {
                 name: member.alias.clone(),
                 required: true,
                 nullable: member.optional,
-                value: if member.collection {
-                    Node::List {
+                value: match member.direction {
+                    RelationDirection::ToMany => Node::List {
                         item: Box::new(reference),
                         item_nullable: false,
                         declared_type: None,
-                    }
-                } else {
-                    reference
+                    },
+                    RelationDirection::ToOne => reference,
                 },
             });
         }
@@ -435,4 +500,157 @@ pub fn compile_projections(
         });
     }
     Ok(compiled)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::schema::contract::{CastKind, ScalarNode};
+
+    fn order_contract() -> Contract {
+        Contract {
+            concept_type: "order".to_owned(),
+            model_name: "Order".to_owned(),
+            fields: vec![
+                Field {
+                    name: "type".to_owned(),
+                    required: true,
+                    nullable: false,
+                    value: Node::Literal {
+                        value: "order".to_owned(),
+                    },
+                },
+                Field {
+                    name: "customer_id".to_owned(),
+                    required: true,
+                    nullable: false,
+                    value: Node::Scalar(ScalarNode::Inferred(CastKind::String)),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn duplicate_foreign_key_column_is_rejected() {
+        let contracts = [order_contract()];
+        let fks = vec![
+            ForeignKeyConstraint {
+                table: "order".to_owned(),
+                columns: vec!["customer_id".to_owned()],
+                referenced_table: "customer".to_owned(),
+                referenced_columns: vec!["id".to_owned()],
+                name: "fk_customer".to_owned(),
+            },
+            ForeignKeyConstraint {
+                table: "order".to_owned(),
+                columns: vec!["customer_id".to_owned()],
+                referenced_table: "account".to_owned(),
+                referenced_columns: vec!["id".to_owned()],
+                name: "fk_account".to_owned(),
+            },
+        ];
+
+        let err = apply_references(&contracts, &fks, false)
+            .expect_err("column in two FKs must be rejected");
+        assert!(
+            matches!(err, SchemaError::Reference(ref msg) if msg.contains("more than one declared foreign key")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn self_reference_supports_explicit_incoming_collection_direction() {
+        let node_contract = Contract {
+            concept_type: "node".to_owned(),
+            model_name: "Node".to_owned(),
+            fields: vec![
+                Field {
+                    name: "type".to_owned(),
+                    required: true,
+                    nullable: false,
+                    value: Node::Literal {
+                        value: "node".to_owned(),
+                    },
+                },
+                Field {
+                    name: "id".to_owned(),
+                    required: true,
+                    nullable: false,
+                    value: Node::Scalar(ScalarNode::Inferred(CastKind::String)),
+                },
+                Field {
+                    name: "parent_id".to_owned(),
+                    required: false,
+                    nullable: true,
+                    value: Node::Scalar(ScalarNode::Inferred(CastKind::String)),
+                },
+            ],
+        };
+        let fks = vec![ForeignKeyConstraint {
+            table: "node".to_owned(),
+            columns: vec!["parent_id".to_owned()],
+            referenced_table: "node".to_owned(),
+            referenced_columns: vec!["id".to_owned()],
+            name: "fk_node_parent".to_owned(),
+        }];
+        let docs = vec![
+            json!({
+                "name": "node_with_parent",
+                "root": "node",
+                "include": [
+                    { "relation": "node.parent_id", "as": "parent" }
+                ]
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            json!({
+                "name": "node_with_children",
+                "root": "node",
+                "include": [
+                    { "relation": "node.parent_id", "as": "children", "direction": "incoming" }
+                ]
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        ];
+
+        let projections = parse_projections(&docs, &fks, &["node"]).expect("valid projections");
+        let compiled =
+            compile_projections(&projections, &[node_contract]).expect("compile projections");
+
+        let with_parent = compiled
+            .iter()
+            .find(|c| c.concept_type == "node_with_parent")
+            .expect("node_with_parent projection");
+        let parent_field = with_parent
+            .fields
+            .iter()
+            .find(|f| f.name == "parent")
+            .expect("parent field");
+        assert!(matches!(
+            parent_field.value,
+            Node::Ref(Reference::Embedded { .. })
+        ));
+
+        let with_children = compiled
+            .iter()
+            .find(|c| c.concept_type == "node_with_children")
+            .expect("node_with_children projection");
+        let children_field = with_children
+            .fields
+            .iter()
+            .find(|f| f.name == "children")
+            .expect("children field");
+        match &children_field.value {
+            Node::List { item, .. } => assert!(matches!(
+                item.as_ref(),
+                Node::Ref(Reference::Embedded { meta }) if meta.concept_type == "node"
+            )),
+            other => panic!("expected List of embedded Ref for incoming direction, got {other:?}"),
+        }
+    }
 }

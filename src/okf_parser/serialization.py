@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Protocol
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from okf_parser.models import FRONTMATTER_ADAPTER, YamlValue
-from okf_parser.rust_core import RustCoreError, call_native
+from okf_parser.rust_core import native_result
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -259,7 +259,7 @@ def render_documents(documents: Sequence[tuple[Mapping[str, YamlValue], str]]) -
     """
     if not documents:
         return []
-    response = call_native(
+    result = native_result(
         "__render",
         _RenderRequest(
             documents=[
@@ -268,11 +268,7 @@ def render_documents(documents: Sequence[tuple[Mapping[str, YamlValue], str]]) -
             ]
         ),
     )
-    if response.error is not None:
-        if response.error.kind == "request":
-            raise ValueError(response.error.message)
-        raise RustCoreError(response.error.message)
-    return _Rendered.model_validate(response.result).documents
+    return _Rendered.model_validate(result).documents
 
 
 def dumps(value: object, *, concept_type: str | None = None) -> str:

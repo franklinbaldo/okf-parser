@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, cast
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from okf_parser.models import YamlValue
 from okf_parser.rust_core import native_result
@@ -95,16 +95,30 @@ class _Invalid(BaseModel):
     line: int | None
 
 
-class _Answer(BaseModel):
+class _MessageAnswer(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    message: _Message | None = None
-    invalid: _Invalid | None = None
-    text: str | None = None
+    message: _Message
 
 
-def _call(request: _ParseRequest | _FormatRequest) -> _Answer:
-    return _Answer.model_validate(native_result("__git-commit", request))
+class _TextAnswer(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    text: str
+
+
+class _InvalidAnswer(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    invalid: _Invalid
+
+
+_PARSE_ANSWER_ADAPTER: TypeAdapter[_MessageAnswer | _InvalidAnswer] = TypeAdapter(
+    _MessageAnswer | _InvalidAnswer
+)
+_FORMAT_ANSWER_ADAPTER: TypeAdapter[_TextAnswer | _InvalidAnswer] = TypeAdapter(
+    _TextAnswer | _InvalidAnswer
+)
 
 
 def validate_git_commit_message(
@@ -113,25 +127,29 @@ def validate_git_commit_message(
     require_envelope: bool = False,
 ) -> GitCommitMessage:
     """Validate one prospective commit message and return its canonical projection."""
-    answer = _call(_ParseRequest(parse=_Parse(source=source, require_envelope=require_envelope)))
-    if answer.invalid is not None:
-        raise GitCommitMessageError(
-            answer.invalid.code, answer.invalid.message, line=answer.invalid.line
-        )
-    if answer.message is None:
-        msg = "okf-parser __git-commit answered a parse without a message"
-        code = "GIT_MESSAGE_PROTOCOL"
-        raise GitCommitMessageError(code, msg)
-    message = answer.message
-    return GitCommitMessage(
-        subject=message.subject,
-        authored_metadata=MappingProxyType(message.authored_metadata),
-        effective_frontmatter=MappingProxyType(message.effective_frontmatter),
-        body=message.body,
-        has_envelope=message.has_envelope,
-        source_digest=message.source_digest,
-        parsed_digest=message.parsed_digest,
+    raw = native_result(
+        "__git-commit",
+        _ParseRequest(parse=_Parse(source=source, require_envelope=require_envelope)),
     )
+    try:
+        answer = _PARSE_ANSWER_ADAPTER.validate_python(raw)
+    except ValidationError as exc:
+        code = "GIT_MESSAGE_PROTOCOL"
+        msg = f"okf-parser __git-commit returned an invalid parse response: {exc}"
+        raise GitCommitMessageError(code, msg) from exc
+    match answer:
+        case _InvalidAnswer(invalid=invalid):
+            raise GitCommitMessageError(invalid.code, invalid.message, line=invalid.line)
+        case _MessageAnswer(message=message):
+            return GitCommitMessage(
+                subject=message.subject,
+                authored_metadata=MappingProxyType(message.authored_metadata),
+                effective_frontmatter=MappingProxyType(message.effective_frontmatter),
+                body=message.body,
+                has_envelope=message.has_envelope,
+                source_digest=message.source_digest,
+                parsed_digest=message.parsed_digest,
+            )
 
 
 def parse_git_commit_message(source: str) -> GitCommitMessage:
@@ -141,7 +159,12 @@ def parse_git_commit_message(source: str) -> GitCommitMessage:
 
 def format_git_commit_message(message: GitCommitMessage) -> str:
     """Format one parsed commit message idempotently without rewriting Git history."""
-    answer = _call(
+    if not message.has_envelope and message.authored_metadata:
+        code = "GIT_MESSAGE_ENVELOPE_REQUIRED"
+        msg = "authored_metadata cannot be non-empty when has_envelope is False"
+        raise GitCommitMessageError(code, msg)
+    raw = native_result(
+        "__git-commit",
         _FormatRequest(
             format=_Authored(
                 subject=message.subject,
@@ -149,10 +172,16 @@ def format_git_commit_message(message: GitCommitMessage) -> str:
                 body=message.body,
                 has_envelope=message.has_envelope,
             )
-        )
+        ),
     )
-    if answer.text is None:
-        msg = "okf-parser __git-commit answered a format without text"
+    try:
+        answer = _FORMAT_ANSWER_ADAPTER.validate_python(raw)
+    except ValidationError as exc:
         code = "GIT_MESSAGE_PROTOCOL"
-        raise GitCommitMessageError(code, msg)
-    return answer.text
+        msg = f"okf-parser __git-commit returned an invalid format response: {exc}"
+        raise GitCommitMessageError(code, msg) from exc
+    match answer:
+        case _InvalidAnswer(invalid=invalid):
+            raise GitCommitMessageError(invalid.code, invalid.message, line=invalid.line)
+        case _TextAnswer(text=text):
+            return text

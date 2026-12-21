@@ -6,14 +6,37 @@ import {
   discoverMarkdown,
   isReservedDocument,
   markdownFacts,
-  OkfParserError,
+  normalizeConceptType,
   readUtf8Ordered,
   splitOptionalFrontmatter,
+  validateReadConcurrency,
 } from "./core.js";
 import type { FrontmatterValue, LoadOptions, MarkdownFacts } from "./core.js";
 import { parsedDigest, sourceDigest } from "./digests.js";
 
 export type IngestionCapability = "identity" | "body" | "frontmatter" | "markdown_facts" | "digests";
+
+type DocumentClassification =
+  | { readonly kind: "reserved" }
+  | { readonly kind: "candidate" }
+  | { readonly kind: "typed"; readonly conceptType: string }
+  | { readonly kind: "untyped" }
+  | { readonly kind: "invalid" };
+
+function formatClassification(classification: DocumentClassification): string {
+  switch (classification.kind) {
+    case "reserved":
+      return "reserved";
+    case "candidate":
+      return "candidate";
+    case "typed":
+      return `typed:${classification.conceptType}`;
+    case "untyped":
+      return "untyped";
+    case "invalid":
+      return "invalid";
+  }
+}
 
 export interface DocumentEnvelope {
   readonly ordinal: number;
@@ -40,6 +63,7 @@ export async function* ingestDocuments(
   rootInput: string | URL,
   options: IngestionOptions = {},
 ): AsyncGenerator<DocumentEnvelope> {
+  const concurrency = validateReadConcurrency(options.readConcurrency);
   const root = path.resolve(rootInput instanceof URL ? fileURLToPath(rootInput) : rootInput);
   const requested = new Set<IngestionCapability>(options.capabilities ?? ["identity"]);
   requested.add("identity");
@@ -56,35 +80,32 @@ export async function* ingestDocuments(
       } catch (reason) {
         error = messageOf(reason);
       }
+      const classification: DocumentClassification =
+        error !== undefined
+          ? { kind: "invalid" }
+          : isReservedDocument(filePath)
+            ? { kind: "reserved" }
+            : { kind: "candidate" };
       yield Object.freeze({
         ordinal,
         path: relative,
         size,
-        classification: error === undefined
-          ? isReservedDocument(filePath) ? "reserved" : "candidate"
-          : "invalid",
+        classification: formatClassification(classification),
         ...(error === undefined ? {} : { error }),
       });
     }
     return;
   }
 
-  const concurrency = options.readConcurrency ?? 32;
-  if (!Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > 256) {
-    throw new OkfParserError(
-      "OKF_READ_CONCURRENCY",
-      "read concurrency must be an integer from 1 through 256",
-    );
-  }
   let ordinal = 0;
   for await (const loaded of readUtf8Ordered(paths, concurrency, options.signal)) {
     const relative = path.relative(root, loaded.filePath).split(path.sep).join("/");
-    if ("error" in loaded) {
+    if (!loaded.ok) {
       yield Object.freeze({
         ordinal: ordinal++,
         path: relative,
         size: null,
-        classification: "invalid",
+        classification: formatClassification({ kind: "invalid" }),
         error: messageOf(loaded.error),
       });
       continue;
@@ -92,17 +113,17 @@ export async function* ingestDocuments(
     try {
       const [frontmatter, body] = splitOptionalFrontmatter(loaded.text);
       const reserved = isReservedDocument(loaded.filePath);
-      const conceptType = frontmatter?.type;
-      const classification = reserved
-        ? "reserved"
-        : typeof conceptType === "string" && conceptType !== ""
-          ? `typed:${conceptType}`
-          : "untyped";
+      const conceptType = normalizeConceptType(frontmatter?.type);
+      const classification: DocumentClassification = reserved
+        ? { kind: "reserved" }
+        : conceptType !== ""
+          ? { kind: "typed", conceptType }
+          : { kind: "untyped" };
       yield Object.freeze({
         ordinal: ordinal++,
         path: relative,
         size: Buffer.byteLength(loaded.text),
-        classification,
+        classification: formatClassification(classification),
         ...(requested.has("body") ? { body } : {}),
         ...(requested.has("frontmatter") ? { frontmatter } : {}),
         ...(requested.has("markdown_facts") ? { facts: markdownFacts(body) } : {}),
@@ -118,7 +139,7 @@ export async function* ingestDocuments(
         ordinal: ordinal++,
         path: relative,
         size: Buffer.byteLength(loaded.text),
-        classification: "invalid",
+        classification: formatClassification({ kind: "invalid" }),
         error: messageOf(error),
       });
     }

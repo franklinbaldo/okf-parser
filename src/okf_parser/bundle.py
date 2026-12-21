@@ -9,9 +9,9 @@ from __future__ import annotations
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, Self, overload
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, model_validator
 
 from okf_parser.graph import BundleGraph, GraphEdge, GraphNode, GraphSummary
 from okf_parser.models import (
@@ -94,6 +94,45 @@ class Bundle:
         """
         return query_bundle(self, query, spec_template=spec_template, limit=limit)
 
+    @overload
+    def search(
+        self,
+        query: str,
+        *,
+        mode: SearchMode = "lexical",
+        limit: int = 10,
+        context: int = 0,
+        concept_type: str | None = None,
+        path_glob: str | None = None,
+        detail: Literal["compact", "score"] = "compact",
+    ) -> str: ...
+
+    @overload
+    def search(
+        self,
+        query: str,
+        *,
+        mode: SearchMode = "lexical",
+        limit: int = 10,
+        context: int = 0,
+        concept_type: str | None = None,
+        path_glob: str | None = None,
+        detail: Literal["full"],
+    ) -> dict[str, object]: ...
+
+    @overload
+    def search(
+        self,
+        query: str,
+        *,
+        mode: SearchMode = "lexical",
+        limit: int = 10,
+        context: int = 0,
+        concept_type: str | None = None,
+        path_glob: str | None = None,
+        detail: str,
+    ) -> str | dict[str, object]: ...
+
     def search(  # noqa: PLR0913 - the RFC 0016 request is intentionally flat.
         self,
         query: str,
@@ -103,7 +142,7 @@ class Bundle:
         context: int = 0,
         concept_type: str | None = None,
         path_glob: str | None = None,
-        detail: SearchDetail = "compact",
+        detail: SearchDetail | str = "compact",
     ) -> str | dict[str, object]:
         """Search this bundle's body lines (RFC 0016), offline.
 
@@ -218,6 +257,14 @@ class CheckReport(BaseModel):
     diagnostics: tuple[Violation, ...]
     classification: Classification | None = None
 
+    @model_validator(mode="after")
+    def _validate_conformant(self) -> Self:
+        expected = not any(item.severity is Severity.ERROR for item in self.diagnostics)
+        if self.conformant != expected:
+            msg = f"CheckReport.conformant ({self.conformant}) contradicts diagnostics"
+            raise ValueError(msg)
+        return self
+
 
 class _CheckRequest(BaseModel):
     """The ``__check`` request the binary validates."""
@@ -246,6 +293,9 @@ def check_report(  # noqa: PLR0913 -- the independent public check options.
     Diagnostics, spec rules and classification and, with
     ``relational_schema`` (relative to the bundle root), declared keys.
     """
+    if normative_spec and require_spec is None:
+        msg = "normative_spec=True requires require_spec"
+        raise ValueError(msg)
     root = Path(path).resolve()
     if not root.is_dir():
         msg = f"bundle root is not a directory: {root}"

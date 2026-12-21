@@ -172,3 +172,30 @@ def test_recipe_generates_rich_queryable_deterministic_bundle(tmp_path: Path) ->
     second = _run_recipe(source, output, "--force")
     assert second.returncode == 0, second.stderr
     assert _snapshot(output) == first_snapshot
+
+
+def test_same_line_duplicate_calls_and_imports_do_not_collide_on_disk(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    output = tmp_path / "bundle"
+    source.mkdir()
+    (source / "dup.py").write_text(
+        "import json; import json\n\n"
+        "def foo() -> int:\n"
+        "    return 1\n\n"
+        "def bar() -> int:\n"
+        "    return foo() + foo()\n",
+        encoding="utf-8",
+    )
+
+    result = _run_recipe(source, output)
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["imports"] == 2
+    assert payload["calls"] == 2
+    assert payload["concepts"] == 7
+
+    assert len(list((output / "calls").glob("*.md"))) == 2
+    assert len(list((output / "imports").glob("*.md"))) == 2
+    report = validate_path(output)
+    assert report.is_conformant
+    assert report.concept_count == 7

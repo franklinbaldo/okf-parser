@@ -26,8 +26,10 @@ import io
 import os
 import platform
 import re
+import shutil
 import struct
 import sys
+import tempfile
 import urllib.request
 import zipfile
 from dataclasses import dataclass
@@ -50,6 +52,18 @@ class Archive:
 
 _ARM64 = 0x0100000C
 _X86_64 = 0x01000007
+_FAT_MAGIC = b"\xca\xfe\xba\xbe"
+_FAT_MAGIC_64 = b"\xca\xfe\xba\xbf"
+_MACHO_MAGIC_BYTES = 4
+_FAT_HEADER_BYTES = 8
+_THIN_MACHO_MAGICS = frozenset(
+    {
+        b"\xcf\xfa\xed\xfe",
+        b"\xfe\xed\xfa\xcf",
+        b"\xce\xfa\xed\xfe",
+        b"\xfe\xed\xfa\xce",
+    }
+)
 ARCHIVES: dict[str, Archive] = {
     "x86_64-unknown-linux-gnu": Archive(
         "libduckdb-linux-amd64.zip",
@@ -108,14 +122,36 @@ def crate_duckdb_version(lockfile: Path) -> str:
 
 
 def thin(library: bytes, cpu: int) -> bytes:
-    """The `cpu` slice of a universal (fat) Mach-O library, or `library` as is."""
-    if library[:4] != b"\xca\xfe\xba\xbe":
+    """The `cpu` slice of a universal (fat) Mach-O library, or a thin Mach-O as is."""
+    if len(library) < _MACHO_MAGIC_BYTES:
+        msg = "Mach-O library is truncated"
+        raise FetchError(msg)
+    magic = library[:_MACHO_MAGIC_BYTES]
+    if magic in _THIN_MACHO_MAGICS:
         return library
-    (count,) = struct.unpack(">I", library[4:8])
+    if magic not in (_FAT_MAGIC, _FAT_MAGIC_64):
+        msg = f"unexpected Mach-O magic {magic!r}"
+        raise FetchError(msg)
+    if len(library) < _FAT_HEADER_BYTES:
+        msg = "universal Mach-O header is truncated"
+        raise FetchError(msg)
+    (count,) = struct.unpack(">I", library[_MACHO_MAGIC_BYTES:_FAT_HEADER_BYTES])
+    is_64 = magic == _FAT_MAGIC_64
+    entry_size = 32 if is_64 else 20
+    if len(library) < 8 + count * entry_size:
+        msg = "universal Mach-O architecture table is truncated"
+        raise FetchError(msg)
     for index in range(count):
-        entry = library[8 + index * 20 : 28 + index * 20]
-        slice_cpu, _subtype, offset, size, _align = struct.unpack(">IIIII", entry)
+        start = 8 + index * entry_size
+        entry = library[start : start + entry_size]
+        if is_64:
+            slice_cpu, _subtype, offset, size, _align, _reserved = struct.unpack(">IIQQII", entry)
+        else:
+            slice_cpu, _subtype, offset, size, _align = struct.unpack(">IIIII", entry)
         if slice_cpu == cpu:
+            if offset + size > len(library):
+                msg = f"universal Mach-O slice for CPU type {cpu:#x} exceeds binary size"
+                raise FetchError(msg)
             return library[offset : offset + size]
     msg = f"universal library has no slice for CPU type {cpu:#x}"
     raise FetchError(msg)
@@ -125,6 +161,26 @@ def download(url: str) -> bytes:
     """Read `url` whole; honours the usual proxy and CA environment."""
     with urllib.request.urlopen(url, timeout=300) as response:  # noqa: S310 - fixed https URL
         return response.read()
+
+
+def _replace_directory(staging: Path, destination: Path) -> None:
+    backup: Path | None = None
+    try:
+        if destination.exists():
+            backup_dir = Path(
+                tempfile.mkdtemp(prefix=f".{destination.name}.bak-", dir=destination.parent)
+            )
+            backup_dir.rmdir()
+            destination.replace(backup_dir)
+            backup = backup_dir
+        staging.replace(destination)
+    except Exception:
+        if backup is not None and backup.exists() and not destination.exists():
+            backup.replace(destination)
+        raise
+    finally:
+        if backup is not None and backup.exists():
+            shutil.rmtree(backup, ignore_errors=True)
 
 
 def fetch(target: str, destination: Path, payload: bytes | None = None) -> Path:
@@ -139,23 +195,34 @@ def fetch(target: str, destination: Path, payload: bytes | None = None) -> Path:
     if digest != archive.sha256:
         msg = f"{archive.name}: sha256 {digest} does not match the pin {archive.sha256}"
         raise FetchError(msg)
-    destination.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(io.BytesIO(payload)) as zipped:
-        for member in (*_HEADERS, *_LINK_ONLY):
-            if member in zipped.namelist():
-                (destination / member).write_bytes(zipped.read(member))
-        library = zipped.read(archive.library)
-    if archive.macho_cpu is not None:
-        library = thin(library, archive.macho_cpu)
-    path = destination / archive.library
-    path.write_bytes(library)
-    return path
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{destination.name}.tmp-", dir=destination.parent))
+    try:
+        with zipfile.ZipFile(io.BytesIO(payload)) as zipped:
+            for member in (*_HEADERS, *_LINK_ONLY):
+                if member in zipped.namelist():
+                    (staging / member).write_bytes(zipped.read(member))
+            library = zipped.read(archive.library)
+        if archive.macho_cpu is not None:
+            library = thin(library, archive.macho_cpu)
+        (staging / archive.library).write_bytes(library)
+        (staging / ".pin-version").write_text(f"{DUCKDB_VERSION}\n", encoding="utf-8")
+        _replace_directory(staging, destination)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+    return destination / archive.library
 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", default=None, help="Rust target triple (default: this host)")
-    parser.add_argument("--root", type=Path, default=Path.cwd(), help="repository root")
+    parser.add_argument(
+        "--root",
+        type=Path,
+        default=None,
+        help="repository root (default: cwd, respecting CARGO_TARGET_DIR)",
+    )
     parser.add_argument(
         "--github-env",
         action="store_true",
@@ -177,15 +244,30 @@ def check_pins(lockfile: Path) -> None:
         raise FetchError(msg)
 
 
+def _resolve_paths(root_arg: Path | None, target: str) -> tuple[Path, Path]:
+    if root_arg is not None:
+        root = root_arg.resolve()
+        return root / "Cargo.lock", root / "target" / "libduckdb" / target
+    root = Path.cwd().resolve()
+    raw_target_dir = os.environ.get("CARGO_TARGET_DIR")
+    if raw_target_dir:
+        target_dir = Path(raw_target_dir)
+        if not target_dir.is_absolute():
+            target_dir = root / target_dir
+    else:
+        target_dir = root / "target"
+    return root / "Cargo.lock", target_dir / "libduckdb" / target
+
+
 def main(argv: list[str] | None = None) -> int:
     """Fetch, verify and extract; optionally export the build environment."""
     arguments = _parser().parse_args(argv)
-    root = arguments.root.resolve()
     target = arguments.target or host_target()
+    lockfile, destination = _resolve_paths(arguments.root, target)
     try:
-        check_pins(root / "Cargo.lock")
-        library = fetch(target, root / "target" / "libduckdb" / target)
-    except (FetchError, OSError) as exc:
+        check_pins(lockfile)
+        library = fetch(target, destination)
+    except (FetchError, OSError, KeyError, zipfile.BadZipFile) as exc:
         sys.stderr.write(f"fetch_libduckdb: {exc}\n")
         return 1
     directory = library.parent

@@ -21,7 +21,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 pub use contract::{
-    CastKind, Contract, Field, Node, Reference, classify_lexemes, model_name, py_repr,
+    CastKind, Contract, Field, ForeignKeyMeta, Node, Reference, ScalarNode, TypeSource,
+    classify_lexemes, model_name, py_repr,
 };
 pub use graphql::{GraphqlSdl, render_graphql};
 pub use json::render_json_schema;
@@ -262,9 +263,34 @@ fn declared_types(
     Ok(declared)
 }
 
+enum RelationalOptions<'a> {
+    None,
+    Schema { path: &'a str, refs: RefsMode },
+}
+
+impl<'a> RelationalOptions<'a> {
+    fn from_options(options: &'a SchemaOptions) -> Result<Self, SchemaError> {
+        match options.relational_schema.as_deref() {
+            Some(path) => Ok(Self::Schema {
+                path,
+                refs: options.refs,
+            }),
+            None => {
+                if options.refs == RefsMode::Embed {
+                    return Err(SchemaError::Export(
+                        "--refs=embed needs a relational schema to know what to embed".to_owned(),
+                    ));
+                }
+                Ok(Self::None)
+            }
+        }
+    }
+}
+
 /// Compile the bundle at `root` into one contract per concept type, then
 /// its references and projections.
 pub fn build_contracts(root: &Path, options: &SchemaOptions) -> Result<Vec<Contract>, SchemaError> {
+    let relational_options = RelationalOptions::from_options(options)?;
     let template = options
         .spec_template
         .as_deref()
@@ -273,17 +299,26 @@ pub fn build_contracts(root: &Path, options: &SchemaOptions) -> Result<Vec<Contr
         .map_err(|error| SchemaError::SpecTemplate(error.to_string()))?;
     let mut observed = documents_by_type(root, &options.exclude)?;
     let projection_documents = observed.remove(PROJECTION_TYPE).unwrap_or_default();
+    let mut sources: BTreeMap<String, TypeSource> = observed
+        .into_iter()
+        .map(|(concept_type, docs)| (concept_type, TypeSource::Observed(docs)))
+        .collect();
     let mut declared = DeclaredTypes::new();
     if let Some(template) = template {
         for concept_type in declared_concept_types(root, template)? {
-            observed.entry(concept_type).or_default();
+            if concept_type == PROJECTION_TYPE {
+                continue;
+            }
+            sources
+                .entry(concept_type)
+                .or_insert(TypeSource::DeclaredOnly);
         }
-        let types: Vec<&str> = observed.keys().map(String::as_str).collect();
+        let types: Vec<&str> = sources.keys().map(String::as_str).collect();
         declared = declared_types(root, &types, template)?;
     }
     let casts = contract::parse_casts(&options.casts)?;
     let contracts = contract::compile_contracts(
-        &observed,
+        &sources,
         contract::CompileOptions {
             infer_types: options.infer_types,
             casts,
@@ -291,44 +326,190 @@ pub fn build_contracts(root: &Path, options: &SchemaOptions) -> Result<Vec<Contr
         },
     )?;
 
-    let relational = match &options.relational_schema {
-        Some(path) => {
+    let (relational, refs) = match relational_options {
+        RelationalOptions::None => {
+            if !projection_documents.is_empty() {
+                return Err(SchemaError::Projection(format!(
+                    "bundle declares {} projection document(s) but no relational schema; pass \
+                     --relational-schema so the relations can be resolved",
+                    projection_documents.len()
+                )));
+            }
+            return Ok(contracts);
+        }
+        RelationalOptions::Schema { path, refs } => {
             let declared = Path::new(path);
             let resolved = if declared.is_absolute() {
                 declared.to_path_buf()
             } else {
                 root.join(declared)
             };
-            Some(load_relational_schema(&resolved).map_err(SchemaError::Relational)?)
+            (
+                load_relational_schema(&resolved).map_err(SchemaError::Relational)?,
+                refs,
+            )
         }
-        None => None,
     };
-    let concept_types: Vec<&str> = observed.keys().map(String::as_str).collect();
-    let Some(relational) = relational else {
-        if !projection_documents.is_empty() {
-            return Err(SchemaError::Projection(format!(
-                "bundle declares {} projection document(s) but no relational schema; pass \
-                 --relational-schema so the relations can be resolved",
-                projection_documents.len()
-            )));
-        }
-        if options.refs == RefsMode::Embed {
-            return Err(SchemaError::Export(
-                "--refs=embed needs a relational schema to know what to embed".to_owned(),
-            ));
-        }
-        return Ok(contracts);
-    };
+    let concept_types: Vec<&str> = sources.keys().map(String::as_str).collect();
     let projections = relations::parse_projections(
         &projection_documents,
         &relational.foreign_keys,
         &concept_types,
     )?;
     let keyed = relations::apply_references(&contracts, &relational.foreign_keys, false)?;
-    let mut flat = match options.refs {
+    let mut flat = match refs {
         RefsMode::Key => keyed.clone(),
         RefsMode::Embed => relations::apply_references(&contracts, &relational.foreign_keys, true)?,
     };
     flat.extend(relations::compile_projections(&projections, &keyed)?);
     Ok(flat)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use serde_json::json;
+
+    use super::*;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "okf_db_schema_test_{label}_{}_{unique}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn relational_options_refuses_embed_without_schema_before_loading_bundle() {
+        let options = SchemaOptions {
+            refs: RefsMode::Embed,
+            relational_schema: None,
+            ..Default::default()
+        };
+        let err = build_contracts(
+            Path::new("/nonexistent/okf_bundle_must_not_be_touched"),
+            &options,
+        )
+        .expect_err("embed without relational_schema must fail immediately");
+        assert!(
+            matches!(err, SchemaError::Export(ref msg) if msg.contains("--refs=embed needs a relational schema")),
+            "expected early SchemaError::Export, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn declared_only_type_keeps_required_fields_and_projection_is_not_reinserted() {
+        let dir = TestDir::new("declared_empty_and_projection");
+        let schemas = dir.0.join("schemas");
+        fs::create_dir_all(&schemas).unwrap();
+        fs::write(
+            schemas.join("author.md"),
+            "---\ntype: ConceptSpecification\nconcept_type: author\n---\n\n# author\n",
+        )
+        .unwrap();
+        fs::write(
+            schemas.join("author.schema.sql"),
+            "CREATE TABLE author (id VARCHAR, name VARCHAR);",
+        )
+        .unwrap();
+        fs::write(
+            schemas.join("projection.md"),
+            "---\ntype: ConceptSpecification\nconcept_type: Projection\n---\n\n# Projection\n",
+        )
+        .unwrap();
+        fs::write(
+            schemas.join("projection.schema.sql"),
+            "CREATE TABLE Projection (name VARCHAR);",
+        )
+        .unwrap();
+        fs::write(
+            schemas.join("okf.schema.sql"),
+            "CREATE TABLE author (id VARCHAR PRIMARY KEY, name VARCHAR);",
+        )
+        .unwrap();
+        fs::write(
+            dir.0.join("view.md"),
+            "---\ntype: Projection\nname: author_view\nroot: author\n---\n",
+        )
+        .unwrap();
+
+        let options = SchemaOptions {
+            spec_template: Some("schemas/{slug}.md".to_owned()),
+            relational_schema: Some("schemas/okf.schema.sql".to_owned()),
+            exclude: vec!["schemas/**".to_owned()],
+            ..Default::default()
+        };
+        let contracts = build_contracts(&dir.0, &options).expect("build contracts");
+        let names: Vec<&str> = contracts.iter().map(|c| c.concept_type.as_str()).collect();
+        assert_eq!(names, vec!["author", "author_view"]);
+
+        let author = &contracts[0];
+        let id_field = author.fields.iter().find(|f| f.name == "id").unwrap();
+        assert!(id_field.required);
+        assert!(!id_field.nullable);
+        let title_field = author.fields.iter().find(|f| f.name == "title").unwrap();
+        assert!(title_field.required);
+        assert!(!title_field.nullable);
+    }
+
+    #[test]
+    fn embedded_reference_wire_json_and_root_type_cast_error() {
+        let embedded = Node::Ref(Reference::Embedded {
+            meta: ForeignKeyMeta {
+                concept_type: "author".to_owned(),
+                columns: vec!["author_id".to_owned()],
+                referenced_columns: vec!["id".to_owned()],
+            },
+        });
+        assert_eq!(
+            serde_json::to_value(&embedded).unwrap(),
+            json!({
+                "node": "ref",
+                "concept_type": "author",
+                "columns": ["author_id"],
+                "referenced_columns": ["id"],
+                "position": 0,
+                "value": { "node": "scalar", "kind": "string" },
+                "embedded": true,
+            })
+        );
+
+        let mut sources = BTreeMap::new();
+        sources.insert("book".to_owned(), TypeSource::DeclaredOnly);
+        let mut casts = BTreeMap::new();
+        casts.insert("type".to_owned(), CastKind::String);
+        let declared = BTreeMap::new();
+        let err = contract::compile_contracts(
+            &sources,
+            contract::CompileOptions {
+                infer_types: false,
+                casts,
+                declared: &declared,
+            },
+        )
+        .expect_err("casting root 'type' must fail cleanly");
+        assert!(
+            matches!(err, SchemaError::Cast(ref msg) if msg.contains("cannot cast 'type'")),
+            "unexpected error: {err:?}"
+        );
+    }
 }

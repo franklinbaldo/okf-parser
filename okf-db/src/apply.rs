@@ -25,7 +25,7 @@
 //! whose `x` is an explicit YAML `null` keeps it (NULL did not change);
 //! dropping the column removes it.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 
@@ -37,7 +37,8 @@ use serde_json::{Map, Value};
 
 use crate::catalog::{identifier_key, quote_ident, quote_literal};
 use crate::declared::{DeclaredSchema, DeclaredSchemaError, discover_declared_schemas};
-use crate::typed::{ConceptRow, TypedTableError, TypedTablePlan, compile_plan};
+use crate::query::{LockedSandbox, MaterializingDb};
+use crate::typed::{ConceptRow, TypedField, TypedTableError, TypedTablePlan, compile_plan};
 
 const PROTECTED: [(&str, &str); 6] = [
     ("__okf_path", "VARCHAR"),
@@ -128,46 +129,165 @@ pub fn sugar_sql(concept_type: &str, field: &str, from: &str, to: &str) -> Strin
     )
 }
 
+/// Pass-1 structural shape observed for a single authored frontmatter field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObservedShape {
+    NullOnly,
+    Scalar,
+    FlatList,
+    Structured,
+}
+
+impl ObservedShape {
+    fn observe(&mut self, value: &Value) {
+        *self = match (*self, value) {
+            (state, Value::Null) => state,
+            (Self::NullOnly | Self::Scalar, Value::String(_)) => Self::Scalar,
+            (Self::NullOnly | Self::FlatList, value) if flat_list(value) => Self::FlatList,
+            _ => Self::Structured,
+        };
+    }
+}
+
+/// Single authoritative classification for every column/field of a type table,
+/// built once before materialization and immutable afterward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColumnRole {
+    CompilerProtected,
+    DeclaredRawCarrier,
+    DeclaredReadOnly,
+    WritableScalar,
+    WritableList { declared: bool },
+    NonWritableStructured,
+}
+
+impl ColumnRole {
+    const fn is_owned(self) -> bool {
+        matches!(
+            self,
+            Self::CompilerProtected | Self::DeclaredRawCarrier | Self::DeclaredReadOnly
+        )
+    }
+
+    const fn is_writable(self) -> bool {
+        matches!(self, Self::WritableScalar | Self::WritableList { .. })
+    }
+}
+
 /// One type's table: what was materialized and what the script may change.
 struct TypeTable<'a> {
     name: &'a str,
     concepts: Vec<&'a PlannedConcept>,
-    /// Writable scalar or flat-list fields, in column order.
-    fields: Vec<String>,
-    /// Writable fields whose relational type is a list.
-    lists: BTreeSet<String>,
-    /// Compiler-owned columns (plus declared raw carriers).
-    protected: Vec<String>,
-    /// Declared, typed, read-only fields.
-    declared: BTreeSet<String>,
-    /// Fields that are a mapping, nested list, or scalar/list mixture: never writable.
-    structured: BTreeSet<String>,
+    roles: BTreeMap<String, ColumnRole>,
 }
 
-impl TypeTable<'_> {
-    /// The columns whose values the script may not change: the compiler's,
-    /// then the declared fields.
-    fn owned(&self) -> Vec<String> {
-        self.protected
+impl<'a> TypeTable<'a> {
+    fn new_plain(
+        name: &'a str,
+        concepts: Vec<&'a PlannedConcept>,
+        observed: BTreeMap<String, ObservedShape>,
+    ) -> Self {
+        let mut roles = Self::base_roles();
+        for (field, shape) in observed {
+            let role = match shape {
+                ObservedShape::NullOnly | ObservedShape::Scalar => ColumnRole::WritableScalar,
+                ObservedShape::FlatList => ColumnRole::WritableList { declared: false },
+                ObservedShape::Structured => ColumnRole::NonWritableStructured,
+            };
+            roles.insert(field, role);
+        }
+        Self {
+            name,
+            concepts,
+            roles,
+        }
+    }
+
+    fn new_declared(
+        name: &'a str,
+        concepts: Vec<&'a PlannedConcept>,
+        observed: BTreeMap<String, ObservedShape>,
+        plan: &TypedTablePlan,
+    ) -> Self {
+        let mut roles = Self::base_roles();
+        let mut declared_keys = HashSet::new();
+        for field in &plan.fields {
+            match field {
+                TypedField::Declared {
+                    name,
+                    raw_name,
+                    logical_type,
+                    ..
+                } => {
+                    declared_keys.insert(identifier_key(name));
+                    if logical_type.is_list() {
+                        roles.insert(name.clone(), ColumnRole::WritableList { declared: true });
+                    } else {
+                        roles.insert(raw_name.clone(), ColumnRole::DeclaredRawCarrier);
+                        roles.insert(name.clone(), ColumnRole::DeclaredReadOnly);
+                    }
+                }
+                TypedField::Undeclared { name } => {
+                    roles.insert(name.clone(), ColumnRole::WritableScalar);
+                }
+            }
+        }
+        // Any undeclared field omitted from `plan.fields` (including flat
+        // lists on declared types!) must remain non-writable so an ALTER TABLE
+        // ADD COLUMN cannot overwrite authored structured/list data.
+        for (field, shape) in observed {
+            if declared_keys.contains(&identifier_key(&field)) {
+                continue;
+            }
+            if matches!(shape, ObservedShape::FlatList | ObservedShape::Structured) {
+                roles
+                    .entry(field)
+                    .or_insert(ColumnRole::NonWritableStructured);
+            }
+        }
+        Self {
+            name,
+            concepts,
+            roles,
+        }
+    }
+
+    fn base_roles() -> BTreeMap<String, ColumnRole> {
+        PROTECTED
             .iter()
-            .chain(&self.declared)
-            .cloned()
+            .map(|(name, _)| ((*name).to_owned(), ColumnRole::CompilerProtected))
             .collect()
+    }
+
+    /// The columns whose values the script may not change.
+    fn owned(&self) -> Vec<String> {
+        self.roles
+            .iter()
+            .filter(|(_, role)| role.is_owned())
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    fn writable_fields(&self) -> impl Iterator<Item = (&String, ColumnRole)> {
+        self.roles
+            .iter()
+            .filter(|(_, role)| role.is_writable())
+            .map(|(name, role)| (name, *role))
     }
 
     fn refuse_owned(&self, column: &str, what: &str) -> PlanError {
         let name = self.name;
-        PlanError::Contract(if self.declared.contains(column) {
-            format!(
+        let message = match self.roles.get(column) {
+            Some(ColumnRole::DeclaredReadOnly) => format!(
                 "the script {what} declared field `{name}`.`{column}`; declared fields are \
                  read-only with --spec-template (run apply without it to edit them as text)"
-            )
-        } else {
-            format!(
+            ),
+            _ => format!(
                 "the script {what} protected column `{name}`.`{column}`; apply owns the \
                  `__okf_*` columns"
-            )
-        })
+            ),
+        };
+        PlanError::Contract(message)
     }
 }
 
@@ -230,7 +350,7 @@ fn insert(
     Ok(())
 }
 
-/// The authored list values of a declared list field, or NULL.
+/// Whether `value` is a flat list of strings/nulls.
 fn flat_list(value: &Value) -> bool {
     matches!(value, Value::Array(items) if items.iter().all(|item| matches!(item, Value::String(_) | Value::Null)))
 }
@@ -250,13 +370,18 @@ fn raw_list(value: Option<&Value>) -> DbValue {
     strings.map_or(DbValue::Null, json_list)
 }
 
-fn declared_value(frontmatter: &Map<String, Value>, field: &str, list: bool) -> DbValue {
+fn declared_entry<'f>(
+    frontmatter: &'f Map<String, Value>,
+    field: &str,
+) -> Option<(&'f String, &'f Value)> {
     let wanted = identifier_key(field);
-    let value = frontmatter
+    frontmatter
         .iter()
         .find(|(key, _)| identifier_key(key) == wanted)
-        .map(|(_, value)| value);
-    if list { raw_list(value) } else { text(value) }
+}
+
+fn declared_value<'f>(frontmatter: &'f Map<String, Value>, field: &str) -> Option<&'f Value> {
+    declared_entry(frontmatter, field).map(|(_, value)| value)
 }
 
 fn create(connection: &Connection, name: &str, columns: &[String]) -> Result<(), PlanError> {
@@ -277,13 +402,13 @@ fn materialize_plain(connection: &Connection, table: &TypeTable<'_>) -> Result<(
         .iter()
         .map(|(name, kind)| ((*name).to_owned(), (*kind).to_owned()))
         .collect();
-    columns.extend(table.fields.iter().map(|field| {
-        let kind = if table.lists.contains(field) {
-            "VARCHAR[]"
-        } else {
-            "VARCHAR"
+    let writable: Vec<(&String, ColumnRole)> = table.writable_fields().collect();
+    columns.extend(writable.iter().map(|(field, role)| {
+        let kind = match role {
+            ColumnRole::WritableList { .. } => "VARCHAR[]",
+            _ => "VARCHAR",
         };
-        (field.clone(), kind.to_owned())
+        ((*field).clone(), kind.to_owned())
     }));
     let definition: Vec<String> = columns
         .iter()
@@ -296,12 +421,11 @@ fn materialize_plain(connection: &Connection, table: &TypeTable<'_>) -> Result<(
         &columns,
         table.concepts.iter().map(|concept| {
             let mut row = protected_values(concept);
-            row.extend(table.fields.iter().map(|field| {
-                if table.lists.contains(field) {
-                    raw_list(concept.frontmatter.get(field))
-                } else {
-                    text(concept.frontmatter.get(field))
+            row.extend(writable.iter().map(|(field, role)| match role {
+                ColumnRole::WritableList { .. } => {
+                    raw_list(concept.frontmatter.get(field.as_str()))
                 }
+                _ => text(concept.frontmatter.get(field.as_str())),
             }));
             row
         }),
@@ -330,42 +454,47 @@ fn materialize_typed(
     let writable_list_keys: HashSet<String> = plan
         .fields
         .iter()
-        .filter_map(|field| {
-            field.declared.as_ref().and_then(|declared| {
-                (declared.logical_type.raw_sql_type() == "VARCHAR[]")
-                    .then(|| identifier_key(&field.name))
-            })
+        .filter_map(|field| match field {
+            TypedField::Declared {
+                name, logical_type, ..
+            } if logical_type.is_list() => Some(identifier_key(name)),
+            _ => None,
         })
         .collect();
     for field in &plan.fields {
-        match &field.declared {
-            None => {
-                definition.push(format!("{} VARCHAR", quote_ident(&field.name)));
-                columns.push((field.name.clone(), "VARCHAR".to_owned()));
+        match field {
+            TypedField::Undeclared { name } => {
+                definition.push(format!("{} VARCHAR", quote_ident(name)));
+                columns.push((name.clone(), "VARCHAR".to_owned()));
             }
-            Some(declared) => {
-                let raw_type = declared.logical_type.raw_sql_type();
-                if raw_type == "VARCHAR[]" {
+            TypedField::Declared {
+                name,
+                raw_name,
+                logical_type,
+                ..
+            } => {
+                let raw_type = logical_type.raw_sql_type();
+                if logical_type.is_list() {
                     let nullable = declared_columns
-                        .get(&identifier_key(&field.name))
+                        .get(&identifier_key(name))
                         .is_none_or(|column| column.nullable);
                     definition.push(format!(
                         "{} {}{}",
-                        quote_ident(&field.name),
-                        declared.logical_type.sql,
+                        quote_ident(name),
+                        logical_type.sql,
                         if nullable { "" } else { " NOT NULL" }
                     ));
-                    columns.push((field.name.clone(), raw_type.to_owned()));
+                    columns.push((name.clone(), raw_type.to_owned()));
                 } else {
-                    definition.push(format!("{} {raw_type}", quote_ident(&declared.raw_name)));
+                    definition.push(format!("{} {raw_type}", quote_ident(raw_name)));
                     definition.push(format!(
                         "{} {} GENERATED ALWAYS AS (TRY_CAST({} AS {})) VIRTUAL",
-                        quote_ident(&field.name),
-                        declared.logical_type.sql,
-                        quote_ident(&declared.raw_name),
-                        declared.logical_type.sql
+                        quote_ident(name),
+                        logical_type.sql,
+                        quote_ident(raw_name),
+                        logical_type.sql
                     ));
-                    columns.push((declared.raw_name.clone(), raw_type.to_owned()));
+                    columns.push((raw_name.clone(), raw_type.to_owned()));
                 }
             }
         }
@@ -390,18 +519,14 @@ fn materialize_typed(
         &columns,
         table.concepts.iter().map(|concept| {
             let mut row = protected_values(concept);
-            row.extend(plan.fields.iter().map(|field| match &field.declared {
-                None => {
-                    if table.lists.contains(&field.name) {
-                        raw_list(concept.frontmatter.get(&field.name))
-                    } else {
-                        text(concept.frontmatter.get(&field.name))
-                    }
+            row.extend(plan.fields.iter().map(|field| match field {
+                TypedField::Undeclared { name } => text(concept.frontmatter.get(name)),
+                TypedField::Declared {
+                    name, logical_type, ..
+                } if logical_type.is_list() => raw_list(declared_value(&concept.frontmatter, name)),
+                TypedField::Declared { name, .. } => {
+                    text(declared_value(&concept.frontmatter, name))
                 }
-                Some(declared) if declared.logical_type.raw_sql_type() == "VARCHAR[]" => {
-                    raw_list(concept.frontmatter.get(&field.name))
-                }
-                Some(_) => declared_value(&concept.frontmatter, &field.name, false),
             }));
             row
         }),
@@ -534,6 +659,44 @@ fn writable_rows(
     Ok(out)
 }
 
+/// A materialized, snapshotted, and locked apply sandbox ready to run the
+/// caller's SQL script once.
+struct SnapshottedSandbox<'a> {
+    sandbox: LockedSandbox,
+    tables: Vec<TypeTable<'a>>,
+    before: Vec<BTreeMap<String, Vec<Option<String>>>>,
+}
+
+impl<'a> SnapshottedSandbox<'a> {
+    fn capture_and_lock(
+        db: MaterializingDb,
+        tables: Vec<TypeTable<'a>>,
+    ) -> Result<Self, PlanError> {
+        let before: Vec<BTreeMap<String, Vec<Option<String>>>> = tables
+            .iter()
+            .map(|table| rows(db.connection(), table.name, &table.owned()))
+            .collect::<Result<_, _>>()?;
+        let sandbox = db.lock()?;
+        Ok(Self {
+            sandbox,
+            tables,
+            before,
+        })
+    }
+
+    fn execute_and_compile(self, sql: &str) -> Result<Vec<ConceptChanges>, PlanError> {
+        self.sandbox
+            .execute_script(sql)
+            .map_err(PlanError::Script)?;
+        let mut changes = Vec::new();
+        for (table, owned_before) in self.tables.iter().zip(self.before) {
+            changes.extend(compile(self.sandbox.connection(), table, &owned_before)?);
+        }
+        changes.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(changes)
+    }
+}
+
 /// Plan an apply: run `sql` over `concepts` and read the changes back.
 pub fn plan_apply(
     root: &Path,
@@ -556,15 +719,12 @@ pub fn plan_apply(
         }
         None => BTreeMap::new(),
     };
-    let connection = Connection::open_in_memory()?;
+    let db = MaterializingDb::open_in_memory()?;
     // Typed columns cast in UTC, whatever the session would say.
-    let _ = connection.execute_batch("SET TimeZone = 'UTC'");
+    db.connection().execute_batch("SET TimeZone = 'UTC'")?;
     let mut tables = Vec::with_capacity(by_type.len());
     for (name, members) in by_type {
-        let mut scalar = BTreeSet::new();
-        let mut lists = BTreeSet::new();
-        let mut nulls = BTreeSet::new();
-        let mut structured = BTreeSet::new();
+        let mut observed: BTreeMap<String, ObservedShape> = BTreeMap::new();
         for concept in &members {
             for (key, value) in &concept.frontmatter {
                 if is_reserved(key) {
@@ -573,43 +733,20 @@ pub fn plan_apply(
                         field: key.clone(),
                     });
                 }
-                match value {
-                    Value::String(_) => {
-                        scalar.insert(key.clone());
-                    }
-                    Value::Null => {
-                        nulls.insert(key.clone());
-                    }
-                    value if flat_list(value) => {
-                        lists.insert(key.clone());
-                    }
-                    _ => {
-                        structured.insert(key.clone());
-                    }
-                }
+                observed
+                    .entry(key.clone())
+                    .or_insert(ObservedShape::NullOnly)
+                    .observe(value);
             }
         }
-        for field in scalar.intersection(&lists) {
-            structured.insert(field.clone());
-        }
-        let mut writable = scalar.clone();
-        writable.extend(lists.iter().cloned());
-        writable.extend(nulls);
-        let list_fields: BTreeSet<String> = lists.difference(&structured).cloned().collect();
-        let mut table = TypeTable {
-            name,
-            fields: writable.difference(&structured).cloned().collect(),
-            lists: list_fields,
-            concepts: members,
-            protected: PROTECTED.iter().map(|(n, _)| (*n).to_owned()).collect(),
-            declared: BTreeSet::new(),
-            structured,
-        };
-        match declarations.get(name) {
-            None => materialize_plain(&connection, &table)?,
+        let table = match declarations.get(name) {
+            None => {
+                let table = TypeTable::new_plain(name, members, observed);
+                materialize_plain(db.connection(), &table)?;
+                table
+            }
             Some(declaration) => {
-                let rows: Vec<ConceptRow<'_>> = table
-                    .concepts
+                let rows: Vec<ConceptRow<'_>> = members
                     .iter()
                     .map(|concept| ConceptRow {
                         path: &concept.path,
@@ -624,57 +761,14 @@ pub fn plan_apply(
                         concept_type: name.to_owned(),
                         error,
                     })?;
-                materialize_typed(&connection, &table, &plan, declaration)?;
-                table.fields = plan
-                    .fields
-                    .iter()
-                    .filter(|field| {
-                        field.declared.as_ref().is_none_or(|declared| {
-                            declared.logical_type.raw_sql_type() == "VARCHAR[]"
-                        })
-                    })
-                    .map(|field| field.name.clone())
-                    .collect();
-                for field in &plan.fields {
-                    if let Some(declared) = &field.declared {
-                        if declared.logical_type.raw_sql_type() == "VARCHAR[]" {
-                            table.lists.insert(field.name.clone());
-                        } else {
-                            table.declared.insert(field.name.clone());
-                            table.protected.push(declared.raw_name.clone());
-                        }
-                    }
-                }
-                let declared_keys: HashSet<String> = plan
-                    .fields
-                    .iter()
-                    .filter(|field| field.declared.is_some())
-                    .map(|field| identifier_key(&field.name))
-                    .collect();
+                let table = TypeTable::new_declared(name, members, observed, &plan);
+                materialize_typed(db.connection(), &table, &plan, declaration)?;
                 table
-                    .structured
-                    .retain(|name| !declared_keys.contains(&identifier_key(name)));
             }
-        }
+        };
         tables.push(table);
     }
-    let before: Vec<BTreeMap<String, Vec<Option<String>>>> = tables
-        .iter()
-        .map(|table| rows(&connection, table.name, &table.owned()))
-        .collect::<Result<_, _>>()?;
-    connection.execute_batch(
-        "SET enable_external_access = false;
-         SET autoinstall_known_extensions = false;
-         SET autoload_known_extensions = false;
-         SET lock_configuration = true;",
-    )?;
-    connection.execute_batch(sql).map_err(PlanError::Script)?;
-    let mut changes = Vec::new();
-    for (table, owned_before) in tables.iter().zip(before) {
-        changes.extend(compile(&connection, table, &owned_before)?);
-    }
-    changes.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(changes)
+    SnapshottedSandbox::capture_and_lock(db, tables)?.execute_and_compile(sql)
 }
 
 /// Read one type's final table back as field changes.
@@ -698,9 +792,10 @@ fn compile(
         return Err(table.refuse_owned(column, "removed"));
     }
     let structured: HashMap<String, &String> = table
-        .structured
+        .roles
         .iter()
-        .map(|field| (identifier_key(field), field))
+        .filter(|(_, role)| **role == ColumnRole::NonWritableStructured)
+        .map(|(field, _)| (identifier_key(field), field))
         .collect();
     let owned_names: HashSet<&str> = owned.iter().map(String::as_str).collect();
     let mut writable = Vec::new();
@@ -735,26 +830,44 @@ fn compile(
     }
     let after = writable_rows(connection, name, &writable)?;
     let removed: Vec<&String> = table
-        .fields
-        .iter()
+        .writable_fields()
+        .map(|(field, _)| field)
         .filter(|field| !present.contains(field.as_str()))
         .collect();
     let mut changes = Vec::new();
     for concept in &table.concepts {
         let mut fields: Vec<(String, Option<Value>)> = Vec::new();
         for field in &removed {
-            if concept.frontmatter.contains_key(field.as_str()) {
+            if matches!(
+                table.roles.get(field.as_str()),
+                Some(ColumnRole::WritableList { declared: true })
+            ) {
+                if let Some((authored_key, _)) = declared_entry(&concept.frontmatter, field) {
+                    fields.push((authored_key.clone(), None));
+                }
+            } else if concept.frontmatter.contains_key(field.as_str()) {
                 fields.push(((*field).clone(), None));
             }
         }
         let values = &after[&concept.concept_id];
         for (column, value) in writable.iter().zip(values) {
-            let authored = concept.frontmatter.get(column);
+            let declared_list = matches!(
+                table.roles.get(column.as_str()),
+                Some(ColumnRole::WritableList { declared: true })
+            );
+            let (target_key, authored) = if declared_list {
+                match declared_entry(&concept.frontmatter, column) {
+                    Some((key, value)) => (key.as_str(), Some(value)),
+                    None => (column.as_str(), None),
+                }
+            } else {
+                (column.as_str(), concept.frontmatter.get(column))
+            };
             match (value, authored) {
                 (Some(value), Some(old)) if value == old => {}
-                (Some(value), _) => fields.push((column.clone(), Some(value.clone()))),
+                (Some(value), _) => fields.push((target_key.to_owned(), Some(value.clone()))),
                 (None, Some(Value::Null)) | (None, None) => {}
-                (None, Some(_)) => fields.push((column.clone(), None)),
+                (None, Some(_)) => fields.push((target_key.to_owned(), None)),
             }
         }
         if !fields.is_empty() {
@@ -953,5 +1066,64 @@ mod tests {
             sugar_sql("Nota Técnica", "st\"atus", "it's", "b"),
             "UPDATE \"Nota Técnica\" SET \"st\"\"atus\" = 'b' WHERE \"st\"\"atus\" = 'it''s'"
         );
+    }
+
+    #[test]
+    fn undeclared_flat_list_on_declared_type_cannot_be_overwritten_via_add_column() {
+        let dir = std::env::temp_dir().join(format!("okf-apply-flat-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("specs")).unwrap();
+        std::fs::write(
+            dir.join("specs/rotina.schema.sql"),
+            "CREATE TABLE \"Rotina\" (custo DECIMAL(18,2), Tags VARCHAR[]);\n",
+        )
+        .unwrap();
+
+        let items = vec![
+            concept(
+                "r1.md",
+                "Rotina",
+                json!({
+                    "type": "Rotina",
+                    "custo": "10.50",
+                    "tags": ["1", "2"],
+                    "extra_list": ["a", "b"]
+                }),
+            ),
+            concept(
+                "r2.md",
+                "Rotina",
+                json!({
+                    "type": "Rotina",
+                    "custo": "20.00"
+                }),
+            ),
+        ];
+
+        // Bypass attempt: add a scalar column matching the undeclared flat list `extra_list`.
+        let err = plan_apply(
+            &dir,
+            &items,
+            "ALTER TABLE \"Rotina\" ADD COLUMN extra_list VARCHAR; UPDATE \"Rotina\" SET extra_list = 'boom'",
+            Some("specs/{slug}.md"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("structured (list or mapping)"),
+            "expected structured refusal, got: {err}"
+        );
+
+        // Case-insensitive match on declared list column `Tags` authored as `tags`.
+        let list_ok = plan_apply(
+            &dir,
+            &items,
+            "UPDATE \"Rotina\" SET Tags = list_append(Tags, '3') WHERE Tags IS NOT NULL",
+            Some("specs/{slug}.md"),
+        )
+        .unwrap();
+        assert_eq!(list_ok, [list_change("r1.md", "tags", &["1", "2", "3"])]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

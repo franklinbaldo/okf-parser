@@ -5,8 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from typing import Self
 
-from pydantic import BaseModel, ConfigDict, TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter, model_validator
 
 from okf_parser.digests import canonical_json
 
@@ -88,6 +89,13 @@ class LinkRecord(BaseModel):
     """Producing mechanism, e.g. ``"body"``. Always category ``structural``
     (RFC 0022): a navigation link, never a semantic, epistemic, or
     provenance assertion. Consumers must not infer such meaning from it."""
+
+    @model_validator(mode="after")
+    def _validate_target_existence(self) -> Self:
+        if not self.exists and self.target_id is not None:
+            msg = "non-existent LinkRecord must have target_id=None"
+            raise ValueError(msg)
+        return self
 
 
 class ParsedDocument(BaseModel):

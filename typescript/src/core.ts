@@ -2,7 +2,7 @@ import { readFile, readdir, lstat } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parsedDigest, sourceDigest } from "./digests.js";
-import { rustLoadBundle } from "./rust-core.js";
+import { type EngineSelection, resolveEngine, rustLoadBundle } from "./rust-core.js";
 
 import MarkdownIt from "markdown-it";
 
@@ -89,7 +89,7 @@ export interface LoadOptions {
   readonly rustCore?: string;
 }
 
-function compareDiagnostics(left: Diagnostic, right: Diagnostic): number {
+export function compareDiagnostics(left: Diagnostic, right: Diagnostic): number {
   return [left.path, left.severity, left.code, left.message]
     .join("\u0000")
     .localeCompare([right.path, right.severity, right.code, right.message].join("\u0000"), "en");
@@ -198,6 +198,25 @@ const markdown = new MarkdownIt("commonmark");
 const DEFAULT_READ_CONCURRENCY = 32;
 const MAX_READ_CONCURRENCY = 256;
 
+export function validateReadConcurrency(value: number | undefined): number {
+  const readConcurrency = value ?? DEFAULT_READ_CONCURRENCY;
+  if (
+    !Number.isSafeInteger(readConcurrency) ||
+    readConcurrency < 1 ||
+    readConcurrency > MAX_READ_CONCURRENCY
+  ) {
+    throw new OkfParserError(
+      "OKF_READ_CONCURRENCY",
+      `read concurrency must be an integer from 1 through ${MAX_READ_CONCURRENCY}`,
+    );
+  }
+  return readConcurrency;
+}
+
+export function normalizeConceptType(rawType: FrontmatterValue | undefined): string {
+  return typeof rawType === "string" ? rawType.trim() : "";
+}
+
 const nullTag = {
   tag: "tag:yaml.org,2002:null",
   default: true,
@@ -212,10 +231,17 @@ function isFrontmatterDelimiter(line: string): boolean {
   return normalized.startsWith("---") && /^[ \t]*$/u.test(normalized.slice(3));
 }
 
-function splitFrontmatterSource(content: string): readonly [string, string] | null {
+export type FrontmatterSplit =
+  | { readonly kind: "absent"; readonly body: string }
+  | { readonly kind: "unterminated" }
+  | { readonly kind: "present"; readonly yaml: string; readonly body: string };
+
+export function splitFrontmatterSource(content: string): FrontmatterSplit {
   const normalized = content.startsWith("\uFEFF") ? content.slice(1) : content;
   const openingEnd = normalized.indexOf("\n");
-  if (openingEnd < 0 || !isFrontmatterDelimiter(normalized.slice(0, openingEnd + 1))) return null;
+  if (openingEnd < 0 || !isFrontmatterDelimiter(normalized.slice(0, openingEnd + 1))) {
+    return { kind: "absent", body: normalized };
+  }
 
   let cursor = openingEnd + 1;
   while (cursor <= normalized.length) {
@@ -227,12 +253,16 @@ function splitFrontmatterSource(content: string): readonly [string, string] | nu
         blockEnd -= 1;
         if (blockEnd > openingEnd + 1 && normalized[blockEnd - 1] === "\r") blockEnd -= 1;
       }
-      return [normalized.slice(openingEnd + 1, blockEnd), normalized.slice(lineEnd)];
+      return {
+        kind: "present",
+        yaml: normalized.slice(openingEnd + 1, blockEnd),
+        body: normalized.slice(lineEnd),
+      };
     }
     if (newline < 0) break;
     cursor = lineEnd;
   }
-  return null;
+  return { kind: "unterminated" };
 }
 
 function messageOf(error: unknown): string {
@@ -254,14 +284,14 @@ async function readUtf8(filePath: string): Promise<string> {
 }
 
 export type ReadUtf8Result =
-  | { readonly filePath: string; readonly text: string; readonly error?: never }
-  | { readonly filePath: string; readonly text?: never; readonly error: unknown };
+  | { readonly ok: true; readonly filePath: string; readonly text: string; readonly error?: never }
+  | { readonly ok: false; readonly filePath: string; readonly text?: never; readonly error: unknown };
 
 async function readUtf8Result(filePath: string): Promise<ReadUtf8Result> {
   try {
-    return { filePath, text: await readUtf8(filePath) };
+    return { ok: true, filePath, text: await readUtf8(filePath) };
   } catch (error) {
-    return { filePath, error };
+    return { ok: false, filePath, error };
   }
 }
 
@@ -271,6 +301,12 @@ export async function* readUtf8Ordered(
   signal?: AbortSignal,
   read: (filePath: string) => Promise<ReadUtf8Result> = readUtf8Result,
 ): AsyncGenerator<ReadUtf8Result> {
+  if (!Number.isSafeInteger(concurrency) || concurrency < 1) {
+    throw new OkfParserError(
+      "OKF_READ_CONCURRENCY",
+      "read concurrency must be a positive integer",
+    );
+  }
   const pending = new Map<number, Promise<ReadUtf8Result>>();
   let next = 0;
 
@@ -284,15 +320,22 @@ export async function* readUtf8Ordered(
     }
   };
 
-  signal?.throwIfAborted();
-  schedule();
-  for (let index = 0; index < paths.length; index += 1) {
+  try {
     signal?.throwIfAborted();
-    const result = await pending.get(index);
-    signal?.throwIfAborted();
-    pending.delete(index);
     schedule();
-    if (result !== undefined) yield result;
+    for (let index = 0; index < paths.length; index += 1) {
+      signal?.throwIfAborted();
+      const result = await pending.get(index);
+      signal?.throwIfAborted();
+      pending.delete(index);
+      schedule();
+      if (result !== undefined) yield result;
+    }
+  } finally {
+    for (const inFlight of pending.values()) {
+      void inFlight.catch(() => undefined);
+    }
+    pending.clear();
   }
 }
 
@@ -369,12 +412,12 @@ function optionalText(frontmatter: Readonly<Record<string, FrontmatterValue>>, k
 export function parseDocumentContent(content: string, documentPath = "<memory>"): ParsedDocument {
   const sourceIdentity = sourceDigest(content);
   const split = splitFrontmatterSource(content);
-  if (split === null) {
+  if (split.kind !== "present") {
     throw new DocumentParseError("concept must start with YAML frontmatter delimited by ---", {
       path: documentPath,
     });
   }
-  const [frontmatterBlock, body] = split;
+  const { yaml: frontmatterBlock, body } = split;
   let frontmatter: Readonly<Record<string, FrontmatterValue>>;
   try {
     frontmatter = parseFrontmatterBlock(frontmatterBlock);
@@ -384,8 +427,7 @@ export function parseDocumentContent(content: string, documentPath = "<memory>")
     }
     throw error;
   }
-  const rawType = frontmatter.type;
-  const conceptType = typeof rawType === "string" ? rawType.trim() : "";
+  const conceptType = normalizeConceptType(frontmatter.type);
   return Object.freeze({
     path: documentPath,
     frontmatter,
@@ -413,11 +455,15 @@ export async function parseDocument(input: string | URL): Promise<ParsedDocument
 export function splitOptionalFrontmatter(
   content: string,
 ): readonly [Readonly<Record<string, FrontmatterValue>> | null, string] {
-  const normalized = content.startsWith("\uFEFF") ? content.slice(1) : content;
-  if (!normalized.startsWith("---")) return [null, normalized];
-  const split = splitFrontmatterSource(normalized);
-  if (split === null) throw new DocumentParseError("invalid YAML frontmatter delimiters");
-  return [parseFrontmatterBlock(split[0]), split[1]];
+  const split = splitFrontmatterSource(content);
+  switch (split.kind) {
+    case "absent":
+      return [null, split.body];
+    case "unterminated":
+      throw new DocumentParseError("invalid YAML frontmatter delimiters");
+    case "present":
+      return [parseFrontmatterBlock(split.yaml), split.body];
+  }
 }
 
 export function isReservedDocument(filePath: string): boolean {
@@ -517,102 +563,225 @@ function toPosix(value: string): string {
 
 interface ExclusionRule {
   readonly expression: RegExp;
-  readonly negated: boolean;
-  readonly directoryOnly: boolean;
+  readonly action: "exclude" | "include";
+  readonly target: "any" | "directory_only";
+}
+
+type GlobLexerState =
+  | { readonly kind: "normal" }
+  | { readonly kind: "escaped" }
+  | {
+      readonly kind: "char_class";
+      readonly startIndex: number;
+      readonly negated: boolean;
+      readonly content: string;
+      readonly escaped: boolean;
+      readonly hasAnyChar: boolean;
+      readonly checkpointRaw: string;
+      readonly checkpointRegex: string;
+    };
+
+interface CompiledSegment {
+  readonly raw: string;
+  readonly regex: string;
+  readonly isDoubleStar: boolean;
 }
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 }
 
+function isEscapedAt(text: string, index: number): boolean {
+  let backslashes = 0;
+  for (let cursor = index - 1; cursor >= 0 && text[cursor] === "\\"; cursor -= 1) {
+    backslashes += 1;
+  }
+  return backslashes % 2 === 1;
+}
+
 function stripTrailingSpace(pattern: string): string {
   let end = pattern.length;
   while (end > 0 && pattern[end - 1] === " ") {
-    let escapes = 0;
-    while (end - 2 - escapes >= 0 && pattern[end - 2 - escapes] === "\\") escapes += 1;
-    if (escapes % 2 === 1) break;
+    if (isEscapedAt(pattern, end - 1)) break;
     end -= 1;
   }
   return pattern.slice(0, end);
 }
 
-function classExpression(pattern: string, index: number): readonly [string, number] | null {
-  let end = index + 1;
-  if (end < pattern.length && (pattern[end] === "!" || pattern[end] === "^")) end += 1;
-  if (end < pattern.length && pattern[end] === "]") end += 1;
-  while (end < pattern.length && pattern[end] !== "]") end += 1;
-  if (end >= pattern.length) return null;
-  const body = pattern.slice(index + 1, end);
-  return [`[${body.startsWith("!") ? `^${body.slice(1)}` : body}]`, end + 1] as const;
+function escapeCharClassLiteral(character: string): string {
+  return character === "]" || character === "\\" || character === "-" || character === "^" || character === "["
+    ? `\\${character}`
+    : character;
 }
 
-function segmentExpression(segment: string): string {
-  let expression = "";
-  let index = 0;
-  while (index < segment.length) {
-    const character = segment[index] ?? "";
-    if (character === "\\" && index + 1 < segment.length) {
-      expression += escapeRegExp(segment[index + 1] ?? "");
-      index += 2;
-      continue;
-    }
-    if (character === "*") {
-      expression += "[^/]*";
-    } else if (character === "?") {
-      expression += "[^/]";
-    } else if (character === "[") {
-      const translated = classExpression(segment, index);
-      if (translated !== null) {
-        expression += translated[0];
-        index = translated[1];
-        continue;
+function compileGlobBody(line: string): { readonly anchored: boolean; readonly body: string } {
+  const segments: CompiledSegment[] = [];
+  let currentRaw = "";
+  let currentRegex = "";
+  let hasLeadingSlash = false;
+  let state = { kind: "normal" } as GlobLexerState;
+
+  const pushSegment = (): void => {
+    segments.push({
+      raw: currentRaw,
+      regex: currentRegex,
+      isDoubleStar: currentRaw === "**",
+    });
+    currentRaw = "";
+    currentRegex = "";
+  };
+
+  for (let index = 0; index < line.length; index += 1) {
+    const character = line[index] ?? "";
+    const current = state;
+
+    switch (current.kind) {
+      case "escaped": {
+        currentRaw += `\\${character}`;
+        currentRegex += escapeRegExp(character);
+        state = { kind: "normal" };
+        break;
       }
-      expression += escapeRegExp(character);
-    } else {
-      expression += escapeRegExp(character);
+      case "char_class": {
+        if (character === "/") {
+          index = current.startIndex;
+          currentRaw = `${current.checkpointRaw}[`;
+          currentRegex = `${current.checkpointRegex}\\[`;
+          state = { kind: "normal" };
+          break;
+        }
+        if (current.escaped) {
+          state = {
+            ...current,
+            content: `${current.content}${escapeCharClassLiteral(character)}`,
+            escaped: false,
+            hasAnyChar: true,
+          };
+          break;
+        }
+        if (character === "\\") {
+          state = { ...current, escaped: true };
+          break;
+        }
+        if (!current.hasAnyChar && !current.negated && (character === "!" || character === "^")) {
+          state = { ...current, negated: true };
+          break;
+        }
+        if (character === "]" && !current.hasAnyChar) {
+          state = {
+            ...current,
+            content: `${current.content}\\]`,
+            hasAnyChar: true,
+          };
+          break;
+        }
+        if (character === "]" && current.hasAnyChar) {
+          const classRegex = current.negated ? `[^/${current.content}]` : `[${current.content}]`;
+          currentRaw += `[${current.negated ? "!" : ""}${current.content}]`;
+          currentRegex += classRegex;
+          state = { kind: "normal" };
+          break;
+        }
+        state = {
+          ...current,
+          content: `${current.content}${character}`,
+          hasAnyChar: true,
+        };
+        break;
+      }
+      case "normal": {
+        if (character === "/") {
+          if (index === 0 && segments.length === 0 && currentRaw === "") {
+            hasLeadingSlash = true;
+          } else {
+            pushSegment();
+          }
+          break;
+        }
+        if (character === "\\") {
+          state = { kind: "escaped" };
+          break;
+        }
+        if (character === "[") {
+          state = {
+            kind: "char_class",
+            startIndex: index,
+            negated: false,
+            content: "",
+            escaped: false,
+            hasAnyChar: false,
+            checkpointRaw: currentRaw,
+            checkpointRegex: currentRegex,
+          };
+          break;
+        }
+        if (character === "*") {
+          currentRaw += "*";
+          currentRegex += "[^/]*";
+          break;
+        }
+        if (character === "?") {
+          currentRaw += "?";
+          currentRegex += "[^/]";
+          break;
+        }
+        currentRaw += character;
+        currentRegex += escapeRegExp(character);
+        break;
+      }
     }
-    index += 1;
-  }
-  return expression;
-}
 
-function bodyExpression(pattern: string): string {
-  const segments = pattern.split("/");
-  let expression = "";
+    if (index === line.length - 1 && state.kind === "char_class") {
+      index = state.startIndex;
+      currentRaw = `${state.checkpointRaw}[`;
+      currentRegex = `${state.checkpointRegex}\\[`;
+      state = { kind: "normal" };
+    }
+  }
+
+  if (state.kind === "escaped") {
+    currentRaw += "\\";
+    currentRegex += "\\\\";
+  }
+  pushSegment();
+
+  const anchored = hasLeadingSlash || segments.length > 1;
+  let body = "";
   for (let index = 0; index < segments.length; index += 1) {
-    const segment = segments[index] ?? "";
+    const segment = segments[index];
+    if (segment === undefined) continue;
     const last = index === segments.length - 1;
-    if (segment === "**") {
+    if (segment.isDoubleStar) {
       // Absorb the following separator so `**/vendor` also matches `vendor`,
       // the zero-directory case.
-      expression += last ? ".*" : "(?:[^/]+/)*";
+      body += last ? ".*" : "(?:[^/]+/)*";
       continue;
     }
-    expression += segmentExpression(segment);
-    if (!last) expression += "/";
+    body += segment.regex;
+    if (!last) body += "/";
   }
-  return expression;
+  return { anchored, body };
 }
 
 function compilePattern(pattern: string): ExclusionRule | null {
   let line = stripTrailingSpace(pattern);
   if (line === "" || line.startsWith("#")) return null;
-  const negated = line.startsWith("!");
+  const action: ExclusionRule["action"] = line.startsWith("!") ? "include" : "exclude";
   // A leading `\` escapes the `!` or `#` that would otherwise be syntax.
-  if (negated || (line.startsWith("\\") && (line[1] === "#" || line[1] === "!"))) {
+  if (action === "include" || (line.startsWith("\\") && (line[1] === "#" || line[1] === "!"))) {
     line = line.slice(1);
   }
-  const directoryOnly = line.endsWith("/") && !line.endsWith("\\/");
+  const directoryOnly = line.endsWith("/") && !isEscapedAt(line, line.length - 1);
   if (directoryOnly) line = line.slice(0, -1);
   if (line === "") return null;
+  const target: ExclusionRule["target"] = directoryOnly ? "directory_only" : "any";
   // A separator anywhere but at the end anchors the pattern at the bundle
   // root; without one the pattern matches its name at any depth.
-  const anchored = line.includes("/");
-  const body = bodyExpression(line.replace(/^\//u, ""));
+  const { anchored, body } = compileGlobBody(line);
   return Object.freeze({
     expression: new RegExp(`^(?:${anchored ? body : `(?:[^/]+/)*${body}`})$`, "u"),
-    negated,
-    directoryOnly,
+    action,
+    target,
   });
 }
 
@@ -668,7 +837,7 @@ export class ExclusionRules {
   }
 
   get hasNegation(): boolean {
-    return this.#rules.some((rule) => rule.negated);
+    return this.#rules.some((rule) => rule.action === "include");
   }
 
   excludes(relative: string, options: { readonly isDir?: boolean } = {}): boolean {
@@ -677,21 +846,29 @@ export class ExclusionRules {
     for (const [ancestor, ancestorIsDir] of ancestors(relative)) {
       const isDir = ancestorIsDir || options.isDir === true;
       const decisive = this.#rules.filter(
-        (rule) => (!rule.directoryOnly || isDir) && rule.expression.test(ancestor),
+        (rule) => (rule.target === "any" || isDir) && rule.expression.test(ancestor),
       );
-      if (decisive.length > 0) excluded = decisive[decisive.length - 1]?.negated !== true;
+      const last = decisive[decisive.length - 1];
+      if (last !== undefined) excluded = last.action === "exclude";
     }
     return excluded;
   }
 }
 
-async function discoverMarkdownWithRules(
+interface DiscoveredMarkdown {
+  readonly included: readonly string[];
+  readonly ignored: readonly string[];
+}
+
+async function discoverMarkdownDetailed(
   root: string,
   rules: ExclusionRules,
   signal?: AbortSignal,
-): Promise<readonly string[]> {
-  const prunes = !rules.hasNegation;
-  const output: string[] = [];
+  collectIgnored = false,
+): Promise<DiscoveredMarkdown> {
+  const prunes = !rules.hasNegation && !collectIgnored;
+  const included: string[] = [];
+  const ignored: string[] = [];
 
   async function walk(directory: string): Promise<void> {
     signal?.throwIfAborted();
@@ -706,8 +883,11 @@ async function discoverMarkdownWithRules(
         if (prunes && rules.excludes(relative, { isDir: true })) continue;
         if (!IGNORED_DIRECTORIES.has(entry.name)) await walk(candidate);
       } else if (entry.isFile() && isMarkdownFilename(entry.name)) {
-        if (rules.excludes(relative)) continue;
-        output.push(candidate);
+        if (rules.excludes(relative)) {
+          if (collectIgnored) ignored.push(relative);
+          continue;
+        }
+        included.push(candidate);
       }
     }
   }
@@ -717,7 +897,18 @@ async function discoverMarkdownWithRules(
     throw new OkfParserError("OKF_NOT_DIRECTORY", `bundle root is not a directory: ${root}`);
   }
   await walk(root);
-  return Object.freeze(output.sort((left, right) => left.localeCompare(right, "en")));
+  return {
+    included: Object.freeze(included.sort((left, right) => left.localeCompare(right, "en"))),
+    ignored: Object.freeze(ignored.sort((left, right) => left.localeCompare(right, "en"))),
+  };
+}
+
+async function discoverMarkdownWithRules(
+  root: string,
+  rules: ExclusionRules,
+  signal?: AbortSignal,
+): Promise<readonly string[]> {
+  return (await discoverMarkdownDetailed(root, rules, signal, false)).included;
 }
 
 export async function discoverMarkdown(
@@ -823,35 +1014,31 @@ function validateLog(root: string, filePath: string, text: string): readonly [st
   return [body, diagnostics];
 }
 
-export async function loadBundle(
-  rootInput: string | URL,
-  options: LoadOptions = {},
+type FileLoadCategory = "concept" | "reserved" | "invalid_or_untyped";
+
+interface BundleClassificationSnapshot {
+  readonly fileCategories: ReadonlyMap<string, FileLoadCategory>;
+  readonly ignored: readonly string[];
+  readonly hasIgnoredSnapshot: boolean;
+}
+
+const bundleClassificationData = new WeakMap<Bundle, BundleClassificationSnapshot>();
+
+async function loadBundleNative(
+  root: string,
+  readConcurrency: number,
+  options: Omit<LoadOptions, "rustCore" | "readConcurrency">,
+  collectIgnored: boolean,
 ): Promise<Bundle> {
-  const root = path.resolve(rootInput instanceof URL ? fileURLToPath(rootInput) : rootInput);
-  const readConcurrency = options.readConcurrency ?? DEFAULT_READ_CONCURRENCY;
-  if (
-    !Number.isSafeInteger(readConcurrency) ||
-    readConcurrency < 1 ||
-    readConcurrency > MAX_READ_CONCURRENCY
-  ) {
-    throw new OkfParserError(
-      "OKF_READ_CONCURRENCY",
-      `read concurrency must be an integer from 1 through ${MAX_READ_CONCURRENCY}`,
-    );
-  }
-  if (options.rustCore !== undefined) {
-    return rustLoadBundle(root, options.rustCore, {
-      readConcurrency,
-      ...(options.exclude === undefined ? {} : { exclude: options.exclude }),
-      ...(options.signal === undefined ? {} : { signal: options.signal }),
-    });
-  }
-  const paths = await discoverMarkdown(root, options);
+  const rules = await ExclusionRules.read(root, options.exclude ?? []);
+  const discovered = await discoverMarkdownDetailed(root, rules, options.signal, collectIgnored);
+  const paths = discovered.included;
   const knownPaths = new Set(paths.map((item) => path.resolve(item)));
   const concepts: ConceptRecord[] = [];
   const reserved: ReservedRecord[] = [];
   const links: LinkRecord[] = [];
   const diagnostics: Diagnostic[] = [];
+  const fileCategories = new Map<string, FileLoadCategory>();
 
   const appendConcept = (
     filePath: string,
@@ -860,9 +1047,12 @@ export async function loadBundle(
     facts: MarkdownFacts,
   ): void => {
     if (parsed.conceptType === "") {
+      fileCategories.set(relative, "invalid_or_untyped");
       diagnostics.push(
         diagnostic("OKF002", "error", relative, "frontmatter must contain a non-empty string type"),
       );
+    } else {
+      fileCategories.set(relative, "concept");
     }
     const sourceId = conceptId(root, filePath);
     for (const rawTarget of facts.links) {
@@ -898,10 +1088,12 @@ export async function loadBundle(
     options.signal?.throwIfAborted();
     const { filePath } = loaded;
     const relative = toPosix(path.relative(root, filePath));
-    if ("error" in loaded) {
+    if (!loaded.ok) {
+      const reservedDoc = isReservedDocument(filePath);
+      fileCategories.set(relative, reservedDoc ? "reserved" : "invalid_or_untyped");
       diagnostics.push(
         diagnostic(
-          isReservedDocument(filePath) ? "OKF003" : "OKF001",
+          reservedDoc ? "OKF003" : "OKF001",
           "error",
           relative,
           messageOf(loaded.error),
@@ -910,6 +1102,7 @@ export async function loadBundle(
       continue;
     }
     if (isReservedDocument(filePath)) {
+      fileCategories.set(relative, "reserved");
       const [body, reservedDiagnostics] =
         path.basename(filePath) === "index.md"
           ? validateIndex(root, filePath, loaded.text)
@@ -929,6 +1122,7 @@ export async function loadBundle(
     try {
       parsed = parseDocumentContent(loaded.text, filePath);
     } catch (error) {
+      fileCategories.set(relative, "invalid_or_untyped");
       diagnostics.push(diagnostic("OKF001", "error", relative, messageOf(error)));
       continue;
     }
@@ -936,7 +1130,7 @@ export async function loadBundle(
   }
 
   diagnostics.sort(compareDiagnostics);
-  return Object.freeze({
+  const bundle: Bundle = Object.freeze({
     root,
     concepts: Object.freeze(concepts),
     reserved: Object.freeze(reserved),
@@ -944,12 +1138,95 @@ export async function loadBundle(
     diagnostics: Object.freeze(diagnostics),
     markdownCount: paths.length,
   });
+  bundleClassificationData.set(bundle, {
+    fileCategories,
+    ignored: discovered.ignored,
+    hasIgnoredSnapshot: collectIgnored,
+  });
+  return bundle;
+}
+
+export async function loadBundleWithSelection(
+  rootInput: string | URL,
+  selection: EngineSelection,
+  options: Omit<LoadOptions, "rustCore"> = {},
+  collectIgnored = false,
+): Promise<Bundle> {
+  const root = path.resolve(rootInput instanceof URL ? fileURLToPath(rootInput) : rootInput);
+  const readConcurrency = validateReadConcurrency(options.readConcurrency);
+  const resolved = resolveEngine(selection);
+  switch (resolved.kind) {
+    case "native":
+      return loadBundleNative(root, readConcurrency, options, collectIgnored);
+    case "rust":
+      return rustLoadBundle(root, resolved.executable, {
+        readConcurrency,
+        ...(options.exclude === undefined ? {} : { exclude: options.exclude }),
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+      });
+  }
+}
+
+export async function loadBundle(
+  rootInput: string | URL,
+  options: LoadOptions = {},
+): Promise<Bundle> {
+  const selection: EngineSelection =
+    options.rustCore === undefined
+      ? { kind: "native" }
+      : { kind: "rust", rustBinary: options.rustCore };
+  const { rustCore: _rustCore, ...rest } = options;
+  return loadBundleWithSelection(rootInput, selection, rest);
 }
 
 async function classifyLoadedBundle(
   bundle: Bundle,
   options: CheckOptions,
 ): Promise<BundleClassification> {
+  const sorted = (values: Iterable<string>): readonly string[] =>
+    Object.freeze([...values].sort((left, right) => left.localeCompare(right, "en")));
+
+  const recorded = bundleClassificationData.get(bundle);
+  if (recorded !== undefined) {
+    const concepts: string[] = [];
+    const reserved: string[] = [];
+    const invalidOrUntyped: string[] = [];
+    for (const [relative, category] of recorded.fileCategories) {
+      switch (category) {
+        case "concept":
+          concepts.push(relative);
+          break;
+        case "reserved":
+          reserved.push(relative);
+          break;
+        case "invalid_or_untyped":
+          invalidOrUntyped.push(relative);
+          break;
+      }
+    }
+    let ignored: readonly string[];
+    if (recorded.hasIgnoredSnapshot) {
+      ignored = recorded.ignored;
+    } else {
+      const candidates = await discoverMarkdownWithRules(
+        bundle.root,
+        new ExclusionRules(),
+        options.signal,
+      );
+      ignored = sorted(
+        candidates
+          .map((candidate) => toPosix(path.relative(bundle.root, candidate)))
+          .filter((relative) => !recorded.fileCategories.has(relative)),
+      );
+    }
+    return Object.freeze({
+      concepts: sorted(concepts),
+      reserved: sorted(reserved),
+      ignored,
+      invalid_or_untyped: sorted(invalidOrUntyped),
+    });
+  }
+
   const candidates = await discoverMarkdownWithRules(
     bundle.root,
     new ExclusionRules(),
@@ -970,8 +1247,6 @@ async function classifyLoadedBundle(
   const candidatePaths = new Set(
     candidates.map((candidate) => toPosix(path.relative(bundle.root, candidate))),
   );
-  const sorted = (values: Iterable<string>): readonly string[] =>
-    Object.freeze([...values].sort((left, right) => left.localeCompare(right, "en")));
 
   return Object.freeze({
     concepts: sorted(concepts),
@@ -987,7 +1262,12 @@ export async function checkBundle(
   root: string | URL,
   options: CheckOptions = {},
 ): Promise<CheckReport> {
-  const bundle = await loadBundle(root, options);
+  const selection: EngineSelection =
+    options.rustCore === undefined
+      ? { kind: "native" }
+      : { kind: "rust", rustBinary: options.rustCore };
+  const { rustCore: _rustCore, ...rest } = options;
+  const bundle = await loadBundleWithSelection(root, selection, rest, options.classify === true);
   const diagnostics = [...bundle.diagnostics];
   if (options.requireSpec !== undefined) {
     diagnostics.push(
@@ -1085,56 +1365,101 @@ function weakComponentCount(nodes: readonly string[], edges: readonly (readonly 
   return count;
 }
 
-function strongComponentCount(nodes: readonly string[], edges: readonly (readonly [string, string])[]): number {
-  const graph = adjacency(nodes, edges);
-  let index = 0;
-  let components = 0;
-  const stack: string[] = [];
-  const onStack = new Set<string>();
-  const indexes = new Map<string, number>();
-  const lowLinks = new Map<string, number>();
+type VisitState = "on_stack" | "settled";
 
-  function visit(node: string): void {
-    indexes.set(node, index);
-    lowLinks.set(node, index);
-    index += 1;
-    stack.push(node);
-    onStack.add(node);
-    for (const target of graph.get(node) ?? []) {
-      if (!indexes.has(target)) {
-        visit(target);
-        lowLinks.set(node, Math.min(lowLinks.get(node) ?? 0, lowLinks.get(target) ?? 0));
-      } else if (onStack.has(target)) {
-        lowLinks.set(node, Math.min(lowLinks.get(node) ?? 0, indexes.get(target) ?? 0));
-      }
-    }
-    if (lowLinks.get(node) !== indexes.get(node)) return;
-    while (stack.length > 0) {
-      const member = stack.pop();
-      if (member === undefined) break;
-      onStack.delete(member);
-      if (member === node) break;
-    }
-    components += 1;
-  }
-
-  for (const node of nodes) if (!indexes.has(node)) visit(node);
-  return components;
+interface TarjanFrame {
+  readonly node: string;
+  readonly neighbors: readonly string[];
+  neighborIndex: number;
 }
 
-function isDirectedAcyclic(nodes: readonly string[], edges: readonly (readonly [string, string])[]): boolean {
+interface TarjanSummary {
+  readonly stronglyConnectedComponents: number;
+  readonly directedAcyclic: boolean;
+}
+
+function analyzeDirectedGraph(
+  nodes: readonly string[],
+  edges: readonly (readonly [string, string])[],
+): TarjanSummary {
   const graph = adjacency(nodes, edges);
-  const state = new Map<string, 0 | 1 | 2>();
-  function visit(node: string): boolean {
-    const current = state.get(node) ?? 0;
-    if (current === 1) return false;
-    if (current === 2) return true;
-    state.set(node, 1);
-    for (const target of graph.get(node) ?? []) if (!visit(target)) return false;
-    state.set(node, 2);
-    return true;
+  let nextIndex = 0;
+  let components = 0;
+  let hasCycle = false;
+
+  const tarjanStack: string[] = [];
+  const visitState = new Map<string, VisitState>();
+  const indexes = new Map<string, number>();
+  const lowLinks = new Map<string, number>();
+  const frames: TarjanFrame[] = [];
+
+  const enter = (node: string): void => {
+    const nodeIndex = nextIndex;
+    nextIndex += 1;
+    indexes.set(node, nodeIndex);
+    lowLinks.set(node, nodeIndex);
+    tarjanStack.push(node);
+    visitState.set(node, "on_stack");
+    frames.push({
+      node,
+      neighbors: graph.get(node) ?? [],
+      neighborIndex: 0,
+    });
+  };
+
+  for (const start of nodes) {
+    if (visitState.has(start)) continue;
+    enter(start);
+
+    while (frames.length > 0) {
+      const frame = frames[frames.length - 1];
+      if (frame === undefined) break;
+      if (frame.neighborIndex < frame.neighbors.length) {
+        const target = frame.neighbors[frame.neighborIndex];
+        frame.neighborIndex += 1;
+        if (target === undefined) continue;
+        if (target === frame.node) hasCycle = true;
+
+        const targetState = visitState.get(target);
+        if (targetState === undefined) {
+          enter(target);
+        } else if (targetState === "on_stack") {
+          lowLinks.set(
+            frame.node,
+            Math.min(lowLinks.get(frame.node) ?? 0, indexes.get(target) ?? 0),
+          );
+        }
+        continue;
+      }
+
+      frames.pop();
+      const parent = frames[frames.length - 1];
+      if (parent !== undefined) {
+        lowLinks.set(
+          parent.node,
+          Math.min(lowLinks.get(parent.node) ?? 0, lowLinks.get(frame.node) ?? 0),
+        );
+      }
+
+      if (lowLinks.get(frame.node) === indexes.get(frame.node)) {
+        let size = 0;
+        while (tarjanStack.length > 0) {
+          const member = tarjanStack.pop();
+          if (member === undefined) break;
+          visitState.set(member, "settled");
+          size += 1;
+          if (member === frame.node) break;
+        }
+        if (size > 1) hasCycle = true;
+        components += 1;
+      }
+    }
   }
-  return nodes.every(visit);
+
+  return {
+    stronglyConnectedComponents: components,
+    directedAcyclic: !hasCycle,
+  };
 }
 
 export async function graphBundle(
@@ -1144,12 +1469,13 @@ export async function graphBundle(
   const bundle = await loadBundle(root, options);
   const nodes = graphNodes(bundle);
   const edges = graphEdges(bundle);
+  const { stronglyConnectedComponents, directedAcyclic } = analyzeDirectedGraph(nodes, edges);
   return Object.freeze({
     root: bundle.root,
     nodes: nodes.length,
     edges: edges.length,
     weakly_connected_components: weakComponentCount(nodes, edges),
-    strongly_connected_components: strongComponentCount(nodes, edges),
-    directed_acyclic: isDirectedAcyclic(nodes, edges),
+    strongly_connected_components: stronglyConnectedComponents,
+    directed_acyclic: directedAcyclic,
   });
 }

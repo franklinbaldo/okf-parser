@@ -16,10 +16,18 @@ import json
 import re
 import shutil
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING, NoReturn
+
+from codebase_okf_contract import GENERATED_BY, ResolutionStatus
 
 from okf_parser import validate_path
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 DEFAULT_IGNORED_DIRS = frozenset(
     {
@@ -36,6 +44,22 @@ DEFAULT_IGNORED_DIRS = frozenset(
         "venv",
     }
 )
+
+
+class ScopeKind(StrEnum):
+    """Lexical scope kinds tracked during AST traversal."""
+
+    CLASS = "class"
+    FUNCTION = "function"
+
+
+@dataclass(frozen=True)
+class ScopeFrame:
+    """One active lexical scope frame on the AST visitor stack."""
+
+    kind: ScopeKind
+    name: str
+    line_start: int
 
 
 @dataclass(frozen=True)
@@ -75,6 +99,7 @@ class CallObservation:
     callee: str
     line_start: int
     line_end: int
+    col_offset: int
 
 
 @dataclass(frozen=True)
@@ -106,6 +131,7 @@ class ImportRecord:
     targets: tuple[str, ...]
     line_start: int
     line_end: int
+    col_offset: int
 
 
 @dataclass(frozen=True)
@@ -230,7 +256,7 @@ def _class_fields(node: ast.ClassDef) -> tuple[Field, ...]:
 
 
 class CallCollector(ast.NodeVisitor):
-    """Collect calls without attributing nested definitions to their parent."""
+    """Collect calls without attributing nested definition bodies to their parent."""
 
     def __init__(self) -> None:
         """Initialize an empty call observation accumulator."""
@@ -251,18 +277,40 @@ class CallCollector(ast.NodeVisitor):
                 callee=callee,
                 line_start=node.lineno,
                 line_end=node.end_lineno or node.lineno,
+                col_offset=node.col_offset,
             )
         )
         self.generic_visit(node)
 
+    def _visit_nested_function_header(
+        self,
+        node: ast.FunctionDef | ast.AsyncFunctionDef,
+    ) -> None:
+        """Visit enclosing-scope decorators and defaults while skipping the nested body."""
+        for decorator in node.decorator_list:
+            self.visit(decorator)
+        for default in node.args.defaults:
+            self.visit(default)
+        for kw_default in node.args.kw_defaults:
+            if kw_default is not None:
+                self.visit(kw_default)
+
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-        """Do not descend into a nested function definition."""
+        """Visit nested function decorators and defaults without descending into its body."""
+        self._visit_nested_function_header(node)
 
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-        """Do not descend into a nested async function definition."""
+        """Visit nested async function decorators and defaults without entering its body."""
+        self._visit_nested_function_header(node)
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
-        """Do not descend into a nested class definition."""
+        """Visit nested class decorators, bases, and keywords without entering its body."""
+        for decorator in node.decorator_list:
+            self.visit(decorator)
+        for base in node.bases:
+            self.visit(base)
+        for keyword in node.keywords:
+            self.visit(keyword.value)
 
 
 def _calls(
@@ -280,18 +328,26 @@ class PythonFacts(ast.NodeVisitor):
 
     def __init__(self) -> None:
         """Initialize lexical scope and extracted fact accumulators."""
-        self.scope: list[tuple[str, str, int]] = []
+        self._scope: list[ScopeFrame] = []
         self.symbols: list[Symbol] = []
         self.imports: list[ImportRecord] = []
 
+    @contextmanager
+    def _enter_scope(self, kind: ScopeKind, name: str, line_start: int) -> Iterator[None]:
+        self._scope.append(ScopeFrame(kind=kind, name=name, line_start=line_start))
+        try:
+            yield
+        finally:
+            self._scope.pop()
+
     def _qualname(self, name: str) -> str:
-        return ".".join([*(item[1] for item in self.scope), name])
+        return ".".join([*(frame.name for frame in self._scope), name])
 
     def _parent_qualname(self) -> str | None:
-        return ".".join(item[1] for item in self.scope) if self.scope else None
+        return ".".join(frame.name for frame in self._scope) if self._scope else None
 
     def _parent_line_start(self) -> int | None:
-        return self.scope[-1][2] if self.scope else None
+        return self._scope[-1].line_start if self._scope else None
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         """Record a class and then inspect nested definitions."""
@@ -318,9 +374,8 @@ class PythonFacts(ast.NodeVisitor):
                 calls=(),
             )
         )
-        self.scope.append(("class", node.name, node.lineno))
-        self.generic_visit(node)
-        self.scope.pop()
+        with self._enter_scope(ScopeKind.CLASS, node.name, node.lineno):
+            self.generic_visit(node)
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         """Record a synchronous function or method."""
@@ -334,7 +389,7 @@ class PythonFacts(ast.NodeVisitor):
         self,
         node: ast.FunctionDef | ast.AsyncFunctionDef,
     ) -> None:
-        is_method = bool(self.scope and self.scope[-1][0] == "class")
+        is_method = bool(self._scope and self._scope[-1].kind == ScopeKind.CLASS)
         parameters = _parameters(node)
         return_annotation = _unparse(node.returns)
         self.symbols.append(
@@ -357,9 +412,8 @@ class PythonFacts(ast.NodeVisitor):
                 calls=_calls(node),
             )
         )
-        self.scope.append(("function", node.name, node.lineno))
-        self.generic_visit(node)
-        self.scope.pop()
+        with self._enter_scope(ScopeKind.FUNCTION, node.name, node.lineno):
+            self.generic_visit(node)
 
     def visit_Import(self, node: ast.Import) -> None:
         """Record an import statement without claiming resolution."""
@@ -368,6 +422,7 @@ class PythonFacts(ast.NodeVisitor):
                 targets=tuple(alias.name for alias in node.names),
                 line_start=node.lineno,
                 line_end=node.end_lineno or node.lineno,
+                col_offset=node.col_offset,
             )
         )
 
@@ -383,6 +438,7 @@ class PythonFacts(ast.NodeVisitor):
                 targets=targets,
                 line_start=node.lineno,
                 line_end=node.end_lineno or node.lineno,
+                col_offset=node.col_offset,
             )
         )
 
@@ -391,7 +447,7 @@ class RecipeError(ValueError):
     """Expected user-facing recipe failure."""
 
 
-def fail(message: str) -> None:
+def fail(message: str) -> NoReturn:
     """Raise an expected recipe failure with a prebuilt message."""
     raise RecipeError(message)
 
@@ -608,60 +664,288 @@ def _symbol_body(
     return "\n".join(body)
 
 
-def emit_bundle(  # noqa: C901, PLR0912, PLR0915
-    output_root: Path,
-    modules: tuple[ModuleRecord, ...],
-) -> dict[str, int]:
-    """Emit a conformant projection plus explicit syntax-level call observations."""
+SymbolKey = tuple[str, str, int]
+ImportKey = tuple[str, int, int, tuple[str, ...]]
+CallKey = tuple[str, str, int, int, int, str]
+
+
+@dataclass(frozen=True)
+class _BundleIndex:
+    """Deterministic path and cross-reference lookup tables for bundle planning."""
+
+    module_files: dict[str, str]
+    symbol_files: dict[SymbolKey, str]
+    import_files: dict[ImportKey, str]
+    call_files: dict[CallKey, str]
+    candidates_by_name: dict[str, list[tuple[str, Symbol]]]
+    children_by_parent: dict[SymbolKey, list[Symbol]]
+
+
+@dataclass(frozen=True)
+class PlannedConcept:
+    """One immutable concept file ready to be written to the output bundle."""
+
+    relative_path: PurePosixPath
+    fields: dict[str, str | list[str]]
+    body: str
+
+
+@dataclass(frozen=True)
+class EmissionPlan:
+    """Complete deterministic bundle emission plan prior to any disk writes."""
+
+    concepts: tuple[PlannedConcept, ...]
+    index_text: str
+    counts: dict[str, int]
+
+
+def _symbol_key(module_path: str, symbol: Symbol) -> SymbolKey:
+    return (module_path, symbol.qualname, symbol.line_start)
+
+
+def _import_key(module_path: str, item: ImportRecord) -> ImportKey:
+    return (module_path, item.line_start, item.col_offset, item.targets)
+
+
+def _call_key(module_path: str, symbol: Symbol, call: CallObservation) -> CallKey:
+    return (
+        module_path,
+        symbol.qualname,
+        symbol.line_start,
+        call.line_start,
+        call.col_offset,
+        call.expression,
+    )
+
+
+def _build_bundle_index(modules: tuple[ModuleRecord, ...]) -> _BundleIndex:
+    """Build deterministic filenames and lookup maps before planning documents."""
     module_files: dict[str, str] = {}
-    symbol_files: dict[tuple[str, str, int], str] = {}
-    import_files: dict[tuple[str, int, tuple[str, ...]], str] = {}
-    call_files: dict[tuple[str, str, int, int, str], str] = {}
+    symbol_files: dict[SymbolKey, str] = {}
+    import_files: dict[ImportKey, str] = {}
+    call_files: dict[CallKey, str] = {}
     candidates_by_name: dict[str, list[tuple[str, Symbol]]] = {}
+    children_by_parent: dict[SymbolKey, list[Symbol]] = {}
 
     for module in modules:
-        module_files[module.source_path] = stable_filename(
-            PurePosixPath(module.source_path).stem,
-            f"module|{module.source_path}",
-        )
+        stem = PurePosixPath(module.source_path).stem
+        module_files[module.source_path] = stable_filename(stem, f"module|{module.source_path}")
         for symbol in module.symbols:
-            symbol_files[(module.source_path, symbol.qualname, symbol.line_start)] = (
-                stable_filename(
-                    f"{PurePosixPath(module.source_path).stem}-{symbol.qualname}",
-                    f"{symbol.concept_type}|{module.source_path}|"
-                    f"{symbol.qualname}|{symbol.line_start}",
-                )
+            s_key = _symbol_key(module.source_path, symbol)
+            symbol_files[s_key] = stable_filename(
+                f"{stem}-{symbol.qualname}",
+                f"{symbol.concept_type}|{module.source_path}|{symbol.qualname}|{symbol.line_start}",
             )
             candidates_by_name.setdefault(symbol.name, []).append((module.source_path, symbol))
+            if symbol.parent_qualname is not None and symbol.parent_line_start is not None:
+                p_key = (module.source_path, symbol.parent_qualname, symbol.parent_line_start)
+                children_by_parent.setdefault(p_key, []).append(symbol)
             for call in symbol.calls:
-                key = (
-                    module.source_path,
-                    symbol.qualname,
-                    symbol.line_start,
-                    call.line_start,
-                    call.expression,
-                )
-                call_files[key] = stable_filename(
-                    f"{PurePosixPath(module.source_path).stem}-"
-                    f"{symbol.qualname}-call-{call.callee}",
-                    "|".join(str(item) for item in ("call", *key)),
+                c_key = _call_key(module.source_path, symbol, call)
+                call_files[c_key] = stable_filename(
+                    f"{stem}-{symbol.qualname}-call-{call.callee}",
+                    "|".join(str(item) for item in ("call", *c_key)),
                 )
         for item in module.imports:
-            key = (module.source_path, item.line_start, item.targets)
-            import_files[key] = stable_filename(
-                f"{PurePosixPath(module.source_path).stem}-import",
-                f"import|{module.source_path}|{item.line_start}|{'|'.join(item.targets)}",
+            i_key = _import_key(module.source_path, item)
+            import_files[i_key] = stable_filename(
+                f"{stem}-import",
+                f"import|{module.source_path}|{item.line_start}|{item.col_offset}|"
+                f"{'|'.join(item.targets)}",
             )
 
-    children_by_parent: dict[tuple[str, str, int], list[Symbol]] = {}
-    for module in modules:
-        for symbol in module.symbols:
-            if symbol.parent_qualname is None or symbol.parent_line_start is None:
-                continue
-            key = (module.source_path, symbol.parent_qualname, symbol.parent_line_start)
-            children_by_parent.setdefault(key, []).append(symbol)
+    return _BundleIndex(
+        module_files=module_files,
+        symbol_files=symbol_files,
+        import_files=import_files,
+        call_files=call_files,
+        candidates_by_name=candidates_by_name,
+        children_by_parent=children_by_parent,
+    )
 
-    index_lines = [
+
+def _plan_module_concept(module: ModuleRecord, index: _BundleIndex) -> PlannedConcept:
+    """Plan one CodeModule concept document."""
+    module_file = index.module_files[module.source_path]
+    module_body = [
+        f"# {module.source_path}",
+        "",
+        f"Python module `{module.module_name}`.",
+    ]
+    if module.docstring:
+        module_body.extend(["", "## Docstring", "", module.docstring])
+    if module.symbols:
+        module_body.extend(["", "## Symbols", ""])
+        for symbol in module.symbols:
+            target = index.symbol_files[_symbol_key(module.source_path, symbol)]
+            module_body.append(f"- [{symbol.qualname}](../symbols/{target}) — {symbol.kind}")
+    if module.imports:
+        module_body.extend(["", "## Imports", ""])
+        for item in module.imports:
+            target = index.import_files[_import_key(module.source_path, item)]
+            module_body.append(f"- [{', '.join(item.targets)}](../imports/{target})")
+    return PlannedConcept(
+        relative_path=PurePosixPath("modules", module_file),
+        fields={
+            "type": "CodeModule",
+            "title": module.source_path,
+            "language": "python",
+            "module": module.module_name,
+            "source_path": module.source_path,
+            "generated_by": GENERATED_BY,
+        },
+        body="\n".join(module_body),
+    )
+
+
+def _plan_symbol_concept(
+    module: ModuleRecord,
+    symbol: Symbol,
+    index: _BundleIndex,
+) -> PlannedConcept:
+    """Plan one CodeClass, CodeFunction, or CodeMethod concept document."""
+    module_file = index.module_files[module.source_path]
+    s_key = _symbol_key(module.source_path, symbol)
+    symbol_file = index.symbol_files[s_key]
+    parent_file = None
+    if symbol.parent_qualname and symbol.parent_line_start is not None:
+        parent_file = index.symbol_files.get(
+            (module.source_path, symbol.parent_qualname, symbol.parent_line_start)
+        )
+    child_symbols = tuple(
+        (child, index.symbol_files[_symbol_key(module.source_path, child)])
+        for child in index.children_by_parent.get(s_key, [])
+    )
+    fields: dict[str, str | list[str]] = {
+        "type": symbol.concept_type,
+        "title": symbol.qualname,
+        "language": "python",
+        "name": symbol.name,
+        "qualname": symbol.qualname,
+        "source_path": module.source_path,
+        "line_start": str(symbol.line_start),
+        "line_end": str(symbol.line_end),
+        "signature": symbol.signature,
+        "generated_by": GENERATED_BY,
+    }
+    if (
+        parent_file is not None
+        and symbol.parent_qualname is not None
+        and symbol.parent_line_start is not None
+    ):
+        fields["parent_qualname"] = symbol.parent_qualname
+        fields["parent_line_start"] = str(symbol.parent_line_start)
+        fields["parent_symbol"] = f"symbols/{parent_file}"
+    if child_symbols:
+        fields["child_qualnames"] = [child.qualname for child, _ in child_symbols]
+        fields["child_symbols"] = [f"symbols/{child_file}" for _, child_file in child_symbols]
+    if symbol.decorators:
+        fields["decorators"] = list(symbol.decorators)
+    if symbol.bases:
+        fields["bases"] = list(symbol.bases)
+    if symbol.return_annotation:
+        fields["return_annotation"] = symbol.return_annotation
+    if symbol.parameters:
+        fields["parameters"] = [item.render() for item in symbol.parameters]
+    if symbol.fields:
+        fields["fields"] = [item.name for item in symbol.fields]
+    if symbol.calls:
+        fields["calls_raw"] = [item.expression for item in symbol.calls]
+    return PlannedConcept(
+        relative_path=PurePosixPath("symbols", symbol_file),
+        fields=fields,
+        body=_symbol_body(symbol, module.source_path, module_file, parent_file, child_symbols),
+    )
+
+
+def _plan_call_concept(
+    module: ModuleRecord,
+    symbol: Symbol,
+    call: CallObservation,
+    index: _BundleIndex,
+) -> PlannedConcept:
+    """Plan one CodeCall concept document."""
+    symbol_file = index.symbol_files[_symbol_key(module.source_path, symbol)]
+    call_file = index.call_files[_call_key(module.source_path, symbol, call)]
+    candidate_labels: list[str] = []
+    candidate_links: list[str] = []
+    for candidate_module, candidate in index.candidates_by_name.get(call.callee, []):
+        candidate_file = index.symbol_files[_symbol_key(candidate_module, candidate)]
+        label = f"{candidate_module}::{candidate.qualname}@{candidate.line_start}"
+        candidate_labels.append(label)
+        candidate_links.append(f"- [{label}](../symbols/{candidate_file})")
+    status = ResolutionStatus.SYNTACTIC_UNRESOLVED.value
+    body = [
+        f"# {symbol.qualname} → {call.expression}",
+        "",
+        f"Observed in [{symbol.qualname}](../symbols/{symbol_file}) at lines "
+        f"{call.line_start}-{call.line_end}.",
+        "",
+        f"Resolution status: `{status}`.",
+        "",
+        "The callee name/expression is syntax evidence. Name-matched "
+        "candidates below are navigation hints, not dispatch claims.",
+    ]
+    if candidate_links:
+        body.extend(["", "## Name-matched candidates", "", *candidate_links])
+    return PlannedConcept(
+        relative_path=PurePosixPath("calls", call_file),
+        fields={
+            "type": "CodeCall",
+            "title": f"{symbol.qualname} → {call.expression}",
+            "language": "python",
+            "source_path": module.source_path,
+            "caller": symbol.qualname,
+            "caller_line_start": str(symbol.line_start),
+            "callee": call.callee,
+            "expression": call.expression,
+            "line_start": str(call.line_start),
+            "line_end": str(call.line_end),
+            "resolution": status,
+            "candidate_targets": candidate_labels,
+            "generated_by": GENERATED_BY,
+        },
+        body="\n".join(body),
+    )
+
+
+def _plan_import_concept(
+    module: ModuleRecord,
+    item: ImportRecord,
+    index: _BundleIndex,
+) -> PlannedConcept:
+    """Plan one CodeImport concept document."""
+    module_file = index.module_files[module.source_path]
+    import_file = index.import_files[_import_key(module.source_path, item)]
+    status = ResolutionStatus.SYNTACTIC_UNRESOLVED.value
+    return PlannedConcept(
+        relative_path=PurePosixPath("imports", import_file),
+        fields={
+            "type": "CodeImport",
+            "title": ", ".join(item.targets),
+            "language": "python",
+            "source_path": module.source_path,
+            "targets": list(item.targets),
+            "line_start": str(item.line_start),
+            "line_end": str(item.line_end),
+            "resolution": status,
+            "generated_by": GENERATED_BY,
+        },
+        body="\n".join(
+            [
+                f"# {', '.join(item.targets)}",
+                "",
+                f"Declared in [{module.source_path}](../modules/{module_file}).",
+                "",
+                f"Resolution status: `{status}`.",
+            ]
+        ),
+    )
+
+
+def _render_index(modules: tuple[ModuleRecord, ...], index: _BundleIndex) -> str:
+    """Render the root index.md content for the bundle."""
+    lines = [
         "# Codebase OKF projection",
         "",
         "Derived from Python source by the `codebase-to-okf` recipe.",
@@ -669,206 +953,62 @@ def emit_bundle(  # noqa: C901, PLR0912, PLR0915
         "## Modules",
         "",
     ]
+    lines.extend(
+        f"- [{module.source_path}](modules/{index.module_files[module.source_path]})"
+        for module in modules
+    )
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def plan_bundle(modules: tuple[ModuleRecord, ...]) -> EmissionPlan:
+    """Build a complete immutable emission plan before touching the filesystem."""
+    index = _build_bundle_index(modules)
+    concepts: list[PlannedConcept] = []
+    seen_paths: set[PurePosixPath] = set()
+
+    def _add(concept: PlannedConcept) -> None:
+        if concept.relative_path in seen_paths:
+            fail(f"concept path collision during emission planning: {concept.relative_path}")
+        seen_paths.add(concept.relative_path)
+        concepts.append(concept)
 
     for module in modules:
-        module_file = module_files[module.source_path]
-        index_lines.append(f"- [{module.source_path}](modules/{module_file})")
-        module_body = [
-            f"# {module.source_path}",
-            "",
-            f"Python module `{module.module_name}`.",
-        ]
-        if module.docstring:
-            module_body.extend(["", "## Docstring", "", module.docstring])
-        if module.symbols:
-            module_body.extend(["", "## Symbols", ""])
-            for symbol in module.symbols:
-                target = symbol_files[(module.source_path, symbol.qualname, symbol.line_start)]
-                module_body.append(f"- [{symbol.qualname}](../symbols/{target}) — {symbol.kind}")
-        if module.imports:
-            module_body.extend(["", "## Imports", ""])
-            for item in module.imports:
-                target = import_files[(module.source_path, item.line_start, item.targets)]
-                module_body.append(f"- [{', '.join(item.targets)}](../imports/{target})")
-
-        write_concept(
-            output_root / "modules" / module_file,
-            {
-                "type": "CodeModule",
-                "title": module.source_path,
-                "language": "python",
-                "module": module.module_name,
-                "source_path": module.source_path,
-                "generated_by": "codebase-to-okf",
-            },
-            "\n".join(module_body),
-        )
-
+        _add(_plan_module_concept(module, index))
         for symbol in module.symbols:
-            symbol_file = symbol_files[(module.source_path, symbol.qualname, symbol.line_start)]
-            parent_file = None
-            if symbol.parent_qualname and symbol.parent_line_start is not None:
-                parent_file = symbol_files.get(
-                    (
-                        module.source_path,
-                        symbol.parent_qualname,
-                        symbol.parent_line_start,
-                    )
-                )
-            child_symbols = tuple(
-                (
-                    child,
-                    symbol_files[(module.source_path, child.qualname, child.line_start)],
-                )
-                for child in children_by_parent.get(
-                    (module.source_path, symbol.qualname, symbol.line_start), []
-                )
-            )
-            fields: dict[str, str | list[str]] = {
-                "type": symbol.concept_type,
-                "title": symbol.qualname,
-                "language": "python",
-                "name": symbol.name,
-                "qualname": symbol.qualname,
-                "source_path": module.source_path,
-                "line_start": str(symbol.line_start),
-                "line_end": str(symbol.line_end),
-                "signature": symbol.signature,
-                "generated_by": "codebase-to-okf",
-            }
-            if (
-                parent_file is not None
-                and symbol.parent_qualname is not None
-                and symbol.parent_line_start is not None
-            ):
-                fields["parent_qualname"] = symbol.parent_qualname
-                fields["parent_line_start"] = str(symbol.parent_line_start)
-                fields["parent_symbol"] = f"symbols/{parent_file}"
-            if child_symbols:
-                fields["child_qualnames"] = [child.qualname for child, _ in child_symbols]
-                fields["child_symbols"] = [
-                    f"symbols/{child_file}" for _, child_file in child_symbols
-                ]
-            if symbol.decorators:
-                fields["decorators"] = list(symbol.decorators)
-            if symbol.bases:
-                fields["bases"] = list(symbol.bases)
-            if symbol.return_annotation:
-                fields["return_annotation"] = symbol.return_annotation
-            if symbol.parameters:
-                fields["parameters"] = [item.render() for item in symbol.parameters]
-            if symbol.fields:
-                fields["fields"] = [item.name for item in symbol.fields]
-            if symbol.calls:
-                fields["calls_raw"] = [item.expression for item in symbol.calls]
-            write_concept(
-                output_root / "symbols" / symbol_file,
-                fields,
-                _symbol_body(
-                    symbol,
-                    module.source_path,
-                    module_file,
-                    parent_file,
-                    child_symbols,
-                ),
-            )
-
+            _add(_plan_symbol_concept(module, symbol, index))
             for call in symbol.calls:
-                call_key = (
-                    module.source_path,
-                    symbol.qualname,
-                    symbol.line_start,
-                    call.line_start,
-                    call.expression,
-                )
-                call_file = call_files[call_key]
-                candidates = candidates_by_name.get(call.callee, [])
-                candidate_labels: list[str] = []
-                candidate_links: list[str] = []
-                for candidate_module, candidate in candidates:
-                    candidate_file = symbol_files[
-                        (
-                            candidate_module,
-                            candidate.qualname,
-                            candidate.line_start,
-                        )
-                    ]
-                    label = f"{candidate_module}::{candidate.qualname}@{candidate.line_start}"
-                    candidate_labels.append(label)
-                    candidate_links.append(f"- [{label}](../symbols/{candidate_file})")
-                body = [
-                    f"# {symbol.qualname} → {call.expression}",
-                    "",
-                    f"Observed in [{symbol.qualname}](../symbols/{symbol_file}) at lines "
-                    f"{call.line_start}-{call.line_end}.",
-                    "",
-                    "Resolution status: `syntactic-unresolved`.",
-                    "",
-                    "The callee name/expression is syntax evidence. Name-matched "
-                    "candidates below are navigation hints, not dispatch claims.",
-                ]
-                if candidate_links:
-                    body.extend(["", "## Name-matched candidates", "", *candidate_links])
-                write_concept(
-                    output_root / "calls" / call_file,
-                    {
-                        "type": "CodeCall",
-                        "title": f"{symbol.qualname} → {call.expression}",
-                        "language": "python",
-                        "source_path": module.source_path,
-                        "caller": symbol.qualname,
-                        "caller_line_start": str(symbol.line_start),
-                        "callee": call.callee,
-                        "expression": call.expression,
-                        "line_start": str(call.line_start),
-                        "line_end": str(call.line_end),
-                        "resolution": "syntactic-unresolved",
-                        "candidate_targets": candidate_labels,
-                        "generated_by": "codebase-to-okf",
-                    },
-                    "\n".join(body),
-                )
-
+                _add(_plan_call_concept(module, symbol, call, index))
         for item in module.imports:
-            import_file = import_files[(module.source_path, item.line_start, item.targets)]
-            write_concept(
-                output_root / "imports" / import_file,
-                {
-                    "type": "CodeImport",
-                    "title": ", ".join(item.targets),
-                    "language": "python",
-                    "source_path": module.source_path,
-                    "targets": list(item.targets),
-                    "line_start": str(item.line_start),
-                    "line_end": str(item.line_end),
-                    "resolution": "syntactic-unresolved",
-                    "generated_by": "codebase-to-okf",
-                },
-                "\n".join(
-                    [
-                        f"# {', '.join(item.targets)}",
-                        "",
-                        f"Declared in [{module.source_path}](../modules/{module_file}).",
-                        "",
-                        "Resolution status: `syntactic-unresolved`.",
-                    ]
-                ),
-            )
+            _add(_plan_import_concept(module, item, index))
 
-    (output_root / "index.md").write_text(
-        "\n".join(index_lines).rstrip() + "\n",
-        encoding="utf-8",
-    )
     symbol_count = sum(len(module.symbols) for module in modules)
     import_count = sum(len(module.imports) for module in modules)
     call_count = sum(len(symbol.calls) for module in modules for symbol in module.symbols)
-    return {
+    counts = {
         "modules": len(modules),
         "symbols": symbol_count,
         "imports": import_count,
         "calls": call_count,
         "concepts": len(modules) + symbol_count + import_count + call_count,
     }
+    return EmissionPlan(
+        concepts=tuple(concepts),
+        index_text=_render_index(modules, index),
+        counts=counts,
+    )
+
+
+def write_emission_plan(output_root: Path, plan: EmissionPlan) -> dict[str, int]:
+    """Write a prebuilt emission plan to disk without computing syntax facts."""
+    for concept in plan.concepts:
+        write_concept(output_root / concept.relative_path, dict(concept.fields), concept.body)
+    (output_root / "index.md").write_text(plan.index_text, encoding="utf-8")
+    return dict(plan.counts)
+
+
+def emit_bundle(output_root: Path, modules: tuple[ModuleRecord, ...]) -> dict[str, int]:
+    """Emit a conformant projection plus explicit syntax-level call observations."""
+    return write_emission_plan(output_root, plan_bundle(modules))
 
 
 def build_parser() -> argparse.ArgumentParser:

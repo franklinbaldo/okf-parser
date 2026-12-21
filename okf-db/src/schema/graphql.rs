@@ -11,8 +11,8 @@ use serde::Serialize;
 use unicode_normalization::UnicodeNormalization;
 
 use super::SchemaError;
-use super::contract::{CastKind, Contract, Field, Node};
-use crate::catalog::{LogicalType, TypeFamily};
+use super::contract::{CastKind, Contract, Field, Node, Reference, ScalarNode};
+use crate::catalog::{LogicalKind, LogicalType, ScalarType};
 
 const GENERIC_FIELDS: [&str; 13] = [
     "id",
@@ -98,33 +98,30 @@ fn field_name(name: &str) -> String {
 }
 
 fn declared_scalar(declared: &LogicalType) -> &'static str {
-    match declared.family {
-        TypeFamily::Integer => {
-            let small = matches!(
-                declared.sql.to_uppercase().as_str(),
-                "TINYINT" | "SMALLINT" | "INTEGER" | "UTINYINT" | "USMALLINT"
-            );
-            if small { "Int" } else { "BigInt" }
-        }
-        TypeFamily::String => "String",
-        TypeFamily::Boolean => "Boolean",
-        TypeFamily::Float => "Float",
-        TypeFamily::Decimal => "Decimal",
-        TypeFamily::Date => "Date",
-        TypeFamily::Timestamp | TypeFamily::Timestamptz => "DateTime",
-        TypeFamily::Uuid => "UUID",
-        TypeFamily::List | TypeFamily::Unsupported => "JSON",
+    match &declared.kind {
+        LogicalKind::Scalar(scalar) => match scalar {
+            ScalarType::Integer { signed, bits } => {
+                let small = if *signed { *bits <= 32 } else { *bits < 32 };
+                if small { "Int" } else { "BigInt" }
+            }
+            ScalarType::String => "String",
+            ScalarType::Boolean => "Boolean",
+            ScalarType::Float => "Float",
+            ScalarType::Decimal { .. } => "Decimal",
+            ScalarType::Date => "Date",
+            ScalarType::Timestamp | ScalarType::Timestamptz => "DateTime",
+            ScalarType::Uuid => "UUID",
+            ScalarType::Unsupported => "JSON",
+        },
+        LogicalKind::List(_) => "JSON",
     }
 }
 
-fn node_type(node: &Node) -> String {
-    match node {
-        Node::Scalar {
-            kind,
-            declared_type,
-        } => match declared_type {
-            Some(declared) => declared_scalar(declared),
-            None => match kind {
+fn node_type(node: &Node, type_names: &BTreeMap<&str, String>) -> Result<String, SchemaError> {
+    Ok(match node {
+        Node::Scalar(scalar) => match scalar {
+            ScalarNode::Declared(declared) => declared_scalar(declared),
+            ScalarNode::Inferred(kind) => match kind {
                 CastKind::String => "String",
                 CastKind::Boolean => "Boolean",
                 CastKind::Integer => "BigInt",
@@ -140,24 +137,35 @@ fn node_type(node: &Node) -> String {
             item_nullable,
             ..
         } => {
-            let mut item = node_type(item);
+            let mut item = node_type(item, type_names)?;
             if !item_nullable {
                 item.push('!');
             }
             format!("[{item}]")
         }
-        Node::Ref(reference) => node_type(&reference.value),
+        Node::Ref(reference) => match reference {
+            Reference::Keyed { value, .. } => node_type(value, type_names)?,
+            Reference::Embedded { meta } => type_names
+                .get(meta.concept_type.as_str())
+                .cloned()
+                .ok_or_else(|| {
+                    SchemaError::Reference(format!(
+                        "embedded reference targets unknown concept type {}",
+                        super::py_repr(&meta.concept_type)
+                    ))
+                })?,
+        },
         Node::Any | Node::Object { .. } => "JSON".to_owned(),
-    }
+    })
 }
 
-fn field_type(field: &Field) -> String {
-    let rendered = node_type(&field.value);
-    if field.required && !field.nullable {
+fn field_type(field: &Field, type_names: &BTreeMap<&str, String>) -> Result<String, SchemaError> {
+    let rendered = node_type(&field.value, type_names)?;
+    Ok(if field.required && !field.nullable {
         format!("{rendered}!")
     } else {
         rendered
-    }
+    })
 }
 
 fn literal(value: &str) -> String {
@@ -169,6 +177,22 @@ pub fn render_graphql(contracts: &[Contract]) -> Result<GraphqlSdl, SchemaError>
     let collision = SchemaError::GraphqlNameCollision;
     let mut types: BTreeMap<String, GraphqlType> = BTreeMap::new();
     let mut type_owners: BTreeMap<String, &str> = BTreeMap::new();
+    let mut type_names: BTreeMap<&str, String> = BTreeMap::new();
+    for contract in contracts {
+        let type_name = ascii_identifier(&contract.model_name, "Concept");
+        if let Some(previous) = type_owners.get(&type_name)
+            && *previous != contract.concept_type
+        {
+            return Err(collision(format!(
+                "concept types {} and {} both map to GraphQL type {}",
+                super::py_repr(previous),
+                super::py_repr(&contract.concept_type),
+                super::py_repr(&type_name)
+            )));
+        }
+        type_owners.insert(type_name.clone(), &contract.concept_type);
+        type_names.insert(contract.concept_type.as_str(), type_name);
+    }
     let mut lines: Vec<String> = [
         "scalar JSON",
         "scalar BigInt",
@@ -203,18 +227,7 @@ pub fn render_graphql(contracts: &[Contract]) -> Result<GraphqlSdl, SchemaError>
     lines.extend(["}".to_owned(), String::new()]);
 
     for contract in contracts {
-        let type_name = ascii_identifier(&contract.model_name, "Concept");
-        if let Some(previous) = type_owners.get(&type_name)
-            && *previous != contract.concept_type
-        {
-            return Err(collision(format!(
-                "concept types {} and {} both map to GraphQL type {}",
-                super::py_repr(previous),
-                super::py_repr(&contract.concept_type),
-                super::py_repr(&type_name)
-            )));
-        }
-        type_owners.insert(type_name.clone(), &contract.concept_type);
+        let type_name = type_names[contract.concept_type.as_str()].clone();
         lines.push(format!(
             "type {type_name} implements Concept @okfType(name: {}) {{",
             literal(&contract.concept_type)
@@ -234,7 +247,7 @@ pub fn render_graphql(contracts: &[Contract]) -> Result<GraphqlSdl, SchemaError>
                     contract.concept_type, field.name
                 )));
             }
-            let rendered = field_type(field);
+            let rendered = field_type(field, &type_names)?;
             if name == field.name {
                 lines.push(format!("  {name}: {rendered}"));
             } else {
@@ -266,4 +279,108 @@ pub fn render_graphql(contracts: &[Contract]) -> Result<GraphqlSdl, SchemaError>
     let mut sdl = lines.join("\n");
     sdl.push('\n');
     Ok(GraphqlSdl { sdl, types })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::contract::{ForeignKeyMeta, ScalarNode};
+
+    #[test]
+    fn embedded_references_render_target_graphql_types_not_dummy_string() {
+        let author = Contract {
+            concept_type: "author".to_owned(),
+            model_name: "Author".to_owned(),
+            fields: vec![Field {
+                name: "name".to_owned(),
+                required: true,
+                nullable: false,
+                value: Node::Scalar(ScalarNode::Inferred(CastKind::String)),
+            }],
+        };
+        let publicacao = Contract {
+            concept_type: "publicacao".to_owned(),
+            model_name: "Publicacao".to_owned(),
+            fields: vec![Field {
+                name: "numero".to_owned(),
+                required: true,
+                nullable: false,
+                value: Node::Scalar(ScalarNode::Inferred(CastKind::String)),
+            }],
+        };
+        let book = Contract {
+            concept_type: "book".to_owned(),
+            model_name: "Book".to_owned(),
+            fields: vec![
+                Field {
+                    name: "author".to_owned(),
+                    required: true,
+                    nullable: false,
+                    value: Node::Ref(Reference::Embedded {
+                        meta: ForeignKeyMeta {
+                            concept_type: "author".to_owned(),
+                            columns: vec!["author".to_owned()],
+                            referenced_columns: vec!["id".to_owned()],
+                        },
+                    }),
+                },
+                Field {
+                    name: "publicacoes".to_owned(),
+                    required: true,
+                    nullable: false,
+                    value: Node::List {
+                        item: Box::new(Node::Ref(Reference::Embedded {
+                            meta: ForeignKeyMeta {
+                                concept_type: "publicacao".to_owned(),
+                                columns: vec!["book_id".to_owned()],
+                                referenced_columns: vec!["id".to_owned()],
+                            },
+                        })),
+                        item_nullable: false,
+                        declared_type: None,
+                    },
+                },
+            ],
+        };
+
+        let rendered = render_graphql(&[author, book, publicacao]).expect("render graphql");
+        assert!(
+            rendered.sdl.contains("  author: Author!"),
+            "expected Author!, got:\n{}",
+            rendered.sdl
+        );
+        assert!(
+            rendered.sdl.contains("  publicacoes: [Publicacao!]!"),
+            "expected [Publicacao!]!, got:\n{}",
+            rendered.sdl
+        );
+        assert!(!rendered.sdl.contains("author: String"));
+        assert!(!rendered.sdl.contains("publicacoes: [String"));
+    }
+
+    #[test]
+    fn embedded_reference_to_missing_contract_is_rejected() {
+        let broken = Contract {
+            concept_type: "book".to_owned(),
+            model_name: "Book".to_owned(),
+            fields: vec![Field {
+                name: "author".to_owned(),
+                required: true,
+                nullable: false,
+                value: Node::Ref(Reference::Embedded {
+                    meta: ForeignKeyMeta {
+                        concept_type: "missing_author".to_owned(),
+                        columns: vec!["author".to_owned()],
+                        referenced_columns: vec!["id".to_owned()],
+                    },
+                }),
+            }],
+        };
+
+        let err = render_graphql(&[broken]).expect_err("missing target must fail");
+        assert!(
+            matches!(err, SchemaError::Reference(ref msg) if msg.contains("missing_author")),
+            "unexpected error: {err:?}"
+        );
+    }
 }

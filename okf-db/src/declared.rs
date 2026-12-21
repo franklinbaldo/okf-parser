@@ -314,7 +314,7 @@ mod tests {
         let names: Vec<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["status", "due", "amount", "tags"]);
         assert_eq!(schema.columns[1].comment.as_deref(), Some("when"));
-        assert_eq!(schema.columns[2].logical_type.precision, Some(9));
+        assert_eq!(schema.columns[2].logical_type.precision(), Some(9));
         assert_eq!(schema.columns[3].logical_type.raw_sql_type(), "VARCHAR[]");
         assert!(!schema.columns[3].nullable);
         assert_eq!(schema.checks.len(), 1);

@@ -20,7 +20,7 @@ import sysconfig
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
-from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
+from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
 
 from okf_parser.graph import GraphSummary
 from okf_parser.models import (
@@ -172,20 +172,32 @@ class NativeError(BaseModel):
     the command.
     """
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     kind: ErrorKind
     message: str
 
 
-class NativeResponse(BaseModel):
-    """A command's answer under protocol 1: exactly one of ``result`` or ``error``."""
+class NativeSuccess(BaseModel):
+    """A command's successful answer under protocol 1."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     protocol: Literal[1]
-    result: dict[str, JsonValue] | None = None
-    error: NativeError | None = None
+    result: dict[str, JsonValue]
+
+
+class NativeFailure(BaseModel):
+    """A command's error answer under protocol 1."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    protocol: Literal[1]
+    error: NativeError
+
+
+type NativeResponse = NativeSuccess | NativeFailure
+_NATIVE_RESPONSE_ADAPTER: TypeAdapter[NativeResponse] = TypeAdapter(NativeResponse)
 
 
 def call_native(command: str, request: BaseModel, executable: Path | None = None) -> NativeResponse:
@@ -202,7 +214,7 @@ def call_native(command: str, request: BaseModel, executable: Path | None = None
         message = completed.stderr.strip() or f"okf-parser {command} exited {completed.returncode}"
         raise RustCoreError(message)
     try:
-        return NativeResponse.model_validate_json(completed.stdout)
+        return _NATIVE_RESPONSE_ADAPTER.validate_json(completed.stdout)
     except ValidationError as exc:
         message = (
             f"invalid okf-parser {command} response (protocol {PROTOCOL_VERSION} expected): {exc}"
@@ -225,17 +237,16 @@ def native_result(
     ``request`` error is a ``ValueError`` and any other a ``RustCoreError``.
     """
     response = call_native(command, request)
-    if response.error is not None:
-        raise_as = (errors or {}).get(response.error.kind)
-        if raise_as is not None:
-            raise raise_as(response.error.message)
-        if response.error.kind == "request":
-            raise ValueError(response.error.message)
-        raise RustCoreError(response.error.message)
-    if response.result is None:
-        msg = f"okf-parser {command} answered with neither a result nor an error"
-        raise RustCoreError(msg)
-    return response.result
+    match response:
+        case NativeFailure(error=error):
+            raise_as = (errors or {}).get(error.kind)
+            if raise_as is not None:
+                raise raise_as(error.message)
+            if error.kind == "request":
+                raise ValueError(error.message)
+            raise RustCoreError(error.message)
+        case NativeSuccess(result=result):
+            return result
 
 
 class _FactsPayload(TypedDict):

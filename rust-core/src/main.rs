@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use commands::SchemaFormat;
 use mcp::Transport;
 use okf_db::export::ExportOptions;
-use okf_db::import::{ConflictPolicy, ImportRequest};
+use okf_db::import::{ExistingPolicy, ImportMode, ImportReport, TypedImportRequest};
 use okf_db::query::QueryOptions;
 use okf_db::schema::{RefsMode, SchemaOptions, ZodImport};
 use okf_engine::search::{Detail, Mode, SearchOutput, SearchRequest};
@@ -134,7 +134,7 @@ enum Command {
         #[arg(long, value_name = "TEMPLATE")]
         require_spec: Option<String>,
         /// Report the specification rules as errors instead of warnings.
-        #[arg(long)]
+        #[arg(long, requires = "require_spec")]
         normative_spec: bool,
         /// Check the keys and references declared in this SQL file (usually
         /// `okf.schema.sql`, relative to the bundle): OKF020-OKF022.
@@ -249,13 +249,13 @@ enum Command {
         #[arg(long)]
         write: bool,
         /// Replace documents that already exist.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "on_conflict")]
         overwrite: bool,
         /// What an existing document means: skip it, or verify it is the same.
         #[arg(long, value_enum, default_value_t = OnConflict::Skip)]
         on_conflict: OnConflict,
         /// Write only if this preview is still current.
-        #[arg(long, value_name = "TOKEN")]
+        #[arg(long, value_name = "TOKEN", requires = "write")]
         expected_preview_token: Option<String>,
     },
     /// Export JSON Schema, Zod, Pydantic source, or GraphQL SDL.
@@ -280,18 +280,18 @@ enum Command {
         /// Skip files matching this gitignore-style pattern (repeatable).
         #[arg(long, value_name = "PATTERN")]
         exclude: Vec<String>,
-        /// Where the Zod output imports `z` from.
-        #[arg(long, value_enum, default_value_t = ZodImportArg::Zod)]
-        zod_import: ZodImportArg,
+        /// Where the Zod output imports `z` from (default: zod).
+        #[arg(long, value_enum)]
+        zod_import: Option<ZodImportArg>,
         /// Read each type's declared `.schema.sql` beside its specification.
         #[arg(long, value_name = "TEMPLATE")]
         spec_template: Option<String>,
         /// Export declared foreign keys (okf.schema.sql) as references.
         #[arg(long, value_name = "PATH")]
         relational_schema: Option<String>,
-        /// A reference's shape: the key's value, or the embedded schema.
-        #[arg(long, value_enum, default_value_t = RefsArg::Key)]
-        refs: RefsArg,
+        /// A reference's shape: the key's value, or the embedded schema (default: key).
+        #[arg(long, value_enum)]
+        refs: Option<RefsArg>,
     },
     /// Check the canonical Markdown form, rewriting only with --write.
     #[command(
@@ -312,6 +312,11 @@ enum Command {
     },
     /// Edit frontmatter fields with SQL: each type is a table, each field a column.
     #[command(
+        group(
+            clap::ArgGroup::new("mutation")
+                .required(true)
+                .args(["sql", "type_name"])
+        ),
         after_help = "The script runs over one table per concept type (named for the \
         type, one VARCHAR column per scalar field) and any statements go: UPDATE, ALTER TABLE \
         ... ADD/DROP/RENAME COLUMN, UPDATE ... FROM across types. The final tables are the \
@@ -346,7 +351,7 @@ enum Command {
         #[arg(long, value_name = "TEMPLATE")]
         spec_template: Option<String>,
         /// Refuse to write unless the changes match this reviewed preview.
-        #[arg(long, value_name = "TOKEN")]
+        #[arg(long, value_name = "TOKEN", requires = "write")]
         expected_preview_token: Option<String>,
     },
     /// Materialize an OKF bundle into a DuckDB database file.
@@ -406,10 +411,12 @@ enum Command {
     Serve {
         #[arg(long, value_enum, default_value_t = Transport::Stdio)]
         transport: Transport,
-        #[arg(long, default_value = "127.0.0.1")]
-        host: String,
-        #[arg(long, default_value_t = 8000)]
-        port: u16,
+        /// HTTP bind address (HTTP transport only; default: 127.0.0.1).
+        #[arg(long)]
+        host: Option<String>,
+        /// HTTP bind port (HTTP transport only; default: 8000).
+        #[arg(long)]
+        port: Option<u16>,
         /// Accept this HTTP `Host` header (repeatable), e.g. the public hostname
         /// behind a proxy. Loopback names are always accepted.
         #[arg(long = "allowed-host")]
@@ -438,6 +445,27 @@ fn print(report: &impl serde::Serialize, code: i32) -> Outcome {
         .lock()
         .write_all(commands::render(report)?.as_bytes())?;
     Ok(code)
+}
+
+fn serve_transport_config(
+    transport: Transport,
+    host: Option<String>,
+    port: Option<u16>,
+    allowed_host: Vec<String>,
+) -> Result<mcp::TransportConfig, &'static str> {
+    match transport {
+        Transport::Stdio => {
+            if host.is_some() || port.is_some() || !allowed_host.is_empty() {
+                return Err("--host, --port, and --allowed-host require --transport http");
+            }
+            Ok(mcp::TransportConfig::Stdio)
+        }
+        Transport::Http => Ok(mcp::TransportConfig::Http {
+            host: host.unwrap_or_else(|| "127.0.0.1".to_owned()),
+            port: port.unwrap_or(8000),
+            allowed_hosts: allowed_host,
+        }),
+    }
 }
 
 fn run() -> Outcome {
@@ -517,20 +545,31 @@ fn run() -> Outcome {
             on_conflict,
             expected_preview_token,
         } => {
-            let report = commands::import(&ImportRequest {
+            let existing = if overwrite {
+                ExistingPolicy::Overwrite
+            } else {
+                match on_conflict {
+                    OnConflict::Skip => ExistingPolicy::Skip,
+                    OnConflict::VerifyIdentical => ExistingPolicy::VerifyIdentical,
+                }
+            };
+            let mode = if write {
+                ImportMode::Commit {
+                    expected_preview_token: expected_preview_token.as_deref(),
+                }
+            } else {
+                ImportMode::Preview
+            };
+            let outcome = commands::import(&TypedImportRequest {
                 source: &source,
                 root: &path,
                 concept_type: &concept_type,
                 id_column: id_column.as_deref(),
-                write,
-                overwrite,
-                on_conflict: match on_conflict {
-                    OnConflict::Skip => ConflictPolicy::Skip,
-                    OnConflict::VerifyIdentical => ConflictPolicy::VerifyIdentical,
-                },
-                expected_preview_token: expected_preview_token.as_deref(),
+                existing,
+                mode,
             })?;
-            let code = i32::from(report.blocked());
+            let code = i32::from(commands::import_blocked(&outcome));
+            let report = ImportReport::from(outcome);
             return print(&report, code);
         }
         Command::ImportRequest => {
@@ -547,26 +586,36 @@ fn run() -> Outcome {
             relational_schema,
             refs,
         } => {
+            if format == SchemaFormat::Graphql && refs.is_some() {
+                return Err("GraphQL schema export does not accept --refs".into());
+            }
             let options = SchemaOptions {
                 exclude,
                 infer_types,
                 casts: cast,
                 spec_template,
                 relational_schema,
-                refs: match refs {
+                refs: match refs.unwrap_or(RefsArg::Key) {
                     RefsArg::Key => RefsMode::Key,
                     RefsArg::Embed => RefsMode::Embed,
                 },
             };
-            let zod_import = match zod_import {
+            let zod_import = zod_import.map(|arg| match arg {
                 ZodImportArg::Zod => ZodImport::Zod,
                 ZodImportArg::Astro => ZodImport::Astro,
-            };
+            });
             return match commands::schema(&path, format, &options, zod_import)? {
                 commands::SchemaAnswer::Json(payload) => print(&payload, 0),
-                commands::SchemaAnswer::Text(text) => {
+                commands::SchemaAnswer::Zod(text) | commands::SchemaAnswer::Pydantic(text) => {
                     writeln!(io::stdout().lock(), "{}", text.trim_end_matches('\n'))?;
                     Ok(0)
+                }
+                commands::SchemaAnswer::Graphql { sdl, .. } => {
+                    writeln!(io::stdout().lock(), "{}", sdl.sdl.trim_end_matches('\n'))?;
+                    Ok(0)
+                }
+                commands::SchemaAnswer::Contracts(_) => {
+                    unreachable!("CLI schema never requests raw contracts")
                 }
             };
         }
@@ -659,19 +708,15 @@ fn run() -> Outcome {
             spec_template,
             expected_preview_token,
         } => {
-            let input = commands::ApplyInput {
+            let spec = commands::ApplySpec::from_parts(sql, type_name, field, from, to)?;
+            let mode = commands::WriteMode::from_parts(write, expected_preview_token)?;
+            let result = commands::apply(commands::TypedApplyRequest {
                 path,
-                sql,
-                type_name,
-                field,
-                from_value: from,
-                to,
+                spec,
                 exclude,
                 spec_template,
-                write,
-                expected_preview_token,
-            };
-            let result = commands::apply(&input)?;
+                mode,
+            })?;
             let code = i32::from(!result.succeeded());
             return print(&result, code);
         }
@@ -760,7 +805,15 @@ fn run() -> Outcome {
             port,
             allowed_host,
             allow_write,
-        } => mcp::serve(transport, &host, port, &allowed_host, allow_write)?,
+        } => {
+            let config = serve_transport_config(transport, host, port, allowed_host)?;
+            let profile = if allow_write {
+                mcp::ServerProfile::AllowWrite
+            } else {
+                mcp::ServerProfile::ReadOnly
+            };
+            mcp::serve(config, profile)?;
+        }
     }
     Ok(0)
 }
@@ -805,5 +858,203 @@ mod tests {
             );
         }
         assert!(!help.contains("__"), "{help}");
+    }
+
+    #[test]
+    fn serve_rejects_http_flags_when_stdio_is_active() {
+        let parsed = Cli::try_parse_from([
+            "okf-parser",
+            "serve",
+            "--transport",
+            "stdio",
+            "--port",
+            "9000",
+        ])
+        .unwrap();
+        let Command::Serve {
+            transport,
+            host,
+            port,
+            allowed_host,
+            ..
+        } = parsed.command
+        else {
+            panic!("expected Serve");
+        };
+        assert!(serve_transport_config(transport, host, port, allowed_host).is_err());
+
+        assert!(
+            serve_transport_config(Transport::Stdio, Some("127.0.0.1".into()), None, vec![])
+                .is_err()
+        );
+        assert!(
+            serve_transport_config(Transport::Stdio, None, None, vec!["example.com".into()])
+                .is_err()
+        );
+        assert_eq!(
+            serve_transport_config(Transport::Stdio, None, None, vec![]).unwrap(),
+            mcp::TransportConfig::Stdio
+        );
+        assert_eq!(
+            serve_transport_config(Transport::Http, None, None, vec![]).unwrap(),
+            mcp::TransportConfig::Http {
+                host: "127.0.0.1".into(),
+                port: 8000,
+                allowed_hosts: vec![],
+            }
+        );
+    }
+
+    #[test]
+    fn apply_cli_enforces_mutation_group_and_write_for_token() {
+        assert!(Cli::try_parse_from(["okf-parser", "apply", "."]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "okf-parser",
+                "apply",
+                ".",
+                "--sql",
+                "UPDATE Note SET a = '1'",
+                "--type",
+                "Note",
+                "--field",
+                "a",
+                "--from",
+                "0",
+                "--to",
+                "1"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "okf-parser",
+                "apply",
+                ".",
+                "--sql",
+                "UPDATE Note SET a = '1'",
+                "--expected-preview-token",
+                "tok"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "okf-parser",
+                "apply",
+                ".",
+                "--sql",
+                "UPDATE Note SET a = '1'",
+                "--write",
+                "--expected-preview-token",
+                "tok"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "okf-parser",
+                "apply",
+                ".",
+                "--type",
+                "Note",
+                "--field",
+                "a",
+                "--from",
+                "0",
+                "--to",
+                "1"
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn check_cli_requires_spec_for_normative_spec() {
+        assert!(Cli::try_parse_from(["okf-parser", "check", ".", "--normative-spec"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "okf-parser",
+                "check",
+                ".",
+                "--require-spec",
+                "specs/{slug}.md",
+                "--normative-spec"
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn import_cli_enforces_overwrite_conflict_and_token_requires_write() {
+        assert!(
+            Cli::try_parse_from(["okf-parser", "import", "a.csv", ".", "--type", "Note"]).is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "okf-parser",
+                "import",
+                "a.csv",
+                ".",
+                "--type",
+                "Note",
+                "--overwrite"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "okf-parser",
+                "import",
+                "a.csv",
+                ".",
+                "--type",
+                "Note",
+                "--on-conflict",
+                "verify-identical"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "okf-parser",
+                "import",
+                "a.csv",
+                ".",
+                "--type",
+                "Note",
+                "--overwrite",
+                "--on-conflict",
+                "verify-identical"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "okf-parser",
+                "import",
+                "a.csv",
+                ".",
+                "--type",
+                "Note",
+                "--expected-preview-token",
+                "tok"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "okf-parser",
+                "import",
+                "a.csv",
+                ".",
+                "--type",
+                "Note",
+                "--write",
+                "--expected-preview-token",
+                "tok"
+            ])
+            .is_ok()
+        );
     }
 }

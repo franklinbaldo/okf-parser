@@ -22,8 +22,19 @@ export interface OpenOkfSessionOptions extends LoadOptions {
   readonly specTemplate?: string;
 }
 
+export class SessionClosedError extends Error {
+  constructor(message = "OKF DuckDB session is closed") {
+    super(message);
+    this.name = "SessionClosedError";
+  }
+}
+
+type SessionState =
+  | { readonly kind: "open"; readonly connection: DuckDBConnection }
+  | { readonly kind: "closed" };
+
 export class OkfDuckDbSession {
-  readonly connection: DuckDBConnection;
+  #state: SessionState;
   readonly bundle: Bundle;
   readonly normalized: ExportReport;
   readonly typed: TypedMaterialization;
@@ -34,14 +45,32 @@ export class OkfDuckDbSession {
     normalized: ExportReport,
     typed: TypedMaterialization,
   ) {
-    this.connection = connection;
+    this.#state = { kind: "open", connection };
     this.bundle = bundle;
     this.normalized = normalized;
     this.typed = typed;
   }
 
+  getConnection(): DuckDBConnection {
+    if (this.#state.kind === "closed") {
+      throw new SessionClosedError();
+    }
+    return this.#state.connection;
+  }
+
+  get connection(): DuckDBConnection {
+    return this.getConnection();
+  }
+
   close(): void {
-    this.connection.closeSync();
+    if (this.#state.kind === "closed") return;
+    const { connection } = this.#state;
+    this.#state = { kind: "closed" };
+    connection.closeSync();
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
   }
 }
 
@@ -70,7 +99,11 @@ export async function openOkfSession(
     });
     return new OkfDuckDbSession(connection, bundle, normalized, typed);
   } catch (error) {
-    connection.closeSync();
+    try {
+      connection.closeSync();
+    } catch {
+      // Preserve primary initialization error instead of masking it with closeSync failure.
+    }
     throw error;
   }
 }

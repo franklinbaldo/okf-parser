@@ -66,6 +66,39 @@ pub struct SpecRules<'a> {
     pub normative: bool,
 }
 
+/// The validated type-specification policy of a check.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum SpecPolicy<'a> {
+    #[default]
+    Disabled,
+    Advisory(SpecTemplate<'a>),
+    Normative(SpecTemplate<'a>),
+}
+
+impl<'a> SpecPolicy<'a> {
+    pub fn from_rules(rules: SpecRules<'a>) -> Result<Self, SpecTemplateError> {
+        match rules.require_spec {
+            None => Ok(Self::Disabled),
+            Some(template) => {
+                let template = SpecTemplate::new(template)?;
+                Ok(if rules.normative {
+                    Self::Normative(template)
+                } else {
+                    Self::Advisory(template)
+                })
+            }
+        }
+    }
+
+    pub fn from_parts(template: Option<SpecTemplate<'a>>, normative: bool) -> Self {
+        match (template, normative) {
+            (None, _) => Self::Disabled,
+            (Some(template), false) => Self::Advisory(template),
+            (Some(template), true) => Self::Normative(template),
+        }
+    }
+}
+
 /// How candidate Markdown participated in a check (explanatory, not a
 /// second conformance mode).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -105,32 +138,33 @@ pub fn check(
     rules: SpecRules<'_>,
     classify: bool,
 ) -> Result<CheckReport, CheckError> {
-    let template = rules.require_spec.map(SpecTemplate::new).transpose()?;
+    let policy = SpecPolicy::from_rules(rules)?;
     let data = load_bundle(root, exclude, READ_CONCURRENCY)?;
-    Ok(check_loaded(&data, template, rules.normative, classify)?)
+    Ok(check_loaded_with_policy(&data, policy, classify)?)
 }
 
-/// Check one already-loaded bundle, so a caller that needs the records too
-/// (the Python relational validation) reads the same snapshot the report
-/// describes.
-pub fn check_loaded(
+/// Check one already-loaded bundle with a validated [`SpecPolicy`].
+pub fn check_loaded_with_policy(
     data: &BundleData,
-    template: Option<SpecTemplate<'_>>,
-    normative: bool,
+    policy: SpecPolicy<'_>,
     classify: bool,
 ) -> Result<CheckReport, LoadError> {
     let classification = classify.then(|| classification(data)).transpose()?;
     let mut diagnostics = data.diagnostics.clone();
-    if let Some(template) = template {
-        let bundle_root = Path::new(&data.root);
-        let types = data.concepts.iter().map(|c| c.concept_type.as_str());
-        diagnostics.extend(missing_type_specs(bundle_root, types, template, normative));
-        diagnostics.extend(required_type_spec_fields(
-            bundle_root,
-            &data.concepts,
-            template,
-            normative,
-        ));
+    match policy {
+        SpecPolicy::Disabled => {}
+        SpecPolicy::Advisory(template) | SpecPolicy::Normative(template) => {
+            let normative = matches!(policy, SpecPolicy::Normative(_));
+            let bundle_root = Path::new(&data.root);
+            let types = data.concepts.iter().map(|c| c.concept_type.as_str());
+            diagnostics.extend(missing_type_specs(bundle_root, types, template, normative));
+            diagnostics.extend(required_type_spec_fields(
+                bundle_root,
+                &data.concepts,
+                template,
+                normative,
+            ));
+        }
     }
     order(&mut diagnostics);
     Ok(CheckReport {
@@ -142,6 +176,18 @@ pub fn check_loaded(
         diagnostics,
         classification,
     })
+}
+
+/// Check one already-loaded bundle, so a caller that needs the records too
+/// (the Python relational validation) reads the same snapshot the report
+/// describes.
+pub fn check_loaded(
+    data: &BundleData,
+    template: Option<SpecTemplate<'_>>,
+    normative: bool,
+    classify: bool,
+) -> Result<CheckReport, LoadError> {
+    check_loaded_with_policy(data, SpecPolicy::from_parts(template, normative), classify)
 }
 
 /// Classify every candidate Markdown file against one load of the bundle.
@@ -245,5 +291,102 @@ pub fn inventory(data: BundleData, digests: bool) -> Inventory {
         root: data.root,
         types,
         digests,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use crate::Code;
+
+    use super::*;
+
+    fn temp_bundle(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "okf-check-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn spec_policy_constructors_map_rules_and_parts() {
+        assert!(matches!(
+            SpecPolicy::from_rules(SpecRules::default()).unwrap(),
+            SpecPolicy::Disabled
+        ));
+        assert!(matches!(
+            SpecPolicy::from_rules(SpecRules {
+                require_spec: Some("specs/{slug}.md"),
+                normative: false,
+            })
+            .unwrap(),
+            SpecPolicy::Advisory(_)
+        ));
+        assert!(matches!(
+            SpecPolicy::from_rules(SpecRules {
+                require_spec: Some("specs/{slug}.md"),
+                normative: true,
+            })
+            .unwrap(),
+            SpecPolicy::Normative(_)
+        ));
+        assert!(
+            SpecPolicy::from_rules(SpecRules {
+                require_spec: Some("specs/missing.md"),
+                normative: false,
+            })
+            .is_err()
+        );
+
+        let template = SpecTemplate::new("specs/{slug}.md").unwrap();
+        assert!(matches!(
+            SpecPolicy::from_parts(None, true),
+            SpecPolicy::Disabled
+        ));
+        assert!(matches!(
+            SpecPolicy::from_parts(Some(template), false),
+            SpecPolicy::Advisory(_)
+        ));
+        assert!(matches!(
+            SpecPolicy::from_parts(Some(template), true),
+            SpecPolicy::Normative(_)
+        ));
+    }
+
+    #[test]
+    fn check_loaded_with_policy_applies_disabled_advisory_and_normative_modes() {
+        let root = temp_bundle("policy");
+        fs::write(root.join("a.md"), "---\ntype: CustomType\n---\n# A\n").unwrap();
+        let data = load_bundle(&root, &[], 1).unwrap();
+        let template = SpecTemplate::new("specs/{slug}.md").unwrap();
+
+        let disabled = check_loaded_with_policy(&data, SpecPolicy::Disabled, false).unwrap();
+        assert!(disabled.conformant);
+        assert!(disabled.diagnostics.is_empty());
+
+        let advisory =
+            check_loaded_with_policy(&data, SpecPolicy::Advisory(template), false).unwrap();
+        assert!(advisory.conformant);
+        assert_eq!(advisory.diagnostics.len(), 1);
+        assert_eq!(advisory.diagnostics[0].code, Code::Okf010);
+        assert_eq!(advisory.diagnostics[0].severity, Severity::Warning);
+
+        let normative =
+            check_loaded_with_policy(&data, SpecPolicy::Normative(template), false).unwrap();
+        assert!(!normative.conformant);
+        assert_eq!(normative.diagnostics.len(), 1);
+        assert_eq!(normative.diagnostics[0].code, Code::Okf010);
+        assert_eq!(normative.diagnostics[0].severity, Severity::Error);
+
+        fs::remove_dir_all(root).unwrap();
     }
 }

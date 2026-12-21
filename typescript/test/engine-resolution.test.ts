@@ -4,7 +4,15 @@ import path from "node:path";
 
 import { describe, expect, test } from "vitest";
 
-import { resolveRustCore } from "../src/rust-core.js";
+import { OkfParserError, loadBundle } from "../src/index.js";
+import {
+  RustCoreError,
+  resolveEngine,
+  resolveRustCore,
+  runRustProcess,
+  rustLoadBundle,
+  rustMarkdownFactsBatch,
+} from "../src/rust-core.js";
 
 describe("Rust engine resolution", () => {
   test("native mode disables explicit and ambient Rust", () => {
@@ -26,6 +34,15 @@ describe("Rust engine resolution", () => {
     ).toBe("/explicit/core");
   });
 
+  test("rejects empty explicit executable path instead of spawning empty string", () => {
+    expect(() => resolveRustCore({ explicit: "" })).toThrow(RustCoreError);
+    expect(() => resolveRustCore({ explicit: "   " })).toThrow(RustCoreError);
+    expect(() => resolveEngine({ kind: "rust", rustBinary: "" })).toThrow(RustCoreError);
+    expect(() =>
+      resolveEngine({ kind: "rust" }, { OKF_CORE: "", PATH: "" }),
+    ).toThrow(RustCoreError);
+  });
+
   test("environment and PATH resolution", async () => {
     const directory = await mkdtemp(path.join(os.tmpdir(), "okf-core-path-"));
     const binary = path.join(
@@ -38,5 +55,64 @@ describe("Rust engine resolution", () => {
     );
     expect(resolveRustCore({ environment: { PATH: directory } })).toBe(binary);
     expect(resolveRustCore({ environment: { PATH: "" } })).toBeUndefined();
+    expect(resolveEngine({ kind: "native" })).toEqual({ kind: "native" });
+    expect(resolveEngine({ kind: "rust" }, { PATH: directory })).toEqual({
+      kind: "rust",
+      executable: binary,
+    });
+  });
+
+  test("loadBundle validates readConcurrency before engine selection or spawn", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "okf-engine-concurrency-"));
+    await expect(
+      loadBundle(root, { readConcurrency: 0, rustCore: "" }),
+    ).rejects.toMatchObject({
+      name: "OkfParserError",
+      code: "OKF_READ_CONCURRENCY",
+    } satisfies Partial<OkfParserError>);
+    await expect(
+      loadBundle(root, { readConcurrency: 0, rustCore: path.join(root, "missing") }),
+    ).rejects.toMatchObject({
+      code: "OKF_READ_CONCURRENCY",
+    });
+  });
+
+  test("runRustProcess wraps spawn errors, guards stdin EPIPE, and escalates abort to SIGKILL", async () => {
+    const missing = "/nonexistent/okf-core-missing-binary";
+    const spawnOutcome = await runRustProcess({ executable: missing, args: [] });
+    expect(spawnOutcome.kind).toBe("spawn_error");
+    await expect(
+      rustLoadBundle("/tmp", missing, { readConcurrency: 1 }),
+    ).rejects.toBeInstanceOf(RustCoreError);
+    await expect(
+      rustMarkdownFactsBatch(["# Large\n".repeat(1000)], process.execPath),
+    ).rejects.toBeInstanceOf(RustCoreError);
+
+    // Child exits immediately without reading stdin: must not raise unhandled EPIPE.
+    await expect(
+      rustMarkdownFactsBatch(
+        ["# One\n".repeat(5000)],
+        process.execPath,
+      ),
+    ).rejects.toBeInstanceOf(RustCoreError);
+
+    const immediateExitOutcome = await runRustProcess({
+      executable: process.execPath,
+      args: ["-e", "process.exit(0)"],
+      stdinData: "x".repeat(64 * 1024),
+    });
+    expect(immediateExitOutcome.kind).toBe("exited");
+
+    // Child traps SIGTERM: abort must escalate to SIGKILL and resolve as aborted.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30);
+    const abortOutcome = await runRustProcess({
+      executable: process.execPath,
+      args: ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"],
+      signal: controller.signal,
+      abortGraceMs: 50,
+    });
+    clearTimeout(timer);
+    expect(abortOutcome.kind).toBe("aborted");
   });
 });

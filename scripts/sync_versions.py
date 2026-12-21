@@ -21,15 +21,15 @@ import tomllib
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-if __package__:
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+if TYPE_CHECKING or __package__:
     from scripts.project_version import project_version
     from scripts.pypi_readme import render
 else:
     from project_version import project_version
     from pypi_readme import render
-
-if TYPE_CHECKING:
-    from collections.abc import Mapping
 
 PARSER = "@franklinbaldo/okf-parser"
 NATIVE = "@franklinbaldo/okf-parser-native-linux-x64"

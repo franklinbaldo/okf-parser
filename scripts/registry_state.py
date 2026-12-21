@@ -14,6 +14,7 @@ import json
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from typing import BinaryIO, Final, Never, cast
 from urllib.error import HTTPError
@@ -30,6 +31,34 @@ HTTP_NOT_FOUND: Final = 404
 Artifact = dict[str, object]
 RegistryEntry = dict[str, object]
 RegistryReport = dict[str, object]
+
+
+class TargetState(StrEnum):
+    """Per-registry artifact state in the publication FSM."""
+
+    ABSENT = "absent"
+    PRESENT_PARTIAL_MATCH = "present_partial_match"
+    PRESENT_EXPECTED = "present_expected"
+    PRESENT_CONFLICT = "present_conflict"
+    UNVERIFIABLE = "unverifiable"
+
+
+class PublishAction(StrEnum):
+    """Action selected for one registry target."""
+
+    PUBLISH = "publish"
+    RESUME_MISSING = "resume_missing"
+    SKIP = "skip"
+    BLOCK = "block"
+
+
+class ReleaseState(StrEnum):
+    """Aggregate publication state across all targets in a release."""
+
+    FRESH = "fresh"
+    PARTIAL = "partial"
+    COMPLETE = "complete"
+    BLOCKED = "blocked"
 
 
 class RegistryStateError(ValueError):
@@ -148,6 +177,9 @@ def _artifact_index(manifest: dict[str, object]) -> tuple[str, dict[str, Artifac
     if not _REQUIRED_NPM_KINDS.issubset(indexed):
         _fail("manifest artifact set is missing an npm package")
     pypi_kinds = set(indexed) - _NPM_KINDS
+    unknown_npm = sorted(kind for kind in pypi_kinds if kind.startswith("npm-"))
+    if unknown_npm:
+        _fail(f"unsupported npm artifact kind {unknown_npm[0]!r}")
     if len(pypi_kinds) < _MIN_PYPI_ARTIFACTS:
         _fail("manifest artifact set is missing a PyPI wheel or sdist")
     if not any(kind == "python-sdist" for kind in pypi_kinds):
@@ -167,20 +199,6 @@ def _probe_package(url: str, fetch: Fetch, timeout: float) -> tuple[bool | None,
     return None, f"package lookup returned HTTP {result.status}"
 
 
-def _absent_entry(target: RegistryTarget, fetch: Fetch, timeout: float) -> RegistryEntry:
-    package_exists, bootstrap_reason = _probe_package(target.package_url, fetch, timeout)
-    return {
-        "registry": target.registry,
-        "package": target.package,
-        "version": target.version,
-        "state": "absent",
-        "reason": "target version is not published",
-        "version_url": target.version_url,
-        "package_exists": package_exists,
-        "bootstrap_reason": bootstrap_reason,
-    }
-
-
 def _unverifiable_entry(
     *, registry: str, package: str, version: str, url: str, reason: str
 ) -> RegistryEntry:
@@ -188,10 +206,32 @@ def _unverifiable_entry(
         "registry": registry,
         "package": package,
         "version": version,
-        "state": "unverifiable",
+        "state": TargetState.UNVERIFIABLE.value,
         "reason": reason,
         "version_url": url,
         "package_exists": None,
+    }
+
+
+def _absent_entry(target: RegistryTarget, fetch: Fetch, timeout: float) -> RegistryEntry:
+    package_exists, bootstrap_reason = _probe_package(target.package_url, fetch, timeout)
+    if package_exists is None:
+        return _unverifiable_entry(
+            registry=target.registry,
+            package=target.package,
+            version=target.version,
+            url=target.version_url,
+            reason=bootstrap_reason,
+        )
+    return {
+        "registry": target.registry,
+        "package": target.package,
+        "version": target.version,
+        "state": TargetState.ABSENT.value,
+        "reason": "target version is not published",
+        "version_url": target.version_url,
+        "package_exists": package_exists,
+        "bootstrap_reason": bootstrap_reason,
     }
 
 
@@ -251,18 +291,23 @@ def _pypi_state(
             registry="pypi", package=package, version=version, url=version_url, reason=str(exc)
         )
     missing = sorted(set(expected) - set(actual))
-    mismatched = sorted(name for name, digest in expected.items() if actual.get(name) != digest)
-    if missing or mismatched:
+    unexpected = sorted(set(actual) - set(expected))
+    mismatched = sorted(
+        name for name, digest in expected.items() if name in actual and actual[name] != digest
+    )
+    if missing or unexpected or mismatched:
         details = []
         if missing:
             details.append(f"missing files: {', '.join(missing)}")
+        if unexpected:
+            details.append(f"unexpected files: {', '.join(unexpected)}")
         if mismatched:
             details.append(f"digest mismatch: {', '.join(mismatched)}")
         return {
             "registry": "pypi",
             "package": package,
             "version": version,
-            "state": "present_conflict",
+            "state": TargetState.PRESENT_CONFLICT.value,
             "reason": "; ".join(details),
             "version_url": version_url,
             "package_exists": True,
@@ -271,7 +316,7 @@ def _pypi_state(
         "registry": "pypi",
         "package": package,
         "version": version,
-        "state": "present_expected",
+        "state": TargetState.PRESENT_EXPECTED.value,
         "reason": "wheel and source distribution match the manifest",
         "version_url": version_url,
         "package_exists": True,
@@ -323,7 +368,7 @@ def _npm_state(
             "registry": "npm",
             "package": package,
             "version": version,
-            "state": "present_conflict",
+            "state": TargetState.PRESENT_CONFLICT.value,
             "reason": "registry integrity differs from the manifest",
             "version_url": version_url,
             "package_exists": True,
@@ -332,30 +377,48 @@ def _npm_state(
         "registry": "npm",
         "package": package,
         "version": version,
-        "state": "present_expected",
+        "state": TargetState.PRESENT_EXPECTED.value,
         "reason": "registry integrity matches the manifest",
         "version_url": version_url,
         "package_exists": True,
     }
 
 
-def _action(state: object) -> str:
-    if state == "absent":
-        return "publish"
-    if state == "present_expected":
-        return "skip"
-    return "block"
+def _action(state: TargetState) -> PublishAction:
+    if state == TargetState.ABSENT:
+        return PublishAction.PUBLISH
+    if state == TargetState.PRESENT_PARTIAL_MATCH:
+        return PublishAction.RESUME_MISSING
+    if state == TargetState.PRESENT_EXPECTED:
+        return PublishAction.SKIP
+    return PublishAction.BLOCK
+
+
+def _release_state(states: list[TargetState]) -> ReleaseState:
+    allowed = {
+        TargetState.ABSENT,
+        TargetState.PRESENT_PARTIAL_MATCH,
+        TargetState.PRESENT_EXPECTED,
+    }
+    if not all(state in allowed for state in states):
+        return ReleaseState.BLOCKED
+    if all(state == TargetState.PRESENT_EXPECTED for state in states):
+        return ReleaseState.COMPLETE
+    if all(state == TargetState.ABSENT for state in states):
+        return ReleaseState.FRESH
+    return ReleaseState.PARTIAL
 
 
 def inspect_registry_state(
     manifest: dict[str, object],
     *,
-    fetch: Fetch = fetch_https,
+    fetch: Fetch | None = None,
     timeout: float = 15.0,
 ) -> RegistryReport:
     """Classify PyPI and npm state for every artifact in a verified manifest."""
     if timeout <= 0:
         _fail("registry timeout must be positive")
+    active_fetch = fetch_https if fetch is None else fetch
     version, artifacts = _artifact_index(manifest)
 
     # The published name is read from the manifest rather than repeated here, so
@@ -364,35 +427,43 @@ def inspect_registry_state(
     def _npm_package(kind: str) -> str:
         return _string(artifacts[kind], "package", "manifest artifact")
 
-    entries = [
-        _pypi_state(version, artifacts, fetch, timeout),
-        _npm_state(_npm_package("npm-parser"), artifacts["npm-parser"], fetch, timeout),
-        _npm_state(_npm_package("npm-duckdb"), artifacts["npm-duckdb"], fetch, timeout),
-    ]
+    pypi_entry = _pypi_state(version, artifacts, active_fetch, timeout)
+    parser_entry = _npm_state(
+        _npm_package("npm-parser"), artifacts["npm-parser"], active_fetch, timeout
+    )
+    duckdb_entry = _npm_state(
+        _npm_package("npm-duckdb"), artifacts["npm-duckdb"], active_fetch, timeout
+    )
+    entries = [pypi_entry, parser_entry, duckdb_entry]
+    plan_entries = [pypi_entry]
     if "npm-native" in artifacts:
-        entries.append(
-            _npm_state(
-                _npm_package("npm-native"),
-                artifacts["npm-native"],
-                fetch,
-                timeout,
-            )
+        native_entry = _npm_state(
+            _npm_package("npm-native"),
+            artifacts["npm-native"],
+            active_fetch,
+            timeout,
         )
-    states = [entry["state"] for entry in entries]
-    allowed = {"absent", "present_expected"}
+        entries.append(native_entry)
+        # Publish npm-native before npm-parser (optionalDependencies) and npm-duckdb.
+        plan_entries.append(native_entry)
+    plan_entries.extend((parser_entry, duckdb_entry))
+
+    states = [TargetState(str(entry["state"])) for entry in entries]
+    release_state = _release_state(states)
     return {
         "schema_version": 1,
         "version": version,
-        "safe_to_publish": all(state in allowed for state in states),
-        "complete": all(state == "present_expected" for state in states),
+        "release_state": release_state.value,
+        "safe_to_publish": release_state != ReleaseState.BLOCKED,
+        "complete": release_state == ReleaseState.COMPLETE,
         "entries": entries,
         "plan": [
             {
                 "registry": entry["registry"],
                 "package": entry["package"],
-                "action": _action(entry["state"]),
+                "action": _action(TargetState(str(entry["state"]))).value,
             }
-            for entry in entries
+            for entry in plan_entries
         ],
     }
 
@@ -418,6 +489,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--manifest", type=Path, default=Path("release/manifest.json"))
     parser.add_argument("--output", type=Path, default=Path("release/registry-state.json"))
     parser.add_argument("--timeout", type=float, default=15.0)
+    parser.add_argument(
+        "--require-complete",
+        action="store_true",
+        help="Exit non-zero unless every target in the manifest is already present and matching.",
+    )
     return parser
 
 
@@ -434,6 +510,13 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"registry preflight error: {exc}\n")
         return 2
     sys.stdout.write(json.dumps(report, indent=2, sort_keys=True) + "\n")
+    if arguments.require_complete:
+        if report["complete"] is True:
+            return 0
+        sys.stderr.write(
+            "registry preflight error: release is not complete across all registries\n"
+        )
+        return 3 if report["safe_to_publish"] is not True else 4
     return 0 if report["safe_to_publish"] is True else 3
 
 

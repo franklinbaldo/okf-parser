@@ -1,7 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod/v4";
 
-import { checkBundle, graphBundle, inventoryBundle } from "./core.js";
+import { OkfParserError, checkBundle, graphBundle, inventoryBundle } from "./core.js";
 import { exportJsonSchema, exportZod } from "./schema.js";
 import { PROTOCOL_VERSION } from "./version.js";
 
@@ -83,14 +83,17 @@ export function createMcpServer(): McpServer {
       }),
     },
     ({ path, exclude, require_spec, normative_spec, classify }) =>
-      toolResult(() =>
-        checkBundle(path, {
+      toolResult(async () => {
+        if (normative_spec === true && require_spec === undefined) {
+          throw new OkfParserError("OKF_MCP_PARAMS", "normative_spec requires require_spec");
+        }
+        return checkBundle(path, {
           ...loadOptions(exclude),
           ...(require_spec === undefined ? {} : { requireSpec: require_spec }),
           normativeSpec: normative_spec ?? false,
           classify: classify ?? false,
-        }),
-      ),
+        });
+      }),
   );
 
   server.registerTool(
@@ -125,7 +128,7 @@ export function createMcpServer(): McpServer {
         infer_types: z.boolean().optional().default(false),
         cast: z.array(z.string()).optional(),
         exclude: excludeSchema,
-        zod_import: z.enum(["zod", "astro"]).optional().default("zod"),
+        zod_import: z.enum(["zod", "astro"]).optional(),
       }),
     },
     ({ path, format, infer_types, cast, exclude, zod_import }) => {
@@ -135,7 +138,14 @@ export function createMcpServer(): McpServer {
         ...(cast === undefined ? {} : { casts: cast }),
       };
       if (format === "zod") {
-        return toolResult(() => exportZod(path, { ...common, zodImport: zod_import }));
+        return toolResult(() => exportZod(path, { ...common, zodImport: zod_import ?? "zod" }));
+      }
+      if (zod_import !== undefined) {
+        return toolResult(() =>
+          Promise.reject(
+            new OkfParserError("OKF_MCP_PARAMS", 'zod_import is only valid when format is "zod"'),
+          ),
+        );
       }
       return toolResult(() => exportJsonSchema(path, common));
     },

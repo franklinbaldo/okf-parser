@@ -2,13 +2,14 @@ import path from "node:path";
 
 import {
   type DuckDBAppender,
-  type DuckDBConnection,
+  DuckDBConnection,
   DuckDBInstance,
 } from "@duckdb/node-api";
 import {
   type Bundle,
   type Diagnostic,
   type LoadOptions,
+  compareDiagnostics,
   loadBundle,
 } from "@franklinbaldo/okf-parser";
 
@@ -55,6 +56,14 @@ export class BundleExportError extends Error {
   }
 }
 
+export function duckDbIdentifierKey(identifier: string): string {
+  return [...identifier]
+    .map((character) =>
+      character >= "A" && character <= "Z" ? character.toLowerCase() : character,
+    )
+    .join("");
+}
+
 export function validateSchemaName(schema: string): void {
   if (!IDENTIFIER_RE.test(schema)) {
     throw new TypeError(`invalid DuckDB schema name: ${JSON.stringify(schema)}`);
@@ -67,6 +76,101 @@ export function quotedIdentifier(value: string): string {
 
 function qualified(schema: string, table: string): string {
   return `${quotedIdentifier(schema)}.${quotedIdentifier(table)}`;
+}
+
+export async function withInstance<T>(
+  database: string,
+  fn: (instance: DuckDBInstance) => Promise<T>,
+): Promise<T> {
+  const instance = await DuckDBInstance.create(database);
+  let failed = false;
+  try {
+    return await fn(instance);
+  } catch (error) {
+    failed = true;
+    try {
+      instance.closeSync();
+    } catch {
+      // Preserve the primary error instead of masking it with a close failure.
+    }
+    throw error;
+  } finally {
+    if (!failed) {
+      instance.closeSync();
+    }
+  }
+}
+
+export async function withConnection<T>(
+  fn: (connection: DuckDBConnection) => Promise<T>,
+  instance?: DuckDBInstance,
+): Promise<T> {
+  const connection =
+    instance === undefined ? await DuckDBConnection.create() : await instance.connect();
+  let failed = false;
+  try {
+    return await fn(connection);
+  } catch (error) {
+    failed = true;
+    try {
+      connection.closeSync();
+    } catch {
+      // Preserve the primary error instead of masking it with a close failure.
+    }
+    throw error;
+  } finally {
+    if (!failed) {
+      connection.closeSync();
+    }
+  }
+}
+
+export async function withTransaction<T>(
+  connection: DuckDBConnection,
+  fn: () => Promise<T>,
+): Promise<T> {
+  await connection.run("BEGIN TRANSACTION");
+  let committed = false;
+  try {
+    const result = await fn();
+    await connection.run("COMMIT");
+    committed = true;
+    return result;
+  } catch (error) {
+    if (!committed) {
+      try {
+        await connection.run("ROLLBACK");
+      } catch {
+        // Preserve the primary error instead of masking it with a ROLLBACK failure.
+      }
+    }
+    throw error;
+  }
+}
+
+export async function withAppender<T>(
+  connection: DuckDBConnection,
+  table: string,
+  schema: string,
+  fn: (appender: DuckDBAppender) => T | Promise<T>,
+): Promise<T> {
+  const appender = await connection.createAppender(table, schema);
+  let failed = false;
+  try {
+    return await fn(appender);
+  } catch (error) {
+    failed = true;
+    try {
+      appender.closeSync();
+    } catch {
+      // Preserve the primary error instead of masking it with an appender close failure.
+    }
+    throw error;
+  } finally {
+    if (!failed) {
+      appender.closeSync();
+    }
+  }
 }
 
 async function existingTables(
@@ -105,8 +209,7 @@ async function replaceConcepts(
       "source_digest VARCHAR NOT NULL, parsed_digest VARCHAR NOT NULL, " +
       "frontmatter_json VARCHAR NOT NULL, body VARCHAR NOT NULL)",
   );
-  const appender = await connection.createAppender("concepts", schema);
-  try {
+  await withAppender(connection, "concepts", schema, (appender) => {
     for (const row of bundle.concepts) {
       appender.appendVarchar(row.conceptId);
       appender.appendVarchar(row.logicalKey);
@@ -120,9 +223,7 @@ async function replaceConcepts(
       appender.appendVarchar(row.body);
       appender.endRow();
     }
-  } finally {
-    appender.closeSync();
-  }
+  });
 }
 
 async function replaceLinks(
@@ -137,8 +238,7 @@ async function replaceLinks(
       "source_id VARCHAR NOT NULL, raw_target VARCHAR NOT NULL, target_id VARCHAR, " +
       "exists BOOLEAN NOT NULL, origin VARCHAR NOT NULL)",
   );
-  const appender = await connection.createAppender("links", schema);
-  try {
+  await withAppender(connection, "links", schema, (appender) => {
     for (const row of bundle.links) {
       appender.appendVarchar(row.sourceId);
       appender.appendVarchar(row.rawTarget);
@@ -147,9 +247,7 @@ async function replaceLinks(
       appender.appendVarchar(row.origin);
       appender.endRow();
     }
-  } finally {
-    appender.closeSync();
-  }
+  });
 }
 
 async function replaceReserved(
@@ -163,25 +261,18 @@ async function replaceReserved(
     `CREATE TABLE ${table} (` +
       "path VARCHAR NOT NULL, filename VARCHAR NOT NULL, body VARCHAR NOT NULL)",
   );
-  const appender = await connection.createAppender("reserved", schema);
-  try {
+  await withAppender(connection, "reserved", schema, (appender) => {
     for (const row of bundle.reserved) {
       appender.appendVarchar(row.path);
       appender.appendVarchar(row.filename);
       appender.appendVarchar(row.body);
       appender.endRow();
     }
-  } finally {
-    appender.closeSync();
-  }
+  });
 }
 
 function orderedDiagnostics(diagnostics: readonly Diagnostic[]): readonly Diagnostic[] {
-  return [...diagnostics].sort((left, right) => {
-    const leftKey = [left.path, left.severity, left.code, left.message].join("\u0000");
-    const rightKey = [right.path, right.severity, right.code, right.message].join("\u0000");
-    return leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0;
-  });
+  return [...diagnostics].sort(compareDiagnostics);
 }
 
 async function replaceDiagnostics(
@@ -196,8 +287,7 @@ async function replaceDiagnostics(
       "code VARCHAR NOT NULL, severity VARCHAR NOT NULL, path VARCHAR NOT NULL, " +
       "message VARCHAR NOT NULL)",
   );
-  const appender = await connection.createAppender("diagnostics", schema);
-  try {
+  await withAppender(connection, "diagnostics", schema, (appender) => {
     for (const row of orderedDiagnostics(bundle.diagnostics)) {
       appender.appendVarchar(row.code);
       appender.appendVarchar(row.severity);
@@ -205,9 +295,7 @@ async function replaceDiagnostics(
       appender.appendVarchar(row.message);
       appender.endRow();
     }
-  } finally {
-    appender.closeSync();
-  }
+  });
 }
 
 export async function attachBundle(
@@ -217,23 +305,18 @@ export async function attachBundle(
 ): Promise<ExportReport> {
   const schema = options.schema ?? "okf";
   validateSchemaName(schema);
-  const collisions = await existingTables(connection, schema);
-  if (collisions.length > 0 && options.overwrite !== true) {
-    throw new BundleExportError(schema, collisions);
-  }
 
-  await connection.run("BEGIN TRANSACTION");
-  try {
+  await withTransaction(connection, async () => {
+    const collisions = await existingTables(connection, schema);
+    if (collisions.length > 0 && options.overwrite !== true) {
+      throw new BundleExportError(schema, collisions);
+    }
     await connection.run(`CREATE SCHEMA IF NOT EXISTS ${quotedIdentifier(schema)}`);
     await replaceConcepts(connection, schema, bundle);
     await replaceLinks(connection, schema, bundle);
     await replaceReserved(connection, schema, bundle);
     await replaceDiagnostics(connection, schema, bundle);
-    await connection.run("COMMIT");
-  } catch (error) {
-    await connection.run("ROLLBACK");
-    throw error;
-  }
+  });
 
   return {
     schema,
@@ -265,12 +348,10 @@ export async function exportDuckDb(
   options: ExportOptions,
 ): Promise<FileExportReport> {
   const database = path.resolve(options.database);
-  const instance = await DuckDBInstance.create(database);
-  const connection = await instance.connect();
-  try {
-    const report = await attachOkf(connection, root, options);
-    return { ...report, database };
-  } finally {
-    connection.closeSync();
-  }
+  return withInstance(database, (instance) =>
+    withConnection(async (connection) => {
+      const report = await attachOkf(connection, root, options);
+      return { ...report, database };
+    }, instance),
+  );
 }

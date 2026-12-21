@@ -12,6 +12,7 @@ typed and writable. See ``okf-db/src/apply.rs``.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -27,6 +28,78 @@ if TYPE_CHECKING:
 
 class ApplyError(ValueError):
     """Raised when an apply request is incomplete (neither SQL nor the full shorthand)."""
+
+
+@dataclass(frozen=True, slots=True)
+class _SqlEdit:
+    sql: str
+
+
+@dataclass(frozen=True, slots=True)
+class _FieldUpdateEdit:
+    type_name: str
+    field_name: str
+    from_value: str
+    to_value: str
+
+
+type _EditMode = _SqlEdit | _FieldUpdateEdit
+
+
+@dataclass(frozen=True, slots=True)
+class _DryRun:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class _Commit:
+    expected_preview_token: str | None = None
+
+
+type _WriteMode = _DryRun | _Commit
+
+
+def _resolve_edit_mode(
+    sql: str | None,
+    type_name: str | None,
+    field_name: str | None,
+    from_value: str | None,
+    to_value: str | None,
+) -> _EditMode:
+    shorthand = (type_name, field_name, from_value, to_value)
+    has_any_shorthand = any(value is not None for value in shorthand)
+    if sql is not None:
+        if has_any_shorthand:
+            msg = "sql and type_name/field_name/from_value/to_value are mutually exclusive"
+            raise ApplyError(msg)
+        return _SqlEdit(sql=sql)
+    if (
+        type_name is not None
+        and field_name is not None
+        and from_value is not None
+        and to_value is not None
+    ):
+        return _FieldUpdateEdit(
+            type_name=type_name,
+            field_name=field_name,
+            from_value=from_value,
+            to_value=to_value,
+        )
+    msg = "either --sql, or --type/--field/--from/--to together, are required"
+    raise ApplyError(msg)
+
+
+def _resolve_write_mode(
+    *,
+    write: bool,
+    expected_preview_token: str | None,
+) -> _WriteMode:
+    if write:
+        return _Commit(expected_preview_token=expected_preview_token)
+    if expected_preview_token is not None:
+        msg = "expected_preview_token requires write=true"
+        raise ApplyError(msg)
+    return _DryRun()
 
 
 class _ApplyRequest(BaseModel):
@@ -64,21 +137,46 @@ def apply_bundle(  # each argument is an independent public CLI flag.
     ``sql`` is the script; ``type_name``/``field_name``/``from_value``/
     ``to_value`` together are the shorthand for one ``UPDATE``. A script that
     fails, or breaks the rules, answers with ``succeeded: false`` and
-    ``error``; an incomplete request raises :class:`ApplyError`.
+    ``error``; an incomplete or conflicting request raises :class:`ApplyError`.
     """
+    edit_mode = _resolve_edit_mode(sql, type_name, field_name, from_value, to_value)
+    write_mode = _resolve_write_mode(
+        write=write,
+        expected_preview_token=expected_preview_token,
+    )
+    match edit_mode:
+        case _SqlEdit(sql=resolved_sql):
+            req_sql = resolved_sql
+            req_type = None
+            req_field = None
+            req_from = None
+            req_to = None
+        case _FieldUpdateEdit(
+            type_name=req_type,
+            field_name=req_field,
+            from_value=req_from,
+            to_value=req_to,
+        ):
+            req_sql = None
+    match write_mode:
+        case _DryRun():
+            req_write = False
+            token = None
+        case _Commit(expected_preview_token=token):
+            req_write = True
     return native_result(
         "__apply",
         _ApplyRequest(
             path=str(Path(path).resolve()),
-            sql=sql,
-            type_name=type_name,
-            field=field_name,
-            from_value=from_value,
-            to=to_value,
+            sql=req_sql,
+            type_name=req_type,
+            field=req_field,
+            from_value=req_from,
+            to=req_to,
             exclude=list(exclude),
             spec_template=spec_template,
-            write=write,
-            expected_preview_token=expected_preview_token,
+            write=req_write,
+            expected_preview_token=token,
         ),
         {"request": ApplyError},
     )

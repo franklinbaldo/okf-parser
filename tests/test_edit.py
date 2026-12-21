@@ -163,3 +163,28 @@ def test_non_ascii_bodies_round_trip_through_the_binary(tmp_path: Path) -> None:
 
     assert result["written"] is True
     assert (tmp_path / "a.md").read_text(encoding="utf-8") == f"---\ntype: Note\n---\n{body}"
+
+
+def test_edit_routes_native_failures_through_native_result(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from okf_parser.rust_core import RustCoreError  # noqa: PLC0415
+
+    class _Completed:
+        returncode = 0
+        stderr = ""
+
+        def __init__(self, stdout: str) -> None:
+            self.stdout = stdout
+
+    stdout = '{"protocol": 1, "error": {"kind": "io", "message": "disk full"}}'
+    monkeypatch.setattr(
+        "okf_parser.rust_core.subprocess.run",
+        lambda *_args, **_kwargs: _Completed(stdout),
+    )
+    with pytest.raises(RustCoreError, match="disk full"):
+        preview_concept_edit(str(tmp_path), "a", "body", "digest")
+
+    stdout = '{"protocol": 1}'
+    with pytest.raises(RustCoreError, match="invalid okf-parser __edit response"):
+        preview_concept_edit(str(tmp_path), "a", "body", "digest")

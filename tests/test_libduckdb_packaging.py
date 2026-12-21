@@ -15,6 +15,7 @@ from scripts import fetch_libduckdb
 from scripts.check_duckdb_shipped import check
 from scripts.fetch_libduckdb import Archive, FetchError, crate_duckdb_version, fetch, thin
 from scripts.ship_libduckdb import ShipError, ship
+from scripts.ship_libduckdb import main as ship_main
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -117,3 +118,77 @@ def test_check_requires_the_linked_library_and_nothing_else(tmp_path: Path) -> N
     assert check(stray) == [
         "stray.whl: ships an unexpected DuckDB library at okf_parser.libs/libduckdb-1a2b.dylib"
     ]
+
+
+def test_thin_supports_fat_magic_64_and_rejects_invalid_magic() -> None:
+    arm = b"\xcf\xfa\xed\xfearm64-slice"
+    intel = b"\xcf\xfa\xed\xfeintel64-slice"
+    header = struct.pack(">II", 0xCAFEBABF, 2)
+    offset = 8 + 2 * 32
+    header += struct.pack(">IIQQII", 0x01000007, 3, offset, len(intel), 0, 0)
+    header += struct.pack(">IIQQII", 0x0100000C, 0, offset + len(intel), len(arm), 0, 0)
+    fat64 = header + intel + arm
+
+    assert thin(fat64, 0x0100000C) == arm
+    assert thin(fat64, 0x01000007) == intel
+    with pytest.raises(FetchError, match="unexpected Mach-O magic"):
+        thin(b"\x7fELFnot-macho", 0x0100000C)
+
+
+def test_fetch_writes_pin_stamp_cleans_temp_on_failure_and_respects_cargo_target_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = _zip({"libduckdb.so": b"lib", "duckdb.h": b"header"})
+    pinned = Archive("libduckdb-test.zip", hashlib.sha256(payload).hexdigest(), "libduckdb.so")
+    monkeypatch.setitem(fetch_libduckdb.ARCHIVES, "test-target", pinned)
+
+    destination = tmp_path / "out"
+    fetch("test-target", destination, payload)
+    assert (destination / ".pin-version").read_text(encoding="utf-8").strip() == (
+        fetch_libduckdb.DUCKDB_VERSION
+    )
+
+    broken_payload = _zip({"duckdb.h": b"missing-lib"})
+    broken_pinned = Archive(
+        "libduckdb-broken.zip", hashlib.sha256(broken_payload).hexdigest(), "libduckdb.so"
+    )
+    monkeypatch.setitem(fetch_libduckdb.ARCHIVES, "broken-target", broken_pinned)
+    with pytest.raises(KeyError):
+        fetch("broken-target", destination, broken_payload)
+    assert (destination / "libduckdb.so").read_bytes() == b"lib"
+    assert [p for p in tmp_path.iterdir() if p.name.startswith(".out.tmp-")] == []
+
+    (tmp_path / "Cargo.lock").write_text(
+        '[[package]]\nname = "duckdb"\nversion = "1.10504.0"\n', encoding="utf-8"
+    )
+    custom_target = tmp_path / "custom-target"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(custom_target))
+    monkeypatch.setattr(fetch_libduckdb, "download", lambda _url: payload)
+    assert fetch_libduckdb.main(["--target", "test-target"]) == 0
+    assert (custom_target / "libduckdb" / "test-target" / "libduckdb.so").read_bytes() == b"lib"
+
+
+def test_ship_multi_wheel_staging_leaves_first_wheel_untouched_when_second_fails(
+    tmp_path: Path,
+) -> None:
+    wheel1 = _wheel(
+        tmp_path / "first.whl",
+        {f"{SCRIPTS}/okf-parser": b"binary libduckdb.so", RECORD: f"{RECORD},,\n".encode()},
+    )
+    wheel2 = _wheel(tmp_path / "second.whl", {"okf_parser/__init__.py": b""})
+    original_wheel1 = wheel1.read_bytes()
+    library = tmp_path / "libduckdb.so"
+    library.write_bytes(b"the library")
+
+    assert ship_main(["--library", str(library), str(wheel1), str(wheel2)]) == 1
+    assert wheel1.read_bytes() == original_wheel1
+    assert [p for p in tmp_path.iterdir() if p.suffix in {".tmp", ".bak"}] == []
+
+    _wheel(
+        wheel2,
+        {f"{SCRIPTS}/okf-parser": b"binary2 libduckdb.so", RECORD: f"{RECORD},,\n".encode()},
+    )
+    assert ship_main(["--library", str(library), str(wheel1), str(wheel2)]) == 0
+    assert check(wheel1) == []
+    assert check(wheel2) == []

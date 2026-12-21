@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import pytest
+
 from okf_parser.apply import apply_bundle
 
 if TYPE_CHECKING:
@@ -942,3 +944,54 @@ def test_frontmatter_the_old_round_trip_check_refused_is_now_edited_losslessly(
     assert result["succeeded"] is True, result
     # A plain scalar stays plain, like every other scalar write in this suite.
     assert _read(tmp_path / "r1.md") == source.replace("setor: GAB", "setor: FSB")
+
+
+def test_apply_rejects_conflicting_or_partial_modes_before_spawning_subprocess(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from okf_parser.apply import ApplyError  # noqa: PLC0415
+
+    def _forbid_subprocess(*_args: object, **_kwargs: object) -> object:
+        msg = "subprocess.run must not be called on invalid apply modes"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr("okf_parser.rust_core.subprocess.run", _forbid_subprocess)
+
+    with pytest.raises(ApplyError, match="mutually exclusive"):
+        apply_bundle(str(tmp_path), sql='UPDATE "Rotina" SET a = 1', type_name="Rotina")
+
+    with pytest.raises(ApplyError, match="mutually exclusive"):
+        apply_bundle(
+            str(tmp_path),
+            sql='UPDATE "Rotina" SET a = 1',
+            type_name="Rotina",
+            field_name="a",
+            from_value="0",
+            to_value="1",
+        )
+
+    with pytest.raises(ApplyError, match="either --sql"):
+        apply_bundle(str(tmp_path), type_name="Rotina", field_name="a")
+
+    with pytest.raises(ApplyError, match="either --sql"):
+        apply_bundle(str(tmp_path))
+
+
+def test_apply_rejects_preview_token_without_write(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from okf_parser.apply import ApplyError  # noqa: PLC0415
+
+    def _forbid_subprocess(*_args: object, **_kwargs: object) -> object:
+        msg = "subprocess.run must not be called without write=True"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr("okf_parser.rust_core.subprocess.run", _forbid_subprocess)
+
+    with pytest.raises(ApplyError, match="expected_preview_token requires write=true"):
+        apply_bundle(
+            str(tmp_path),
+            sql="UPDATE \"Rotina\" SET setor = 'FSB' WHERE setor = 'GAB'",
+            write=False,
+            expected_preview_token="stale-token",  # noqa: S106 - non-secret test token
+        )

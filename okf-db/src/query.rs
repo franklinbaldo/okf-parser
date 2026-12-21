@@ -121,30 +121,113 @@ fn declarations(
     discover_declared_schemas(Path::new(&data.root), types, template).map_err(QueryError::Declared)
 }
 
+/// An unlocked in-memory DuckDB connection while bundle tables are being materialized.
+pub(crate) struct MaterializingDb(Connection);
+
+impl MaterializingDb {
+    pub(crate) fn open_in_memory() -> Result<Self, duckdb::Error> {
+        Connection::open_in_memory().map(Self)
+    }
+
+    pub(crate) fn connection(&self) -> &Connection {
+        &self.0
+    }
+
+    /// Disable external access and lock DuckDB configuration before any caller SQL runs.
+    pub(crate) fn lock(self) -> Result<LockedSandbox, duckdb::Error> {
+        self.0.execute_batch(
+            "SET enable_external_access = false;
+             SET autoinstall_known_extensions = false;
+             SET autoload_known_extensions = false;
+             SET lock_configuration = true;",
+        )?;
+        Ok(LockedSandbox(self.0))
+    }
+}
+
+/// A DuckDB sandbox whose external access and configuration are permanently locked.
+pub(crate) struct LockedSandbox(Connection);
+
+impl LockedSandbox {
+    pub(crate) fn connection(&self) -> &Connection {
+        &self.0
+    }
+
+    pub(crate) fn execute_script(&self, sql: &str) -> Result<(), duckdb::Error> {
+        self.0.execute_batch(sql)
+    }
+
+    /// Prepare one query and verify via `DESCRIBE` that it is a single read-only query.
+    pub(crate) fn prepare_read_only<'c>(
+        &'c self,
+        raw_query: &str,
+    ) -> Result<VerifiedReadOnlyQuery<'c>, QueryError> {
+        let query = statement(raw_query);
+        // Prepared first, so a mistake is reported against the caller's own text.
+        let prepared = self.0.prepare(query).map_err(QueryError::Query)?;
+        let columns = describe(&self.0, query)?;
+        Ok(VerifiedReadOnlyQuery { prepared, columns })
+    }
+}
+
+/// A query verified to be a single read-only statement over a locked sandbox.
+pub(crate) struct VerifiedReadOnlyQuery<'c> {
+    prepared: duckdb::Statement<'c>,
+    columns: Vec<Column>,
+}
+
+impl VerifiedReadOnlyQuery<'_> {
+    pub(crate) fn execute(mut self, limit: Option<usize>) -> Result<QueryResult, QueryError> {
+        let zoned: Vec<bool> = self
+            .columns
+            .iter()
+            .map(|column| column.sql_type.contains("WITH TIME ZONE"))
+            .collect();
+        let mut rows = self.prepared.query([]).map_err(QueryError::Query)?;
+        let mut out = Vec::new();
+        let mut truncated = false;
+        while let Some(row) = rows.next().map_err(QueryError::Query)? {
+            if limit.is_some_and(|limit| out.len() >= limit) {
+                truncated = true;
+                break;
+            }
+            let mut cells = Vec::with_capacity(self.columns.len());
+            for (index, zoned) in zoned.iter().enumerate() {
+                let value: DbValue = row.get(index).map_err(QueryError::Query)?;
+                cells.push(encode(value, *zoned));
+            }
+            out.push(cells);
+        }
+        Ok(QueryResult {
+            columns: self.columns,
+            rows: out,
+            truncated,
+        })
+    }
+}
+
 /// The bundle as tables in a locked-down in-memory database.
-fn materialize(data: &BundleData, spec_template: Option<&str>) -> Result<Connection, QueryError> {
+fn materialize(
+    data: &BundleData,
+    spec_template: Option<&str>,
+) -> Result<LockedSandbox, QueryError> {
     let declared = declarations(data, spec_template)?;
-    let connection = Connection::open_in_memory()?;
-    let base = Schema::current(&connection, "okf")?;
+    let db = MaterializingDb::open_in_memory()?;
+    let base = Schema::current(db.connection(), "okf")?;
     let typed = base.sibling("okf_types");
-    connection.execute_batch(&format!(
+    db.connection().execute_batch(&format!(
         "CREATE SCHEMA {}; CREATE SCHEMA {};",
         base.sql(),
         typed.sql()
     ))?;
-    fill_tables(&connection, &base, data)?;
+    fill_tables(db.connection(), &base, data)?;
     if !declared.is_empty() {
-        materialize_typed_tables(&connection, data, &typed, &declared, false)
+        materialize_typed_tables(db.connection(), data, &typed, &declared, false)
             .map_err(QueryError::Typed)?;
     }
-    connection.execute_batch(
-        "SET search_path = 'okf,okf_types';
-         SET enable_external_access = false;
-         SET autoinstall_known_extensions = false;
-         SET autoload_known_extensions = false;
-         SET lock_configuration = true;",
-    )?;
-    Ok(connection)
+    db.connection()
+        .execute_batch("SET search_path = 'okf,okf_types';")?;
+    Ok(db.lock()?)
 }
 
 fn statement(query: &str) -> &str {
@@ -176,35 +259,9 @@ pub fn query_bundle(
     query: &str,
     options: QueryOptions<'_>,
 ) -> Result<QueryResult, QueryError> {
-    let connection = materialize(data, options.spec_template)?;
-    let query = statement(query);
-    // Prepared first, so a mistake is reported against the caller's own text.
-    let mut prepared = connection.prepare(query).map_err(QueryError::Query)?;
-    let columns = describe(&connection, query)?;
-    let zoned: Vec<bool> = columns
-        .iter()
-        .map(|column| column.sql_type.contains("WITH TIME ZONE"))
-        .collect();
-    let mut rows = prepared.query([]).map_err(QueryError::Query)?;
-    let mut out = Vec::new();
-    let mut truncated = false;
-    while let Some(row) = rows.next().map_err(QueryError::Query)? {
-        if options.limit.is_some_and(|limit| out.len() >= limit) {
-            truncated = true;
-            break;
-        }
-        let mut cells = Vec::with_capacity(columns.len());
-        for (index, zoned) in zoned.iter().enumerate() {
-            let value: DbValue = row.get(index).map_err(QueryError::Query)?;
-            cells.push(encode(value, *zoned));
-        }
-        out.push(cells);
-    }
-    Ok(QueryResult {
-        columns,
-        rows: out,
-        truncated,
-    })
+    let sandbox = materialize(data, options.spec_template)?;
+    let verified = sandbox.prepare_read_only(query)?;
+    verified.execute(options.limit)
 }
 
 fn micros(unit: TimeUnit, value: i64) -> i64 {

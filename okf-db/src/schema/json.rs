@@ -2,8 +2,8 @@
 
 use serde_json::{Map, Value, json};
 
-use super::contract::{CastKind, Contract, Field, Node, Reference};
-use crate::catalog::{LogicalType, TypeFamily};
+use super::contract::{CastKind, Contract, Field, Node, Reference, ScalarNode};
+use crate::catalog::{LogicalKind, LogicalType, ScalarType};
 
 fn declared_scalar(declared: &LogicalType) -> Map<String, Value> {
     let mut schema = Map::new();
@@ -11,42 +11,46 @@ fn declared_scalar(declared: &LogicalType) -> Map<String, Value> {
     let mut set = |key: &str, value: Value| {
         schema.insert(key.to_owned(), value);
     };
-    match declared.family {
-        TypeFamily::String => set("type", json!("string")),
-        TypeFamily::Boolean => set("type", json!("boolean")),
-        TypeFamily::Integer => set("type", json!("integer")),
-        TypeFamily::Float => set("type", json!("number")),
-        TypeFamily::Decimal => {
-            set("type", json!("number"));
-            if let Some(scale) = declared.scale.filter(|scale| *scale > 0) {
-                set("multipleOf", json!(10f64.powf(-f64::from(scale))));
+    match &declared.kind {
+        LogicalKind::Scalar(scalar) => match scalar {
+            ScalarType::String => set("type", json!("string")),
+            ScalarType::Boolean => set("type", json!("boolean")),
+            ScalarType::Integer { .. } => set("type", json!("integer")),
+            ScalarType::Float => set("type", json!("number")),
+            ScalarType::Decimal { scale, .. } => {
+                set("type", json!("number"));
+                if let Some(scale) = scale.filter(|scale| *scale > 0) {
+                    set("multipleOf", json!(10f64.powf(-f64::from(scale))));
+                }
             }
-        }
-        TypeFamily::Date => {
-            set("type", json!("string"));
-            set("format", json!("date"));
-        }
-        TypeFamily::Timestamp => {
-            set("type", json!("string"));
-            set("x-okf-temporal-kind", json!("timestamp-without-time-zone"));
-        }
-        TypeFamily::Timestamptz => {
-            set("type", json!("string"));
-            set("format", json!("date-time"));
-        }
-        TypeFamily::Uuid => {
-            set("type", json!("string"));
-            set("format", json!("uuid"));
-        }
-        TypeFamily::List | TypeFamily::Unsupported => {}
+            ScalarType::Date => {
+                set("type", json!("string"));
+                set("format", json!("date"));
+            }
+            ScalarType::Timestamp => {
+                set("type", json!("string"));
+                set("x-okf-temporal-kind", json!("timestamp-without-time-zone"));
+            }
+            ScalarType::Timestamptz => {
+                set("type", json!("string"));
+                set("format", json!("date-time"));
+            }
+            ScalarType::Uuid => {
+                set("type", json!("string"));
+                set("format", json!("uuid"));
+            }
+            ScalarType::Unsupported => {}
+        },
+        LogicalKind::List(_) => {}
     }
     schema
 }
 
-fn scalar(kind: CastKind, declared: Option<&LogicalType>) -> Map<String, Value> {
-    if let Some(declared) = declared {
-        return declared_scalar(declared);
-    }
+fn scalar(scalar: &ScalarNode) -> Map<String, Value> {
+    let kind = match scalar {
+        ScalarNode::Declared(declared) => return declared_scalar(declared),
+        ScalarNode::Inferred(kind) => *kind,
+    };
     let value = match kind {
         CastKind::Boolean => json!({"type": "boolean"}),
         CastKind::Integer => json!({"type": "integer"}),
@@ -66,15 +70,16 @@ fn object(value: Value) -> Map<String, Value> {
 }
 
 fn reference(reference: &Reference) -> Map<String, Value> {
-    let mut schema = if reference.embedded {
-        let mut schema = Map::new();
-        schema.insert(
-            "$ref".to_owned(),
-            json!(format!("#/$defs/{}", reference.concept_type)),
-        );
-        schema
-    } else {
-        node(&reference.value)
+    let mut schema = match reference {
+        Reference::Embedded { meta } => {
+            let mut schema = Map::new();
+            schema.insert(
+                "$ref".to_owned(),
+                json!(format!("#/$defs/{}", meta.concept_type)),
+            );
+            schema
+        }
+        Reference::Keyed { value, .. } => node(value),
     };
     schema.insert("x-okf-references".to_owned(), reference.metadata());
     schema
@@ -84,10 +89,7 @@ fn reference(reference: &Reference) -> Map<String, Value> {
 pub fn node(node: &Node) -> Map<String, Value> {
     match node {
         Node::Ref(reference_node) => reference(reference_node),
-        Node::Scalar {
-            kind,
-            declared_type,
-        } => scalar(*kind, declared_type.as_ref()),
+        Node::Scalar(scalar_node) => scalar(scalar_node),
         Node::Literal { value } => object(json!({"type": "string", "const": value})),
         Node::Any => Map::new(),
         Node::List {
@@ -141,7 +143,7 @@ fn fields_schema(fields: &[Field]) -> Map<String, Value> {
 
 fn has_embedded(node: &Node) -> bool {
     match node {
-        Node::Ref(reference) => reference.embedded,
+        Node::Ref(reference) => reference.is_embedded(),
         Node::List { item, .. } => has_embedded(item),
         Node::Object { fields } => fields.iter().any(|field| has_embedded(&field.value)),
         _ => false,

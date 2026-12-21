@@ -16,7 +16,7 @@ use serde::Serialize;
 
 use crate::catalog::{Schema, quote_ident};
 use crate::declared::{DeclaredSchemaError, discover_declared_schemas};
-use crate::typed::{TypedTableError, materialize_typed_tables};
+use crate::typed::{TypedTableError, materialize_typed_tables_in_tx};
 
 /// The base tables, in creation order, with their columns.
 pub(crate) const TABLES: [(&str, &[(&str, &str)]); 4] = [
@@ -130,6 +130,41 @@ impl From<TypedTableError> for ExportError {
             TypedTableError::Collision { schema, tables } => Self::Collision { schema, tables },
             TypedTableError::Db(error) => Self::Db(error),
             other => Self::Typed(other),
+        }
+    }
+}
+
+/// An active DuckDB transaction that automatically rolls back on drop unless
+/// [`ExportTx::commit`] succeeds.
+pub struct ExportTx<'a> {
+    connection: &'a Connection,
+    committed: bool,
+}
+
+impl<'a> ExportTx<'a> {
+    pub fn begin(connection: &'a Connection) -> Result<Self, duckdb::Error> {
+        connection.execute_batch("BEGIN TRANSACTION")?;
+        Ok(Self {
+            connection,
+            committed: false,
+        })
+    }
+
+    pub fn connection(&self) -> &'a Connection {
+        self.connection
+    }
+
+    pub fn commit(mut self) -> Result<(), duckdb::Error> {
+        self.connection.execute_batch("COMMIT")?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for ExportTx<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.connection.execute_batch("ROLLBACK");
         }
     }
 }
@@ -305,66 +340,95 @@ pub fn export_bundle(
         None => None,
     };
     let connection = Connection::open(options.database)?;
-    let schema = Schema::current(&connection, options.schema)?;
-    let collisions = existing_tables(&connection, &schema)?;
+    let tx = ExportTx::begin(&connection)?;
+    let schema = Schema::current(tx.connection(), options.schema)?;
+    let collisions = existing_tables(tx.connection(), &schema)?;
     if !collisions.is_empty() && !options.overwrite {
         return Err(ExportError::Collision {
             schema: options.schema.to_owned(),
             tables: collisions,
         });
     }
-    connection.execute_batch("BEGIN TRANSACTION")?;
-    let written = write(&connection, &data, &schema, options, declarations.as_ref());
-    match written {
-        Ok(typed) => {
-            connection.execute_batch("COMMIT")?;
-            Ok(ExportReport {
-                database: resolved(options.database),
-                schema: options.schema.to_owned(),
-                conformant: !data
-                    .diagnostics
-                    .iter()
-                    .any(|item| item.severity == Severity::Error),
-                markdown_count: data.markdown_count,
-                concept_count: data.concepts.len(),
-                link_count: data.links.len(),
-                diagnostic_count: data.diagnostics.len(),
-                root: data.root,
-                typed,
-            })
-        }
-        Err(error) => {
-            // The export's own error is the one worth reporting.
-            let _ = connection.execute_batch("ROLLBACK");
-            Err(error)
-        }
-    }
+    let typed = write(&tx, &data, &schema, options, declarations.as_ref())?;
+    tx.commit()?;
+    Ok(ExportReport {
+        database: resolved(options.database),
+        schema: options.schema.to_owned(),
+        conformant: !data
+            .diagnostics
+            .iter()
+            .any(|item| item.severity == Severity::Error),
+        markdown_count: data.markdown_count,
+        concept_count: data.concepts.len(),
+        link_count: data.links.len(),
+        diagnostic_count: data.diagnostics.len(),
+        root: data.root,
+        typed,
+    })
 }
 
 fn write(
-    connection: &Connection,
+    tx: &ExportTx<'_>,
     data: &BundleData,
     schema: &Schema,
     options: &ExportOptions<'_>,
     declarations: Option<&BTreeMap<String, crate::declared::DeclaredSchema>>,
 ) -> Result<Option<TypedSummary>, ExportError> {
+    let connection = tx.connection();
     connection.execute_batch(&format!("CREATE SCHEMA IF NOT EXISTS {}", schema.sql()))?;
     fill_tables(connection, schema, data)?;
     let Some(declarations) = declarations else {
         return Ok(None);
     };
     let typed_schema = schema.sibling(&format!("{}_types", schema.name));
-    let typed = materialize_typed_tables(
-        connection,
-        data,
-        &typed_schema,
-        declarations,
-        options.overwrite,
-    )?;
+    let typed =
+        materialize_typed_tables_in_tx(tx, data, &typed_schema, declarations, options.overwrite)?;
     Ok(Some(TypedSummary {
         typed_schema: typed.schema,
         typed_table_count: typed.tables.len(),
         typed_tables: typed.tables,
         unrecognized_type_tables: typed.unrecognized_tables,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_tx_rolls_back_on_drop_unless_committed() {
+        let connection = Connection::open_in_memory().unwrap();
+        {
+            let tx = ExportTx::begin(&connection).unwrap();
+            tx.connection()
+                .execute_batch(
+                    "CREATE TABLE rolled_back (x INTEGER); INSERT INTO rolled_back VALUES (1);",
+                )
+                .unwrap();
+        }
+        let count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM information_schema.tables WHERE table_name = 'rolled_back'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+
+        {
+            let tx = ExportTx::begin(&connection).unwrap();
+            tx.connection()
+                .execute_batch("CREATE TABLE committed (x INTEGER);")
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        let count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM information_schema.tables WHERE table_name = 'committed'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
 }

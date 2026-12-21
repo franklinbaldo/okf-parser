@@ -25,6 +25,7 @@ import sys
 import time
 from collections import defaultdict
 from pathlib import Path
+from typing import Any
 
 
 def _git_head() -> str | None:
@@ -49,8 +50,19 @@ def _command_version(command: str) -> str | None:
         return None
 
 
-def _cargo_summary(timings_dir: Path) -> dict[str, object] | None:
-    timing = timings_dir / "cargo-timing.html"
+def _snapshot_timings(timings_dir: Path) -> dict[Path, tuple[int, int, int, int]]:
+    if not timings_dir.is_dir():
+        return {}
+    snapshot: dict[Path, tuple[int, int, int, int]] = {}
+    for path in timings_dir.glob("*"):
+        if not path.is_file():
+            continue
+        stat = path.stat()
+        snapshot[path] = (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino, stat.st_size)
+    return snapshot
+
+
+def _cargo_summary(timing: Path) -> dict[str, Any] | None:
     if not timing.exists():
         return None
     source = timing.read_text(errors="replace")
@@ -74,19 +86,23 @@ def _cargo_summary(timings_dir: Path) -> dict[str, object] | None:
     }
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     """Measure one command and persist reproducible build metadata."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--label", required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("command", nargs=argparse.REMAINDER)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     command = args.command
     if command and command[0] == "--":
         command = command[1:]
     if not command:
         parser.error("a command is required after --")
+
+    target_dir = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
+    timings_dir = target_dir / "cargo-timings"
+    before = _snapshot_timings(timings_dir)
 
     started = time.time()
     monotonic_started = time.monotonic()
@@ -98,13 +114,14 @@ def main() -> int:
         returncode = 127
     elapsed = time.monotonic() - monotonic_started
 
-    target_dir = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
-    timings_dir = target_dir / "cargo-timings"
-    timing_files = []
-    if timings_dir.exists():
-        timing_files = sorted(str(path) for path in timings_dir.glob("*") if path.is_file())
+    after = _snapshot_timings(timings_dir)
+    produced = sorted(path for path, meta in after.items() if before.get(path) != meta)
+    timing_files = [str(path) for path in produced]
+    timing_html = timings_dir / "cargo-timing.html"
+    cargo_summary = _cargo_summary(timing_html) if timing_html in produced else None
+    cargo_timing_status = "captured" if cargo_summary is not None else "not_produced"
 
-    report = {
+    report: dict[str, Any] = {
         "schema_version": 2,
         "label": args.label,
         "command": command,
@@ -118,8 +135,9 @@ def main() -> int:
         "python": platform.python_version(),
         "tool_version": _command_version(command[0]),
         "cargo_target_dir": str(target_dir),
+        "cargo_timing_status": cargo_timing_status,
         "cargo_timing_files": timing_files,
-        "cargo_summary": _cargo_summary(timings_dir),
+        "cargo_summary": cargo_summary,
         "github_runner": {
             "os": os.environ.get("RUNNER_OS"),
             "arch": os.environ.get("RUNNER_ARCH"),
@@ -133,8 +151,8 @@ def main() -> int:
     sys.stdout.write(
         f"[build-timing] {args.label}: {elapsed:.3f}s (exit {returncode}); report={args.output}\n"
     )
-    if report["cargo_summary"]:
-        for item in report["cargo_summary"]["top_crates"][:5]:
+    if cargo_summary is not None:
+        for item in cargo_summary["top_crates"][:5]:
             sys.stdout.write(
                 f"[build-timing] crate {item['crate']}: {item['compile_seconds']:.3f}s aggregate\n"
             )

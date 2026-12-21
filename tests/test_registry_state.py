@@ -7,16 +7,22 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 
+from scripts import registry_state
 from scripts.registry_state import (
     NPM_BASE,
     PYPI_BASE,
     HttpResult,
+    PublishAction,
     RegistryStateError,
+    ReleaseState,
+    TargetState,
+    _action,
     inspect_registry_state,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
 VERSION = "1.2.3"
 PYPI_VERSION_URL = f"{PYPI_BASE}/okf-parser/{VERSION}/json"
@@ -318,3 +324,115 @@ def test_manifest_accepts_multiple_wheel_kinds() -> None:
     report = inspect_registry_state(manifest, fetch=_fetcher(routes))
     assert report["complete"] is True
     assert report["safe_to_publish"] is True
+
+
+def test_incomplete_pypi_release_does_not_double_report_digest_mismatch() -> None:
+    routes = _expected_routes()
+    routes[PYPI_VERSION_URL] = _result(
+        PYPI_VERSION_URL,
+        200,
+        _pypi_payload(include_sdist=False),
+    )
+    report = inspect_registry_state(_manifest(), fetch=_fetcher(routes))
+    pypi = _entries(report)[0]
+    assert pypi["state"] == "present_conflict"
+    assert "missing files" in str(pypi["reason"])
+    assert "digest mismatch" not in str(pypi["reason"])
+
+
+def test_unexpected_pypi_file_is_reported_as_conflict() -> None:
+    routes = _expected_routes()
+    routes[PYPI_VERSION_URL] = _result(
+        PYPI_VERSION_URL,
+        200,
+        _pypi_payload(extra_files=[(f"okf_parser-{VERSION}-py3-none-extra.whl", "f" * 64)]),
+    )
+    report = inspect_registry_state(_manifest(), fetch=_fetcher(routes))
+    pypi = _entries(report)[0]
+    assert report["safe_to_publish"] is False
+    assert pypi["state"] == "present_conflict"
+    assert "unexpected files" in str(pypi["reason"])
+
+
+def test_package_probe_failure_fails_closed_as_unverifiable() -> None:
+    routes = _expected_routes()
+    routes[NPM_DUCKDB_VERSION_URL] = _result(NPM_DUCKDB_VERSION_URL, 404)
+    routes[NPM_DUCKDB_PACKAGE_URL] = _result(NPM_DUCKDB_PACKAGE_URL, 503)
+    report = inspect_registry_state(_manifest(), fetch=_fetcher(routes))
+    duckdb_entry = _entries(report)[2]
+    assert duckdb_entry["state"] == "unverifiable"
+    assert duckdb_entry["package_exists"] is None
+    assert report["safe_to_publish"] is False
+    assert report["release_state"] == "blocked"
+    assert cast("list[dict[str, object]]", report["plan"])[2]["action"] == "block"
+
+    network_report = inspect_registry_state(
+        _manifest(),
+        fetch=_fetcher(
+            {**routes, NPM_DUCKDB_PACKAGE_URL: _result(NPM_DUCKDB_PACKAGE_URL, 200)},
+            failures={NPM_DUCKDB_PACKAGE_URL},
+        ),
+    )
+    assert _entries(network_report)[2]["state"] == "unverifiable"
+    assert network_report["safe_to_publish"] is False
+
+
+def test_fsm_enums_and_release_states() -> None:
+    assert _action(TargetState.ABSENT) == PublishAction.PUBLISH
+    assert _action(TargetState.PRESENT_PARTIAL_MATCH) == PublishAction.RESUME_MISSING
+    assert _action(TargetState.PRESENT_EXPECTED) == PublishAction.SKIP
+    assert _action(TargetState.PRESENT_CONFLICT) == PublishAction.BLOCK
+    assert _action(TargetState.UNVERIFIABLE) == PublishAction.BLOCK
+
+    routes = _expected_routes()
+    complete = inspect_registry_state(_manifest(), fetch=_fetcher(routes))
+    assert complete["release_state"] == ReleaseState.COMPLETE.value
+
+    routes[NPM_DUCKDB_VERSION_URL] = _result(NPM_DUCKDB_VERSION_URL, 404)
+    routes[NPM_DUCKDB_PACKAGE_URL] = _result(NPM_DUCKDB_PACKAGE_URL, 200)
+    partial = inspect_registry_state(_manifest(), fetch=_fetcher(routes))
+    assert partial["release_state"] == ReleaseState.PARTIAL.value
+
+
+def test_cli_require_complete_exits_nonzero_unless_complete(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manifest_path = tmp_path / "manifest.json"
+    output_path = tmp_path / "state.json"
+    manifest_path.write_text(json.dumps(_manifest()), encoding="utf-8")
+
+    partial_routes = _expected_routes()
+    partial_routes[NPM_DUCKDB_VERSION_URL] = _result(NPM_DUCKDB_VERSION_URL, 404)
+    partial_routes[NPM_DUCKDB_PACKAGE_URL] = _result(NPM_DUCKDB_PACKAGE_URL, 200)
+    monkeypatch.setattr(registry_state, "fetch_https", _fetcher(partial_routes))
+
+    assert (
+        registry_state.main(["--manifest", str(manifest_path), "--output", str(output_path)]) == 0
+    )
+    assert (
+        registry_state.main(
+            [
+                "--manifest",
+                str(manifest_path),
+                "--output",
+                str(output_path),
+                "--require-complete",
+            ]
+        )
+        != 0
+    )
+
+    monkeypatch.setattr(registry_state, "fetch_https", _fetcher(_expected_routes()))
+    assert (
+        registry_state.main(
+            [
+                "--manifest",
+                str(manifest_path),
+                "--output",
+                str(output_path),
+                "--require-complete",
+            ]
+        )
+        == 0
+    )

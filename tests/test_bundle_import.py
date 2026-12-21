@@ -228,3 +228,45 @@ def test_unreadable_source_raises(tmp_path: Path) -> None:
 
     with pytest.raises(BundleImportError, match="could not read"):
         import_bundle(str(tmp_path / "missing.csv"), str(bundle), "Pessoa")
+
+
+def test_import_rejects_mutually_exclusive_conflict_policy_before_spawning_subprocess(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def _forbid_subprocess(*_args: object, **_kwargs: object) -> object:
+        msg = "subprocess.run must not be called on mutually exclusive import flags"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr("okf_parser.rust_core.subprocess.run", _forbid_subprocess)
+
+    with pytest.raises(
+        BundleImportError,
+        match="overwrite and on_conflict='verify-identical' are mutually exclusive",
+    ):
+        import_bundle(
+            str(tmp_path / "missing.csv"),
+            str(tmp_path / "bundle"),
+            "Pessoa",
+            overwrite=True,
+            on_conflict="verify-identical",
+        )
+
+
+def test_import_rejects_preview_token_without_write(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def _forbid_subprocess(*_args: object, **_kwargs: object) -> object:
+        msg = "subprocess.run must not be called without write=True"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr("okf_parser.rust_core.subprocess.run", _forbid_subprocess)
+
+    with pytest.raises(BundleImportError, match="expected_preview_token requires write=true"):
+        import_bundle(
+            str(tmp_path / "missing.csv"),
+            str(tmp_path / "bundle"),
+            "Pessoa",
+            id_column="id",
+            write=False,
+            expected_preview_token="ignored-on-dry-run",  # noqa: S106 - non-secret test token
+        )
