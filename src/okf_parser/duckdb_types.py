@@ -61,7 +61,9 @@ _SCALAR_FAMILIES: dict[str, DuckDBTypeFamily] = {
     "TIMESTAMP WITH TIME ZONE": "timestamptz",
     "UUID": "uuid",
 }
-_DECIMAL_RE = re.compile(r"^DECIMAL\((?P<precision>\d+),\s*(?P<scale>\d+)\)$")
+_DECIMAL_RE = re.compile(
+    r"^(?:DECIMAL|NUMERIC)\s*\(\s*(?P<precision>\d+)(?:\s*,\s*(?P<scale>\d+))?\s*\)$"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,7 +85,18 @@ class DuckDBLogicalType:
         elif self.element is not None:
             msg = f"non-list DuckDBLogicalType ({self.family}) must not carry an element type"
             raise ValueError(msg)
-        if self.family != "decimal" and (self.precision is not None or self.scale is not None):
+        if self.family == "decimal":
+            if (self.precision is None) != (self.scale is None):
+                msg = "decimal DuckDBLogicalType must specify both precision and scale or neither"
+                raise ValueError(msg)
+            if (
+                self.precision is not None
+                and self.scale is not None
+                and (self.precision < 0 or self.scale < 0)
+            ):
+                msg = "decimal DuckDBLogicalType precision and scale must be non-negative"
+                raise ValueError(msg)
+        elif self.precision is not None or self.scale is not None:
             msg = f"non-decimal DuckDBLogicalType ({self.family}) must not carry precision or scale"
             raise ValueError(msg)
 
@@ -113,7 +126,12 @@ def _decimal_parameters(sql: str) -> tuple[int | None, int | None]:
     match = _DECIMAL_RE.fullmatch(sql.upper())
     if match is None:
         return None, None
-    return int(match.group("precision")), int(match.group("scale"))
+    scale = match.group("scale")
+    return int(match.group("precision")), int(scale) if scale is not None else 0
+
+
+def _is_decimal_spelling(key: str) -> bool:
+    return key in {"DECIMAL", "NUMERIC"} or _DECIMAL_RE.fullmatch(key) is not None
 
 
 def logical_type_from_catalog(
@@ -128,26 +146,11 @@ def logical_type_from_catalog(
     key = sql.upper()
     if key.endswith("[]"):
         resolved_element = element if element is not None else logical_type_from_catalog(sql[:-2])
-        return DuckDBLogicalType(
-            sql=sql,
-            family="list",
-            precision=numeric_precision,
-            scale=numeric_scale,
-            element=resolved_element,
-        )
-    if key.startswith("DECIMAL(") or key in {"DECIMAL", "NUMERIC"}:
-        parsed_precision, parsed_scale = _decimal_parameters(sql)
-        return DuckDBLogicalType(
-            sql,
-            "decimal",
-            precision=numeric_precision if numeric_precision is not None else parsed_precision,
-            scale=numeric_scale if numeric_scale is not None else parsed_scale,
-            element=element,
-        )
-    return DuckDBLogicalType(
-        sql,
-        _SCALAR_FAMILIES.get(key, "unsupported"),
-        precision=numeric_precision,
-        scale=numeric_scale,
-        element=element,
-    )
+        return DuckDBLogicalType(sql=sql, family="list", element=resolved_element)
+    if _is_decimal_spelling(key):
+        if numeric_precision is not None and numeric_scale is not None:
+            precision, scale = numeric_precision, numeric_scale
+        else:
+            precision, scale = _decimal_parameters(sql)
+        return DuckDBLogicalType(sql, "decimal", precision=precision, scale=scale)
+    return DuckDBLogicalType(sql, _SCALAR_FAMILIES.get(key, "unsupported"))
