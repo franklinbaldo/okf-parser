@@ -21,7 +21,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::engine::{parse_text, parsed_value_digest, source_digest};
+use crate::engine::{parse_strict_frontmatter, parsed_value_digest, source_digest};
 use crate::yaml::canonical_json;
 
 const ENVELOPE: &str = "--- okf";
@@ -145,8 +145,7 @@ fn closing_delimiter(
 }
 
 fn metadata(block: &str) -> Result<Map<String, Value>, CommitMessageError> {
-    parse_text(&format!("---\n{block}\n---\n"), false)
-        .map(|parsed| parsed.frontmatter.unwrap_or_default())
+    parse_strict_frontmatter(block)
         .map_err(|error| CommitMessageError::new("GIT_MESSAGE_YAML", error.to_string(), None))
 }
 
@@ -182,6 +181,15 @@ fn effective_type(
     }
 }
 
+enum ParsedBody {
+    Plain(String),
+    Structured {
+        start_line: usize,
+        authored: Map<String, Value>,
+        body: String,
+    },
+}
+
 /// Parse a commit message into its effective OKF projection.
 pub fn parse(source: &str) -> Result<CommitMessage, CommitMessageError> {
     let exact_digest = source_digest(source);
@@ -198,11 +206,9 @@ pub fn parse(source: &str) -> Result<CommitMessage, CommitMessageError> {
             Some(1),
         ));
     }
-    let (has_envelope, envelope_line, authored, body) = match AfterSubject::from_remainder(
-        remainder,
-    ) {
-        AfterSubject::End => (false, 3, Map::new(), String::new()),
-        AfterSubject::PlainBody(body) => (false, 3, Map::new(), body.to_owned()),
+    let parsed_body = match AfterSubject::from_remainder(remainder) {
+        AfterSubject::End => ParsedBody::Plain(String::new()),
+        AfterSubject::PlainBody(body) => ParsedBody::Plain(body.to_owned()),
         AfterSubject::Envelope { start_line, rest } => {
             let (block, after, closing_line) = closing_delimiter(rest, start_line)?;
             if !after.is_empty() && !after.starts_with('\n') {
@@ -220,11 +226,25 @@ pub fn parse(source: &str) -> Result<CommitMessage, CommitMessageError> {
                     None,
                 ));
             }
-            (true, start_line, metadata(block)?, body.to_owned())
+            ParsedBody::Structured {
+                start_line,
+                authored: metadata(block)?,
+                body: body.to_owned(),
+            }
         }
     };
 
-    let kind = effective_type(&authored, envelope_line)?;
+    let (has_envelope, kind, authored, body) = match parsed_body {
+        ParsedBody::Plain(body) => (false, DEFAULT_TYPE.to_owned(), Map::new(), body),
+        ParsedBody::Structured {
+            start_line,
+            authored,
+            body,
+        } => {
+            let kind = effective_type(&authored, start_line)?;
+            (true, kind, authored, body)
+        }
+    };
     let mut effective = authored.clone();
     effective.insert("type".to_owned(), Value::String(kind));
     effective.insert("title".to_owned(), Value::String(subject.to_owned()));
@@ -426,5 +446,25 @@ mod tests {
         assert!(reparsed.has_envelope);
         assert_eq!(reparsed.authored_metadata, authored_metadata);
         assert_eq!(reparsed.body, "Body");
+    }
+
+    #[test]
+    fn trailing_space_delimiter_cannot_truncate_envelope_or_bypass_validation() {
+        let forged = "Subject\n\n--- okf\ntype: Change\n--- \ntitle: FORGED\nbad: [\n---\n";
+        let err = parse(forged).unwrap_err();
+        assert_eq!(err.code, "GIT_MESSAGE_YAML");
+
+        let forged_reserved = "Subject\n\n--- okf\ntype: Change\n--- \ntitle: FORGED\n---\n";
+        let err = parse(forged_reserved).unwrap_err();
+        assert_eq!(err.code, "GIT_MESSAGE_YAML");
+        assert!(err.message.contains("multiple documents"), "{err:?}");
+
+        let multiline =
+            "Subject\n\n--- okf\ntype: Change\nnote: |\n  line1\n  --- \n  line2\n---\n";
+        let parsed = parse(multiline).unwrap();
+        assert_eq!(
+            parsed.authored_metadata["note"].as_str(),
+            Some("line1\n--- \nline2\n")
+        );
     }
 }

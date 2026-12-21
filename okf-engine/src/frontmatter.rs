@@ -197,10 +197,28 @@ pub fn render_document(
     frontmatter: &Map<String, Value>,
     body: &str,
 ) -> Result<String, RenderError> {
-    Ok(format!(
-        "---\n{}---\n{body}",
-        render_frontmatter(frontmatter)?
-    ))
+    let text = render_frontmatter(frontmatter)?;
+    let round_trips = |document: &str| {
+        let normalized = crate::engine::normalized_newlines(document);
+        let crate::engine::FrontmatterSplit::Present {
+            frontmatter: block, ..
+        } = crate::engine::split_source(normalized.as_ref())
+        else {
+            return false;
+        };
+        parse_frontmatter(block)
+            .ok()
+            .is_some_and(|parsed| parsed.mapping == *frontmatter)
+    };
+    let candidate = format!("---\n{text}---\n{body}");
+    if round_trips(&candidate) {
+        return Ok(candidate);
+    }
+    let padded = format!("---\n{text}\n---\n{body}");
+    if round_trips(&padded) {
+        return Ok(padded);
+    }
+    Err(RenderError::Diverged)
 }
 
 #[cfg(test)]
@@ -342,5 +360,13 @@ mod tests {
     fn a_document_is_its_frontmatter_block_then_the_body() {
         let document = render_document(&mapping(json!({"type": "Note"})), "# A\n").unwrap();
         assert_eq!(document, "---\ntype: Note\n---\n# A\n");
+    }
+
+    #[test]
+    fn render_document_preserves_keep_chomped_trailing_newlines() {
+        let frontmatter = mapping(json!({"type": "Note", "desc": "hello\n\n"}));
+        let document = render_document(&frontmatter, "# A\n").unwrap();
+        let parsed = crate::engine::parse_text(&document, false).unwrap();
+        assert_eq!(parsed.frontmatter.unwrap(), frontmatter);
     }
 }

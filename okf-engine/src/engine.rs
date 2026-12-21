@@ -106,6 +106,14 @@ pub enum LinkTarget {
     Concept(String),
 }
 
+/// Borrowed view of what a local Markdown link resolved to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkTargetRef<'a> {
+    Missing,
+    NonConcept,
+    Concept(&'a str),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LinkRecord {
     pub source_id: String,
@@ -116,14 +124,23 @@ pub struct LinkRecord {
 }
 
 impl LinkRecord {
+    /// Classify the link's resolution target without cloning.
+    pub fn target_ref(&self) -> LinkTargetRef<'_> {
+        if !self.exists {
+            LinkTargetRef::Missing
+        } else if let Some(id) = self.target_id.as_deref() {
+            LinkTargetRef::Concept(id)
+        } else {
+            LinkTargetRef::NonConcept
+        }
+    }
+
     /// Classify the link's resolution target without inspecting raw fields.
     pub fn target(&self) -> LinkTarget {
-        if !self.exists {
-            LinkTarget::Missing
-        } else if let Some(id) = &self.target_id {
-            LinkTarget::Concept(id.clone())
-        } else {
-            LinkTarget::NonConcept
+        match self.target_ref() {
+            LinkTargetRef::Missing => LinkTarget::Missing,
+            LinkTargetRef::NonConcept => LinkTarget::NonConcept,
+            LinkTargetRef::Concept(id) => LinkTarget::Concept(id.to_owned()),
         }
     }
 }
@@ -570,8 +587,8 @@ pub fn markdown_facts(source: &str) -> Facts {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FrontmatterSplit<'a> {
-    Absent,
-    Unclosed,
+    Absent { body: &'a str },
+    Unclosed { body: &'a str },
     Present { frontmatter: &'a str, body: &'a str },
 }
 
@@ -583,13 +600,13 @@ fn delimiter(line: &str) -> bool {
 pub(crate) fn split_source(text: &str) -> FrontmatterSplit<'_> {
     let value = text.strip_prefix('\u{feff}').unwrap_or(text);
     if !value.starts_with("---") {
-        return FrontmatterSplit::Absent;
+        return FrontmatterSplit::Absent { body: value };
     }
     let Some(opening) = value.find('\n') else {
-        return FrontmatterSplit::Unclosed;
+        return FrontmatterSplit::Unclosed { body: value };
     };
     if !delimiter(&value[..=opening]) {
-        return FrontmatterSplit::Unclosed;
+        return FrontmatterSplit::Unclosed { body: value };
     }
     let mut cursor = opening + 1;
     while cursor <= value.len() {
@@ -609,21 +626,18 @@ pub(crate) fn split_source(text: &str) -> FrontmatterSplit<'_> {
             };
         }
         let Some(next) = newline else {
-            return FrontmatterSplit::Unclosed;
+            return FrontmatterSplit::Unclosed { body: value };
         };
         cursor = next + 1;
     }
-    FrontmatterSplit::Unclosed
+    FrontmatterSplit::Unclosed { body: value }
 }
 type OptionalFrontmatter = (Option<Map<String, Value>>, String);
 fn optional(text: &str) -> Result<OptionalFrontmatter, DocumentError> {
     let normalized = normalized_newlines(text);
-    let value = normalized
-        .strip_prefix('\u{feff}')
-        .unwrap_or(normalized.as_ref());
-    match split_source(value) {
-        FrontmatterSplit::Absent => Ok((None, value.to_owned())),
-        FrontmatterSplit::Unclosed => Err(DocumentError::UnclosedFrontmatter),
+    match split_source(normalized.as_ref()) {
+        FrontmatterSplit::Absent { body } => Ok((None, body.to_owned())),
+        FrontmatterSplit::Unclosed { .. } => Err(DocumentError::UnclosedFrontmatter),
         FrontmatterSplit::Present { frontmatter, body } => {
             Ok((Some(parse_mapping(frontmatter)?), body.to_owned()))
         }
@@ -676,7 +690,34 @@ pub struct ParsedText {
     pub parsed_digest: Option<String>,
 }
 
-fn strict(frontmatter: &str) -> Result<Map<String, Value>, DocumentError> {
+impl ParsedText {
+    pub fn without_frontmatter(body: String, source_digest: String) -> Self {
+        Self {
+            frontmatter: None,
+            body,
+            source_digest,
+            parsed_digest: None,
+        }
+    }
+
+    pub fn with_frontmatter(
+        frontmatter: Map<String, Value>,
+        body: String,
+        source_digest: String,
+        parsed_digest: String,
+    ) -> Self {
+        Self {
+            frontmatter: Some(frontmatter),
+            body,
+            source_digest,
+            parsed_digest: Some(parsed_digest),
+        }
+    }
+}
+
+pub(crate) fn parse_strict_frontmatter(
+    frontmatter: &str,
+) -> Result<Map<String, Value>, DocumentError> {
     let Frontmatter {
         mapping,
         lossy_tags,
@@ -693,30 +734,25 @@ fn strict(frontmatter: &str) -> Result<Map<String, Value>, DocumentError> {
 /// spelling as a string, and a tag JSON cannot carry is an error.
 pub fn parse_text(text: &str, optional: bool) -> Result<ParsedText, DocumentError> {
     let normalized = normalized_newlines(text);
-    let value = normalized
-        .strip_prefix('\u{feff}')
-        .unwrap_or(normalized.as_ref());
-    match split_source(value) {
-        FrontmatterSplit::Absent if optional => Ok(ParsedText {
-            frontmatter: None,
-            body: value.to_owned(),
-            source_digest: hash("sha256:", text),
-            parsed_digest: None,
-        }),
-        FrontmatterSplit::Absent | FrontmatterSplit::Unclosed => Err(if optional {
+    match split_source(normalized.as_ref()) {
+        FrontmatterSplit::Absent { body } if optional => Ok(ParsedText::without_frontmatter(
+            body.to_owned(),
+            hash("sha256:", text),
+        )),
+        FrontmatterSplit::Absent { .. } | FrontmatterSplit::Unclosed { .. } => Err(if optional {
             DocumentError::UnclosedFrontmatter
         } else {
             DocumentError::NoFrontmatter
         }),
         FrontmatterSplit::Present { frontmatter, body } => {
-            let mapping = strict(frontmatter)?;
+            let mapping = parse_strict_frontmatter(frontmatter)?;
             let (source_digest, parsed_digest) = digests(text, &mapping, body);
-            Ok(ParsedText {
-                frontmatter: Some(mapping),
-                body: body.to_owned(),
+            Ok(ParsedText::with_frontmatter(
+                mapping,
+                body.to_owned(),
                 source_digest,
-                parsed_digest: Some(parsed_digest),
-            })
+                parsed_digest,
+            ))
         }
     }
 }
@@ -1350,10 +1386,19 @@ mod tests {
 
     #[test]
     fn frontmatter_split_and_parse_text_normalize_crlf_consistently() {
-        assert_eq!(split_source("Plain text"), FrontmatterSplit::Absent);
+        assert_eq!(
+            split_source("Plain text"),
+            FrontmatterSplit::Absent { body: "Plain text" }
+        );
+        assert_eq!(
+            split_source("\u{feff}Plain text"),
+            FrontmatterSplit::Absent { body: "Plain text" }
+        );
         assert_eq!(
             split_source("---\r\ntype: Note\r\nunclosed"),
-            FrontmatterSplit::Unclosed
+            FrontmatterSplit::Unclosed {
+                body: "---\r\ntype: Note\r\nunclosed"
+            }
         );
         assert_eq!(
             split_source("\u{feff}---\r\ntype: Note\r\n---\r\nBody\r\n"),
@@ -1362,6 +1407,14 @@ mod tests {
                 body: "Body\r\n",
             }
         );
+
+        let double_bom = "\u{feff}\u{feff}---\ntype: Note\n---\nBody\n";
+        assert!(matches!(
+            parse_text(double_bom, false),
+            Err(DocumentError::NoFrontmatter)
+        ));
+        assert!(frontmatter_of(double_bom).is_none());
+        assert!(parsed_digest(double_bom).is_none());
 
         let optional_doc = parse_text("Line 1\r\nLine 2\r\n", true).unwrap();
         assert_eq!(optional_doc.frontmatter, None);
@@ -1401,6 +1454,9 @@ mod tests {
             exists: true,
             origin: LinkOrigin::Body,
         };
+        assert_eq!(missing.target_ref(), LinkTargetRef::Missing);
+        assert_eq!(non_concept.target_ref(), LinkTargetRef::NonConcept);
+        assert_eq!(concept_link.target_ref(), LinkTargetRef::Concept("b"));
         assert_eq!(missing.target(), LinkTarget::Missing);
         assert_eq!(non_concept.target(), LinkTarget::NonConcept);
         assert_eq!(concept_link.target(), LinkTarget::Concept("b".into()));
