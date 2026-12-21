@@ -13,7 +13,7 @@ use mcp::Transport;
 use okf_db::export::ExportOptions;
 use okf_db::import::{ExistingPolicy, ImportMode, ImportReport, TypedImportRequest};
 use okf_db::query::QueryOptions;
-use okf_db::schema::{RefsMode, SchemaOptions, ZodImport};
+use okf_db::schema::{RefsMode, ZodImport};
 use okf_engine::search::{Detail, Mode, SearchOutput, SearchRequest};
 /// The command line is declared here in full, so `--help` lists every public
 /// command. Commands that still need Python (RFC 0024 phases 4-6) are declared
@@ -460,11 +460,20 @@ fn serve_transport_config(
             }
             Ok(mcp::TransportConfig::Stdio)
         }
-        Transport::Http => Ok(mcp::TransportConfig::Http {
-            host: host.unwrap_or_else(|| "127.0.0.1".to_owned()),
-            port: port.unwrap_or(8000),
-            allowed_hosts: allowed_host,
-        }),
+        Transport::Http => {
+            let host = match host {
+                Some(raw) => mcp::BindHost::parse(&raw)?,
+                None => mcp::BindHost::localhost_ipv4(),
+            };
+            if allowed_host.iter().any(|entry| entry.trim().is_empty()) {
+                return Err("--allowed-host must not be empty");
+            }
+            Ok(mcp::TransportConfig::Http {
+                host,
+                port: port.unwrap_or(8000),
+                allowed_hosts: allowed_host,
+            })
+        }
     }
 }
 
@@ -586,36 +595,34 @@ fn run() -> Outcome {
             relational_schema,
             refs,
         } => {
-            if format == SchemaFormat::Graphql && refs.is_some() {
-                return Err("GraphQL schema export does not accept --refs".into());
-            }
-            let options = SchemaOptions {
-                exclude,
-                infer_types,
-                casts: cast,
-                spec_template,
-                relational_schema,
-                refs: match refs.unwrap_or(RefsArg::Key) {
-                    RefsArg::Key => RefsMode::Key,
-                    RefsArg::Embed => RefsMode::Embed,
-                },
-            };
             let zod_import = zod_import.map(|arg| match arg {
                 ZodImportArg::Zod => ZodImport::Zod,
                 ZodImportArg::Astro => ZodImport::Astro,
             });
-            return match commands::schema(&path, format, &options, zod_import)? {
-                commands::SchemaAnswer::Json(payload) => print(&payload, 0),
-                commands::SchemaAnswer::Zod(text) | commands::SchemaAnswer::Pydantic(text) => {
+            let refs = refs.map(|arg| match arg {
+                RefsArg::Key => RefsMode::Key,
+                RefsArg::Embed => RefsMode::Embed,
+            });
+            let target =
+                commands::RenderTarget::from_parts(format, zod_import, relational_schema, refs)?;
+            let plan = commands::RenderSchemaPlan {
+                common: commands::SchemaCommonOptions {
+                    exclude,
+                    infer_types,
+                    casts: cast,
+                    spec_template,
+                },
+                target,
+            };
+            return match commands::render_schema(&path, &plan)? {
+                commands::RenderedSchema::Json(payload) => print(&payload, 0),
+                commands::RenderedSchema::Zod(text) | commands::RenderedSchema::Pydantic(text) => {
                     writeln!(io::stdout().lock(), "{}", text.trim_end_matches('\n'))?;
                     Ok(0)
                 }
-                commands::SchemaAnswer::Graphql { sdl, .. } => {
+                commands::RenderedSchema::Graphql { sdl, .. } => {
                     writeln!(io::stdout().lock(), "{}", sdl.sdl.trim_end_matches('\n'))?;
                     Ok(0)
-                }
-                commands::SchemaAnswer::Contracts(_) => {
-                    unreachable!("CLI schema never requests raw contracts")
                 }
             };
         }
@@ -669,12 +676,12 @@ fn run() -> Outcome {
             relational_schema,
             classify,
         } => {
-            let options = commands::CheckOptions {
-                require_spec: require_spec.as_deref(),
+            let options = commands::CheckOptions::from_parts(
+                require_spec.as_deref(),
                 normative_spec,
                 classify,
-                relational_schema: relational_schema.as_deref(),
-            };
+                relational_schema.as_deref(),
+            )?;
             let report = commands::check(&path, &exclude, options)?;
             let code = i32::from(!report.conformant);
             return print(&report, code);
@@ -898,11 +905,25 @@ mod tests {
         assert_eq!(
             serve_transport_config(Transport::Http, None, None, vec![]).unwrap(),
             mcp::TransportConfig::Http {
-                host: "127.0.0.1".into(),
+                host: mcp::BindHost::localhost_ipv4(),
                 port: 8000,
                 allowed_hosts: vec![],
             }
         );
+        assert_eq!(
+            serve_transport_config(Transport::Http, Some("[::]".into()), Some(9090), vec![])
+                .unwrap(),
+            mcp::TransportConfig::Http {
+                host: mcp::BindHost::parse("::").unwrap(),
+                port: 9090,
+                allowed_hosts: vec![],
+            }
+        );
+        assert!(
+            serve_transport_config(Transport::Http, Some("host:8000".into()), None, vec![])
+                .is_err()
+        );
+        assert!(serve_transport_config(Transport::Http, None, None, vec!["   ".into()]).is_err());
     }
 
     #[test]
@@ -1026,6 +1047,20 @@ mod tests {
                 "--overwrite",
                 "--on-conflict",
                 "verify-identical"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "okf-parser",
+                "import",
+                "a.csv",
+                ".",
+                "--type",
+                "Note",
+                "--overwrite",
+                "--on-conflict",
+                "skip"
             ])
             .is_err()
         );

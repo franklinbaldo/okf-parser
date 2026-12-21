@@ -4,6 +4,9 @@
 //! every tool is answered by the binary itself. Only `schema --format
 //! pydantic` calls into the Python shell, to render Python source.
 
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -18,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use okf_db::export::ExportOptions;
 use okf_db::import::{ExistingPolicy, ImportError, ImportMode, ImportReport, TypedImportRequest};
 use okf_db::query::QueryOptions;
-use okf_db::schema::{RefsMode, SchemaOptions};
+use okf_db::schema::RefsMode;
 use okf_engine::search::{Detail, Mode, SearchOutput, SearchRequest};
 
 use crate::commands;
@@ -53,12 +56,115 @@ pub enum Transport {
     Http,
 }
 
+/// Validated HTTP bind host (IP literal without brackets, or hostname).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BindHost {
+    Ip(IpAddr),
+    Hostname(String),
+}
+
+impl BindHost {
+    pub const fn localhost_ipv4() -> Self {
+        Self::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST))
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, &'static str> {
+        if raw.is_empty() || raw.chars().any(char::is_whitespace) {
+            return Err("HTTP bind host must not be empty or contain whitespace");
+        }
+        if let Some(inner) = raw
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            return inner
+                .parse::<Ipv6Addr>()
+                .map(|ip| Self::Ip(IpAddr::V6(ip)))
+                .map_err(|_| "invalid bracketed IPv6 bind host");
+        }
+        if raw.contains('[') || raw.contains(']') {
+            return Err("invalid brackets in HTTP bind host");
+        }
+        if let Ok(ip) = raw.parse::<IpAddr>() {
+            return Ok(Self::Ip(ip));
+        }
+        if raw.contains(':') {
+            return Err("HTTP bind host must not include a port (use --port)");
+        }
+        Ok(Self::Hostname(raw.to_owned()))
+    }
+
+    pub fn concrete_host_header(&self) -> Option<String> {
+        match self {
+            Self::Ip(ip) if ip.is_unspecified() => None,
+            Self::Ip(IpAddr::V4(ip)) => Some(ip.to_string()),
+            Self::Ip(IpAddr::V6(ip)) => Some(format!("[{ip}]")),
+            Self::Hostname(name) => Some(name.clone()),
+        }
+    }
+}
+
+/// Preserves whether an optional MCP argument with a default was explicitly passed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ArgPresence<T> {
+    #[default]
+    Omitted,
+    Explicit(T),
+}
+
+impl<T> ArgPresence<T> {
+    pub fn into_option(self) -> Option<T> {
+        match self {
+            Self::Omitted => None,
+            Self::Explicit(value) => Some(value),
+        }
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for ArgPresence<T> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        T::deserialize(deserializer).map(Self::Explicit)
+    }
+}
+
+impl<T: Default + Serialize> Serialize for ArgPresence<T> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::Omitted => T::default().serialize(serializer),
+            Self::Explicit(value) => value.serialize(serializer),
+        }
+    }
+}
+
+impl<T: schemars::JsonSchema> schemars::JsonSchema for ArgPresence<T> {
+    fn inline_schema() -> bool {
+        T::inline_schema()
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        T::schema_name()
+    }
+
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        T::schema_id()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        T::json_schema(generator)
+    }
+}
+
 /// Transport configuration for serving the MCP server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TransportConfig {
     Stdio,
     Http {
-        host: String,
+        host: BindHost,
         port: u16,
         allowed_hosts: Vec<String>,
     },
@@ -122,7 +228,7 @@ pub struct SearchArgs {
     mode: SearchModeArg,
     /// Answer at most this many passages (1-100).
     #[serde(default = "default_search_limit")]
-    limit: usize,
+    limit: NonZeroUsize,
     /// Widen each hit by this many body lines on each side.
     #[serde(default)]
     context: usize,
@@ -138,8 +244,11 @@ pub struct SearchArgs {
     exclude: Option<Vec<String>>,
 }
 
-const fn default_search_limit() -> usize {
-    10
+const fn default_search_limit() -> NonZeroUsize {
+    match NonZeroUsize::new(10) {
+        Some(value) => value,
+        None => unreachable!(),
+    }
 }
 
 /// At most this many rows answer a `sql` call unless it asks for fewer.
@@ -159,11 +268,14 @@ pub struct SqlArgs {
     spec_template: Option<String>,
     /// Return at most this many rows (1-1000).
     #[serde(default = "default_sql_limit")]
-    limit: usize,
+    limit: NonZeroUsize,
 }
 
-fn default_sql_limit() -> usize {
-    SQL_ROW_LIMIT
+const fn default_sql_limit() -> NonZeroUsize {
+    match NonZeroUsize::new(SQL_ROW_LIMIT) {
+        Some(value) => value,
+        None => unreachable!(),
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
@@ -176,7 +288,7 @@ pub struct InventoryArgs {
     digests: bool,
 }
 
-#[derive(Debug, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 #[schemars(inline)]
 pub enum SchemaFormat {
@@ -187,7 +299,9 @@ pub enum SchemaFormat {
     Graphql,
 }
 
-#[derive(Debug, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "lowercase")]
 #[schemars(inline)]
 pub enum ZodImport {
@@ -209,7 +323,7 @@ pub struct SchemaArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exclude: Option<Vec<String>>,
     #[serde(default)]
-    zod_import: ZodImport,
+    zod_import: ArgPresence<ZodImport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     spec_template: Option<String>,
     /// The bundle's `okf.schema.sql`: declared foreign keys become references.
@@ -217,10 +331,12 @@ pub struct SchemaArgs {
     relational_schema: Option<String>,
     /// A reference's shape: the key's value (`key`) or the embedded schema.
     #[serde(default)]
-    refs: RefsArg,
+    refs: ArgPresence<RefsArg>,
 }
 
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "lowercase")]
 #[schemars(inline)]
 pub enum RefsArg {
@@ -333,6 +449,32 @@ pub enum ImportConflictPolicy {
     VerifyIdentical,
 }
 
+#[derive(Debug)]
+enum ImportToolError {
+    OverwriteAndConflict,
+    Import(ImportError),
+}
+
+impl fmt::Display for ImportToolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OverwriteAndConflict => {
+                f.write_str("overwrite and on_conflict are mutually exclusive")
+            }
+            Self::Import(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ImportToolError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::OverwriteAndConflict => None,
+            Self::Import(error) => Some(error),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImportPreviewArgs {
@@ -346,18 +488,25 @@ pub struct ImportPreviewArgs {
     #[serde(default)]
     overwrite: bool,
     #[serde(default)]
-    on_conflict: ImportConflictPolicy,
+    on_conflict: ArgPresence<ImportConflictPolicy>,
 }
 
 impl ImportPreviewArgs {
-    fn execute(&self, mode: ImportMode<'_>) -> Result<ImportReport, ImportError> {
+    fn execute(&self, mode: ImportMode<'_>) -> Result<ImportReport, ImportToolError> {
         let existing = match (self.overwrite, self.on_conflict) {
-            (true, ImportConflictPolicy::VerifyIdentical) => {
-                return Err(ImportError::OverwriteAndVerify);
+            (true, ArgPresence::Explicit(ImportConflictPolicy::VerifyIdentical)) => {
+                return Err(ImportToolError::Import(ImportError::OverwriteAndVerify));
             }
-            (true, ImportConflictPolicy::Skip) => ExistingPolicy::Overwrite,
-            (false, ImportConflictPolicy::Skip) => ExistingPolicy::Skip,
-            (false, ImportConflictPolicy::VerifyIdentical) => ExistingPolicy::VerifyIdentical,
+            (true, ArgPresence::Explicit(ImportConflictPolicy::Skip)) => {
+                return Err(ImportToolError::OverwriteAndConflict);
+            }
+            (true, ArgPresence::Omitted) => ExistingPolicy::Overwrite,
+            (false, ArgPresence::Omitted | ArgPresence::Explicit(ImportConflictPolicy::Skip)) => {
+                ExistingPolicy::Skip
+            }
+            (false, ArgPresence::Explicit(ImportConflictPolicy::VerifyIdentical)) => {
+                ExistingPolicy::VerifyIdentical
+            }
         };
         let request = TypedImportRequest {
             source: &self.source,
@@ -367,7 +516,9 @@ impl ImportPreviewArgs {
             existing,
             mode,
         };
-        commands::import(&request).map(ImportReport::from)
+        commands::import(&request)
+            .map(ImportReport::from)
+            .map_err(ImportToolError::Import)
     }
 }
 
@@ -384,7 +535,7 @@ pub struct ImportWriteArgs {
     #[serde(default)]
     overwrite: bool,
     #[serde(default)]
-    on_conflict: ImportConflictPolicy,
+    on_conflict: ArgPresence<ImportConflictPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expected_preview_token: Option<String>,
 }
@@ -493,12 +644,12 @@ impl OkfServer {
     )]
     async fn check(&self, Parameters(args): Parameters<CheckArgs>) -> CallToolResult {
         native(move || {
-            let options = commands::CheckOptions {
-                require_spec: args.require_spec.as_deref(),
-                normative_spec: args.normative_spec,
-                classify: args.classify,
-                relational_schema: args.relational_schema.as_deref(),
-            };
+            let options = commands::CheckOptions::from_parts(
+                args.require_spec.as_deref(),
+                args.normative_spec,
+                args.classify,
+                args.relational_schema.as_deref(),
+            )?;
             commands::check(&args.path, exclude(&args.exclude), options)
         })
         .await
@@ -533,7 +684,7 @@ impl OkfServer {
         native(move || {
             let options = QueryOptions {
                 spec_template: args.spec_template.as_deref(),
-                limit: Some(args.limit.clamp(1, SQL_ROW_LIMIT)),
+                limit: Some(args.limit.get().min(SQL_ROW_LIMIT)),
             };
             commands::sql(&args.path, exclude(&args.exclude), &args.query, options)
         })
@@ -560,7 +711,7 @@ impl OkfServer {
                     SearchModeArg::Lexical => Mode::Lexical,
                     SearchModeArg::Literal => Mode::Literal,
                 },
-                limit: args.limit.clamp(1, SEARCH_LIMIT),
+                limit: args.limit.get().min(SEARCH_LIMIT),
                 context: args.context,
                 concept_type: args.concept_type.as_deref(),
                 path_glob: args.path_glob.as_deref(),
@@ -610,40 +761,45 @@ impl OkfServer {
     )]
     async fn schema(&self, Parameters(args): Parameters<SchemaArgs>) -> CallToolResult {
         let answer = tokio::task::spawn_blocking(move || {
-            let options = SchemaOptions {
-                exclude: args.exclude.unwrap_or_default(),
-                infer_types: args.infer_types,
-                casts: args.cast.unwrap_or_default(),
-                spec_template: args.spec_template,
-                relational_schema: args.relational_schema,
-                refs: match args.refs {
-                    RefsArg::Key => RefsMode::Key,
-                    RefsArg::Embed => RefsMode::Embed,
-                },
-            };
             let format = match args.schema_format {
                 SchemaFormat::Json => commands::SchemaFormat::Json,
                 SchemaFormat::Zod => commands::SchemaFormat::Zod,
                 SchemaFormat::Pydantic => commands::SchemaFormat::Pydantic,
                 SchemaFormat::Graphql => commands::SchemaFormat::Graphql,
             };
-            let explicit_zod_import = match args.zod_import {
-                ZodImport::Zod => None,
-                ZodImport::Astro => Some(okf_db::schema::ZodImport::Astro),
+            let explicit_zod_import = args.zod_import.into_option().map(|arg| match arg {
+                ZodImport::Zod => okf_db::schema::ZodImport::Zod,
+                ZodImport::Astro => okf_db::schema::ZodImport::Astro,
+            });
+            let explicit_refs = args.refs.into_option().map(|arg| match arg {
+                RefsArg::Key => RefsMode::Key,
+                RefsArg::Embed => RefsMode::Embed,
+            });
+            let target = commands::RenderTarget::from_parts(
+                format,
+                explicit_zod_import,
+                args.relational_schema,
+                explicit_refs,
+            )?;
+            let plan = commands::RenderSchemaPlan {
+                common: commands::SchemaCommonOptions {
+                    exclude: args.exclude.unwrap_or_default(),
+                    infer_types: args.infer_types,
+                    casts: args.cast.unwrap_or_default(),
+                    spec_template: args.spec_template,
+                },
+                target,
             };
-            commands::schema(&args.path, format, &options, explicit_zod_import)
+            commands::render_schema(&args.path, &plan)
         })
         .await;
         match answer {
-            Ok(Ok(commands::SchemaAnswer::Json(value))) => CallToolResult::structured(value),
-            Ok(Ok(commands::SchemaAnswer::Zod(text) | commands::SchemaAnswer::Pydantic(text))) => {
-                CallToolResult::success(vec![ContentBlock::text(text)])
-            }
-            Ok(Ok(commands::SchemaAnswer::Graphql { sdl, .. })) => {
+            Ok(Ok(commands::RenderedSchema::Json(value))) => CallToolResult::structured(value),
+            Ok(Ok(
+                commands::RenderedSchema::Zod(text) | commands::RenderedSchema::Pydantic(text),
+            )) => CallToolResult::success(vec![ContentBlock::text(text)]),
+            Ok(Ok(commands::RenderedSchema::Graphql { sdl, .. })) => {
                 CallToolResult::success(vec![ContentBlock::text(sdl.sdl)])
-            }
-            Ok(Ok(commands::SchemaAnswer::Contracts(_))) => {
-                unreachable!("MCP schema tool never requests raw contracts")
             }
             Ok(Err(error)) => tool_error(&error),
             Err(error) => tool_error(&error),
@@ -834,25 +990,60 @@ impl ServerHandler for OkfServer {
 /// service.example.com`. rmcp's loopback defaults stay, a concrete bind address
 /// is added (clients may address it directly), an unspecified one (`0.0.0.0`,
 /// `::`) is not, and every `--allowed-host` is added. Validation itself is never
-/// disabled: it is the DNS-rebinding protection.
-pub fn allowed_hosts(defaults: &[String], bind: &str, extra: &[String]) -> Vec<String> {
-    let unspecified = bind
-        .trim_matches(['[', ']'])
-        .parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_unspecified());
-    let bind = (!unspecified).then_some(bind);
+/// disabled: it is the DNS-rebinding protection, so an empty allowlist is an
+/// error.
+pub fn allowed_hosts(
+    defaults: &[String],
+    bind: &BindHost,
+    extra: &[String],
+) -> Result<Vec<String>, &'static str> {
     let mut hosts: Vec<String> = Vec::new();
-    for host in defaults
-        .iter()
-        .map(String::as_str)
-        .chain(bind)
-        .chain(extra.iter().map(String::as_str))
-    {
-        if !hosts.iter().any(|known| known == host) {
-            hosts.push(host.to_owned());
+    for host in defaults.iter().map(String::as_str) {
+        let trimmed = host.trim();
+        if !trimmed.is_empty() && !hosts.iter().any(|known| known == trimmed) {
+            hosts.push(trimmed.to_owned());
         }
     }
-    hosts
+    if let Some(bind_header) = bind.concrete_host_header()
+        && !hosts.iter().any(|known| known == &bind_header)
+    {
+        hosts.push(bind_header);
+    }
+    for host in extra {
+        let trimmed = host.trim();
+        if trimmed.is_empty() {
+            return Err("allowed host must not be empty");
+        }
+        if !hosts.iter().any(|known| known == trimmed) {
+            hosts.push(trimmed.to_owned());
+        }
+    }
+    if hosts.is_empty() {
+        return Err("HTTP allowed_hosts must not be empty");
+    }
+    Ok(hosts)
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut signal) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            signal.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {},
+        () = terminate => {},
+    }
 }
 
 pub fn serve(
@@ -874,15 +1065,28 @@ pub fn serve(
                 allowed_hosts: extra_hosts,
             } => {
                 let mut config = StreamableHttpServerConfig::default();
-                config.allowed_hosts = allowed_hosts(&config.allowed_hosts, &host, &extra_hosts);
+                config.allowed_hosts = allowed_hosts(&config.allowed_hosts, &host, &extra_hosts)?;
+                let ct = config.cancellation_token.clone();
                 let service = StreamableHttpService::new(
                     move || Ok(OkfServer::new(profile)),
                     Arc::new(LocalSessionManager::default()),
                     config,
                 );
                 let router = axum::Router::new().nest_service("/mcp", service);
-                let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
-                axum::serve(listener, router).await?;
+                let listener = match host {
+                    BindHost::Ip(ip) => {
+                        tokio::net::TcpListener::bind(std::net::SocketAddr::new(ip, port)).await?
+                    }
+                    BindHost::Hostname(ref hostname) => {
+                        tokio::net::TcpListener::bind((hostname.as_str(), port)).await?
+                    }
+                };
+                axum::serve(listener, router)
+                    .with_graceful_shutdown(async move {
+                        shutdown_signal().await;
+                        ct.cancel();
+                    })
+                    .await?;
             }
         }
         Ok(())
@@ -955,14 +1159,41 @@ mod tests {
     }
 
     #[test]
+    fn bind_host_validates_and_normalizes_ipv6_brackets() {
+        assert_eq!(
+            BindHost::parse("[::]").unwrap(),
+            BindHost::Ip(IpAddr::V6(Ipv6Addr::UNSPECIFIED))
+        );
+        assert_eq!(
+            BindHost::parse("::").unwrap(),
+            BindHost::Ip(IpAddr::V6(Ipv6Addr::UNSPECIFIED))
+        );
+        assert_eq!(
+            BindHost::parse("[::1]").unwrap().concrete_host_header(),
+            Some("[::1]".to_owned())
+        );
+        assert_eq!(
+            BindHost::parse("127.0.0.1").unwrap(),
+            BindHost::localhost_ipv4()
+        );
+        assert_eq!(
+            BindHost::parse("localhost").unwrap(),
+            BindHost::Hostname("localhost".to_owned())
+        );
+        for bad in ["", "   ", "[not-ipv6]", "[::1", "host:8000", "a b"] {
+            assert!(BindHost::parse(bad).is_err(), "expected error for {bad:?}");
+        }
+    }
+
+    #[test]
     fn allowed_hosts_keep_loopback_and_add_a_concrete_bind_address() {
         let defaults = strings(&["localhost", "127.0.0.1"]);
         assert_eq!(
-            allowed_hosts(&defaults, "10.0.0.5", &[]),
+            allowed_hosts(&defaults, &BindHost::parse("10.0.0.5").unwrap(), &[]).unwrap(),
             strings(&["localhost", "127.0.0.1", "10.0.0.5"])
         );
         assert_eq!(
-            allowed_hosts(&defaults, "127.0.0.1", &[]),
+            allowed_hosts(&defaults, &BindHost::parse("127.0.0.1").unwrap(), &[]).unwrap(),
             strings(&["localhost", "127.0.0.1"])
         );
     }
@@ -971,12 +1202,20 @@ mod tests {
     fn allowed_hosts_never_treat_an_unspecified_bind_as_a_host() {
         let defaults = strings(&["localhost"]);
         for bind in ["0.0.0.0", "::", "[::]"] {
+            let parsed = BindHost::parse(bind).unwrap();
             assert_eq!(
-                allowed_hosts(&defaults, bind, &strings(&["svc.example.com"])),
+                allowed_hosts(&defaults, &parsed, &strings(&["svc.example.com"])).unwrap(),
                 strings(&["localhost", "svc.example.com"]),
                 "bind {bind}"
             );
         }
+    }
+
+    #[test]
+    fn allowed_hosts_reject_empty_result_and_blank_entries() {
+        let unspecified = BindHost::parse("0.0.0.0").unwrap();
+        assert!(allowed_hosts(&[], &unspecified, &[]).is_err());
+        assert!(allowed_hosts(&strings(&["localhost"]), &unspecified, &strings(&["   "])).is_err());
     }
 
     #[test]
@@ -993,6 +1232,48 @@ mod tests {
         assert_eq!(
             serde_json::to_value(args).unwrap(),
             json!({"path": "b", "database": "knowledge.duckdb", "schema": "okf", "overwrite": false})
+        );
+    }
+
+    #[test]
+    fn arg_presence_preserves_enum_schemas_and_distinguishes_omitted_vs_explicit() {
+        let import_schema = serde_json::to_value(schemars::schema_for!(ImportPreviewArgs)).unwrap();
+        assert_eq!(
+            import_schema["properties"]["on_conflict"]["enum"],
+            json!(["skip", "verify-identical"])
+        );
+        let schema_args = serde_json::to_value(schemars::schema_for!(SchemaArgs)).unwrap();
+        assert_eq!(
+            schema_args["properties"]["zod_import"]["enum"],
+            json!(["zod", "astro"])
+        );
+        assert_eq!(
+            schema_args["properties"]["refs"]["enum"],
+            json!(["key", "embed"])
+        );
+
+        let omitted: SchemaArgs = serde_json::from_value(json!({"path": "."})).unwrap();
+        assert_eq!(omitted.zod_import, ArgPresence::Omitted);
+        assert_eq!(omitted.refs, ArgPresence::Omitted);
+
+        let explicit: SchemaArgs =
+            serde_json::from_value(json!({"path": ".", "zod_import": "zod", "refs": "key"}))
+                .unwrap();
+        assert_eq!(explicit.zod_import, ArgPresence::Explicit(ZodImport::Zod));
+        assert_eq!(explicit.refs, ArgPresence::Explicit(RefsArg::Key));
+    }
+
+    #[test]
+    fn search_and_sql_reject_zero_limit() {
+        assert!(
+            serde_json::from_value::<SearchArgs>(json!({"path": ".", "query": "q", "limit": 0}))
+                .is_err()
+        );
+        assert!(
+            serde_json::from_value::<SqlArgs>(
+                json!({"path": ".", "query": "SELECT 1", "limit": 0})
+            )
+            .is_err()
         );
     }
 
@@ -1086,8 +1367,8 @@ mod tests {
     }
 
     #[test]
-    fn import_args_reject_overwrite_with_verify_identical() {
-        let preview: ImportPreviewArgs = serde_json::from_value(json!({
+    fn import_args_reject_overwrite_with_explicit_on_conflict_and_allow_overwrite_alone() {
+        let verify: ImportPreviewArgs = serde_json::from_value(json!({
             "source": "a.csv",
             "path": ".",
             "type": "Note",
@@ -1096,8 +1377,34 @@ mod tests {
         }))
         .unwrap();
         assert!(matches!(
-            preview.execute(ImportMode::Preview),
-            Err(ImportError::OverwriteAndVerify)
+            verify.execute(ImportMode::Preview),
+            Err(ImportToolError::Import(ImportError::OverwriteAndVerify))
+        ));
+
+        let skip: ImportPreviewArgs = serde_json::from_value(json!({
+            "source": "a.csv",
+            "path": ".",
+            "type": "Note",
+            "overwrite": true,
+            "on_conflict": "skip"
+        }))
+        .unwrap();
+        assert!(matches!(
+            skip.execute(ImportMode::Preview),
+            Err(ImportToolError::OverwriteAndConflict)
+        ));
+
+        let overwrite_only: ImportPreviewArgs = serde_json::from_value(json!({
+            "source": "a.csv",
+            "path": ".",
+            "type": "Note",
+            "overwrite": true
+        }))
+        .unwrap();
+        assert_eq!(overwrite_only.on_conflict, ArgPresence::Omitted);
+        assert!(matches!(
+            overwrite_only.execute(ImportMode::Preview),
+            Err(ImportToolError::Import(ImportError::Source(_)))
         ));
     }
 }
