@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import cast
 
 from okf_parser import load_bundle
-from okf_parser.digests import canonical_json
 from okf_parser.parser import parse_document_text
 
 
@@ -22,7 +21,8 @@ def test_content_digest_vectors_are_pinned() -> None:
         parsed = parse_document_text(Path(f"{case['name']}.md"), case["source"])
         assert parsed.source_digest == case["source_digest"]
         assert parsed.parsed_digest == case["parsed_digest"]
-        assert canonical_json([parsed.frontmatter, parsed.body]) == case["parsed_canonical"]
+        canonical = f"[{parsed.frontmatter_json},{json.dumps(parsed.body, ensure_ascii=False)}]"
+        assert canonical == case["parsed_canonical"]
 
 
 def test_physical_variant_changes_source_not_parsed_value() -> None:
@@ -37,13 +37,15 @@ def test_semantic_body_change_changes_parsed_value() -> None:
 
 
 def test_bundle_relations_expose_self_describing_digests(tmp_path: Path) -> None:
-    (tmp_path / "note.md").write_text(
-        "---\ntype: Note\ntitle: Olá\n---\nBody\n",
-        encoding="utf-8",
-    )
+    source = "---\ntype: Note\ntitle: Olá\n---\nBody\n"
+    note_path = tmp_path / "note.md"
+    note_path.write_text(source, encoding="utf-8")
     bundle = load_bundle(tmp_path)
     [row] = [
-        record.model_dump(include={"source_digest", "parsed_digest"}) for record in bundle.concepts
+        record.model_dump(include={"source_digest", "parsed_digest", "frontmatter_json"})
+        for record in bundle.concepts
     ]
+    parsed = parse_document_text(note_path, source)
     assert row["source_digest"].startswith("sha256:")
     assert row["parsed_digest"].startswith("okf-parsed-v1-jcs-sha256:")
+    assert parsed.frontmatter_json == row["frontmatter_json"]

@@ -15,10 +15,8 @@ use okf_db::import::{ExistingPolicy, ImportMode, ImportReport, TypedImportReques
 use okf_db::query::QueryOptions;
 use okf_db::schema::{RefsMode, ZodImport};
 use okf_engine::search::{Detail, Mode, SearchOutput, SearchRequest};
-/// The command line is declared here in full, so `--help` lists every public
-/// command. Commands that still need Python (RFC 0024 phases 4-6) are declared
-/// as pass-through: their arguments, `--help` included, go to the Python CLI
-/// unparsed.
+/// The command line is declared here in full; every public command runs
+/// natively in this binary (RFC 0024).
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum ZodImportArg {
     Zod,
@@ -83,9 +81,15 @@ enum Command {
     /// Run a relational schema and read its keys (JSON request on stdin).
     #[command(name = "__relational-schema", hide = true)]
     RelationalSchema,
-    /// Read a DuckDB-readable source for `import` (JSON request on stdin).
-    #[command(name = "__read-source", hide = true)]
-    ReadSource,
+    /// Count concepts by type and optionally expose digests (JSON request on stdin).
+    #[command(name = "__inventory", hide = true)]
+    InventoryRequest,
+    /// Summarize the resolved concept graph (JSON request on stdin).
+    #[command(name = "__graph", hide = true)]
+    GraphRequest,
+    /// Format Markdown strings without reading or writing files (JSON request on stdin).
+    #[command(name = "__format-text", hide = true)]
+    FormatTextRequest,
     /// Plan and preview or commit an apply (JSON request on stdin).
     #[command(name = "__apply", hide = true)]
     ApplyRequest,
@@ -510,8 +514,14 @@ fn run() -> Outcome {
             let response = protocol::relational_schema(&stdin_text()?)?;
             serde_json::to_writer(io::stdout().lock(), &response)?;
         }
-        Command::ReadSource => {
-            let response = protocol::read_source(&stdin_text()?)?;
+        Command::InventoryRequest => {
+            serde_json::to_writer(io::stdout().lock(), &protocol::inventory(&stdin_text()?)?)?;
+        }
+        Command::GraphRequest => {
+            serde_json::to_writer(io::stdout().lock(), &protocol::graph(&stdin_text()?)?)?;
+        }
+        Command::FormatTextRequest => {
+            let response = protocol::format_text(&stdin_text()?)?;
             serde_json::to_writer(io::stdout().lock(), &response)?;
         }
         Command::ApplyRequest => {

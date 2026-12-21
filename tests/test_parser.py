@@ -250,17 +250,44 @@ def test_parsed_text_enforces_frontmatter_and_digest_pairing(
     from okf_parser.parser import ParsedText, parse_document_text  # noqa: PLC0415
     from okf_parser.rust_core import RustCoreError  # noqa: PLC0415
 
-    with pytest.raises(ValidationError, match="both be present or both be None"):
-        ParsedText(frontmatter=None, body="", source_digest="src", parsed_digest="digest")
+    with pytest.raises(ValidationError, match="all be present or all be None"):
+        ParsedText(
+            frontmatter=None,
+            frontmatter_json=None,
+            body="",
+            source_digest="src",
+            parsed_digest="digest",
+        )
 
-    with pytest.raises(ValidationError, match="both be present or both be None"):
-        ParsedText(frontmatter={}, body="", source_digest="src", parsed_digest=None)
+    with pytest.raises(ValidationError, match="all be present or all be None"):
+        ParsedText(
+            frontmatter={},
+            frontmatter_json="{}",
+            body="",
+            source_digest="src",
+            parsed_digest=None,
+        )
+
+    with pytest.raises(ValidationError, match="all be present or all be None"):
+        ParsedText(
+            frontmatter={},
+            frontmatter_json=None,
+            body="",
+            source_digest="src",
+            parsed_digest="digest",
+        )
 
     monkeypatch.setattr(
         "okf_parser.parser.parse_texts",
         lambda _texts, **_kwargs: (
-            ParsedText(frontmatter=None, body="body", source_digest="src", parsed_digest=None),
+            ParsedText(
+                frontmatter=None,
+                frontmatter_json=None,
+                body="body",
+                source_digest="src",
+                parsed_digest=None,
+            ),
         ),
     )
-    with pytest.raises(RustCoreError, match="without frontmatter or digest"):
+    with pytest.raises(RustCoreError, match="without frontmatter, frontmatter_json, or digest"):
         parse_document_text(tmp_path / "a.md", "body")

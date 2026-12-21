@@ -1395,7 +1395,7 @@ dependencies = [
 
 [[package]]
 name = "okf-engine"
-version = "0.48.3"
+version = "0.49.0"
 dependencies = [
  "caseless",
  "chrono",
