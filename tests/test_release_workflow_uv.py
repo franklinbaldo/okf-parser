@@ -435,3 +435,19 @@ def test_version_gate_ignores_prerelease_and_non_release_tags(tmp_path: Path) ->
     )
     assert "OK: release 1.2.3" in result.stdout, result.stdout + result.stderr
     assert result.returncode == 0
+
+
+def test_build_observability_isolates_libduckdb_from_cold_target_wipe() -> None:
+    workflow = _workflow_text(ROOT / ".github/workflows/build-observability.yml")
+    measure = _job(workflow, "measure")
+    job_env = measure.split("    steps:", 1)[0]
+    assert "CARGO_TARGET_DIR: ${{ github.workspace }}/target-observe" in job_env
+    fetch_step = measure.split("      - name: Fetch pinned prebuilt libduckdb\n", 1)[1].split(
+        "      - name: Measure cold full development build\n", 1
+    )[0]
+    cold_step = measure.split("      - name: Measure cold full development build\n", 1)[1].split(
+        "      - name: Measure no-op full rebuild\n", 1
+    )[0]
+    assert "CARGO_TARGET_DIR: ${{ github.workspace }}/target-libduckdb" in fetch_step
+    assert "scripts/fetch_libduckdb.py --github-env --runtime" in fetch_step
+    assert 'rm -rf "$CARGO_TARGET_DIR"' in cold_step

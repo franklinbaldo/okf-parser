@@ -318,7 +318,7 @@ pub fn try_format(message: &Authored) -> Result<String, CommitMessageError> {
 /// line in UTF-16 key order, which is also valid YAML.
 pub fn format(message: &Authored) -> String {
     let envelope = CommitEnvelope::validate(message)
-        .unwrap_or_else(|_| CommitEnvelope::Present(&message.authored_metadata));
+        .unwrap_or(CommitEnvelope::Present(&message.authored_metadata));
     envelope.render(&message.subject, &message.body)
 }
 

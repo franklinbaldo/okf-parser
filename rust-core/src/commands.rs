@@ -548,15 +548,6 @@ impl Serialize for ApplyAnswer {
             conflict_paths,
             error,
             preview_token,
-        ): (
-            &[String],
-            &[String],
-            bool,
-            bool,
-            &[ValidationItem],
-            &[String],
-            Option<&str>,
-            Option<&str>,
         ) = match self {
             Self::PlanFailed { error } => (
                 empty_paths,
