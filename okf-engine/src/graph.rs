@@ -10,7 +10,7 @@ use petgraph::algo::{connected_components, is_cyclic_directed, tarjan_scc};
 use petgraph::graph::{DiGraph, NodeIndex};
 use serde::Serialize;
 
-use crate::engine::{BundleData, ConceptRecord, LinkRecord};
+use crate::engine::{BundleData, ConceptRecord, LinkRecord, LinkTargetRef};
 
 pub struct ConceptGraph<'a> {
     graph: DiGraph<&'a ConceptRecord, &'a LinkRecord>,
@@ -40,7 +40,7 @@ impl<'a> ConceptGraph<'a> {
                 .or_insert_with(|| graph.add_node(concept));
         }
         for link in &data.links {
-            let Some(target) = link.target_id.as_deref() else {
+            let LinkTargetRef::Concept(target) = link.target_ref() else {
                 continue;
             };
             if let (Some(&source), Some(&target)) =
@@ -175,6 +175,16 @@ mod tests {
         );
         let summary = ConceptGraph::from_bundle(&data).summary();
         assert_eq!(summary.nodes, 1);
+        assert_eq!(summary.edges, 0);
+    }
+
+    #[test]
+    fn link_with_exists_false_and_target_id_is_not_an_edge() {
+        let mut contradictory = link("a", Some("b"));
+        contradictory.exists = false;
+        let data = bundle(&["a", "b"], vec![contradictory]);
+        let summary = ConceptGraph::from_bundle(&data).summary();
+        assert_eq!(summary.nodes, 2);
         assert_eq!(summary.edges, 0);
     }
 }

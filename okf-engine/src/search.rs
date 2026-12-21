@@ -362,7 +362,7 @@ fn literal_hits<'a>(passages: impl Iterator<Item = Passage<'a>>, query: &str) ->
 /// The hit's lines widened by `context`, bounded by its body.
 fn expanded<'a>(passage: &Passage<'a>, context: usize) -> (usize, usize, &'a [&'a str]) {
     let start = passage.line.saturating_sub(context).max(1);
-    let end = (passage.line + context).min(passage.body.len());
+    let end = passage.line.saturating_add(context).min(passage.body.len());
     (start, end, &passage.body[start - 1..end])
 }
 
@@ -592,5 +592,20 @@ mod tests {
         assert_eq!(score_text(1.5e-7).unwrap(), "1.5e-07");
         assert_eq!(score_text(2.0e13).unwrap(), "2e+13");
         assert_eq!(score_text(f64::NAN), Err(SearchError::NonFiniteScore));
+    }
+
+    #[test]
+    fn expanded_saturates_huge_context() {
+        let concepts = vec![concept("a.md", "Note", "line1\nneedle\nline3")];
+        let request = SearchRequest {
+            context: usize::MAX,
+            detail: Detail::Full,
+            ..SearchRequest::new("needle")
+        };
+        let SearchOutput::Full(report) = search(&concepts, &request).unwrap() else {
+            panic!("expected SearchOutput::Full");
+        };
+        assert_eq!(report.results.len(), 1);
+        assert!(report.results[0].text.contains("line3"));
     }
 }

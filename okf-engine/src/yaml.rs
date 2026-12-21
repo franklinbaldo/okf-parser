@@ -13,8 +13,32 @@ const UNSAFE_VALUE_PREFIXES: &[char] = &[
 ];
 
 enum MappingEntry {
-    ExpectKey,
-    ExpectValue(String),
+    Key,
+    Value(String),
+    MergeValue,
+}
+
+enum KeyKind {
+    Normal,
+    Merge,
+}
+
+enum ScalarTag {
+    Untagged,
+    ExplicitNull,
+    ExplicitOther,
+}
+
+impl ScalarTag {
+    fn classify(tag: Option<&Tag>) -> Self {
+        match tag {
+            None => Self::Untagged,
+            Some(tag) if tag.handle == "tag:yaml.org,2002:" && tag.suffix == "null" => {
+                Self::ExplicitNull
+            }
+            Some(_) => Self::ExplicitOther,
+        }
+    }
 }
 
 enum RootState {
@@ -110,7 +134,8 @@ impl std::error::Error for FrontmatterError {
 enum Container {
     Sequence(Vec<Value>),
     Mapping {
-        values: Map<String, Value>,
+        explicit: Map<String, Value>,
+        merged: Vec<Map<String, Value>>,
         entry: MappingEntry,
     },
 }
@@ -161,6 +186,7 @@ fn insert(
     anchors: &mut HashMap<NonZeroUsize, Value>,
     value: Value,
     anchor: Option<NonZeroUsize>,
+    key_kind: KeyKind,
 ) -> Result<(), LoadFailure> {
     if let Some(id) = anchor {
         anchors.insert(id, value.clone());
@@ -179,49 +205,48 @@ fn insert(
             values.push(value);
             Ok(())
         }
-        Container::Mapping { values, entry } => {
-            match std::mem::replace(entry, MappingEntry::ExpectKey) {
-                MappingEntry::ExpectKey => match value {
-                    Value::String(name) => {
-                        *entry = MappingEntry::ExpectValue(name);
-                        Ok(())
+        Container::Mapping {
+            explicit,
+            merged,
+            entry,
+        } => match std::mem::replace(entry, MappingEntry::Key) {
+            MappingEntry::Key => match (key_kind, value) {
+                (KeyKind::Merge, Value::String(_)) => {
+                    *entry = MappingEntry::MergeValue;
+                    Ok(())
+                }
+                (KeyKind::Normal, Value::String(name)) => {
+                    *entry = MappingEntry::Value(name);
+                    Ok(())
+                }
+                _ => Err(LoadFailure::Structure(StructureError::NonStringKey)),
+            },
+            MappingEntry::MergeValue => {
+                let mappings = match value {
+                    Value::Object(mapping) => vec![mapping],
+                    Value::Array(items) => items
+                        .into_iter()
+                        .map(|item| match item {
+                            Value::Object(mapping) => Ok(mapping),
+                            _ => Err(LoadFailure::Structure(StructureError::MergeItemNotMapping)),
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                    _ => {
+                        return Err(LoadFailure::Structure(StructureError::MergeValueNotMapping));
                     }
-                    _ => Err(LoadFailure::Structure(StructureError::NonStringKey)),
-                },
-                MappingEntry::ExpectValue(name) => {
-                    if name == "<<" {
-                        let merged = match value {
-                            Value::Object(mapping) => vec![mapping],
-                            Value::Array(items) => items
-                                .into_iter()
-                                .map(|item| match item {
-                                    Value::Object(mapping) => Ok(mapping),
-                                    _ => Err(LoadFailure::Structure(
-                                        StructureError::MergeItemNotMapping,
-                                    )),
-                                })
-                                .collect::<Result<Vec<_>, _>>()?,
-                            _ => {
-                                return Err(LoadFailure::Structure(
-                                    StructureError::MergeValueNotMapping,
-                                ));
-                            }
-                        };
-                        for mapping in merged {
-                            for (key, value) in mapping {
-                                values.entry(key).or_insert(value);
-                            }
-                        }
-                        Ok(())
-                    } else if values.contains_key(&name) {
-                        Err(LoadFailure::Structure(StructureError::DuplicateKey(name)))
-                    } else {
-                        values.insert(name, value);
-                        Ok(())
-                    }
+                };
+                merged.extend(mappings);
+                Ok(())
+            }
+            MappingEntry::Value(name) => {
+                if explicit.contains_key(&name) {
+                    Err(LoadFailure::Structure(StructureError::DuplicateKey(name)))
+                } else {
+                    explicit.insert(name, value);
+                    Ok(())
                 }
             }
-        }
+        },
     }
 }
 
@@ -239,14 +264,24 @@ fn finish(
         (
             EndKind::Mapping,
             Container::Mapping {
-                values,
-                entry: MappingEntry::ExpectKey,
+                mut explicit,
+                merged,
+                entry: MappingEntry::Key,
             },
-        ) => Value::Object(values),
+        ) => {
+            // Explicit keys always take precedence over merged keys regardless of
+            // source order; earlier merged mappings win over later ones.
+            for mapping in merged {
+                for (key, value) in mapping {
+                    explicit.entry(key).or_insert(value);
+                }
+            }
+            Value::Object(explicit)
+        }
         (
             EndKind::Mapping,
             Container::Mapping {
-                entry: MappingEntry::ExpectValue(_),
+                entry: MappingEntry::Value(_) | MappingEntry::MergeValue,
                 ..
             },
         ) => return Err(LoadFailure::Structure(StructureError::KeyWithoutValue)),
@@ -255,7 +290,7 @@ fn finish(
             return Err(LoadFailure::Structure(StructureError::UnexpectedEnd));
         }
     };
-    insert(root, stack, anchors, value, anchor)
+    insert(root, stack, anchors, value, anchor, KeyKind::Normal)
 }
 
 fn step(
@@ -279,8 +314,9 @@ fn step(
             note_tag(lossy_tags, tag.as_ref());
             stack.push((
                 Container::Mapping {
-                    values: Map::new(),
-                    entry: MappingEntry::ExpectKey,
+                    explicit: Map::new(),
+                    merged: Vec::new(),
+                    entry: MappingEntry::Key,
                 },
                 NonZeroUsize::new(anchor),
             ));
@@ -289,21 +325,36 @@ fn step(
         Event::MappingEnd => finish(root, stack, anchors, EndKind::Mapping)?,
         Event::Scalar(value, style, anchor, tag) => {
             note_tag(lossy_tags, tag.as_ref());
-            let tagged_null = tag.as_ref().is_some_and(|tag: &Tag| {
-                tag.handle == "tag:yaml.org,2002:" && tag.suffix == "null"
-            });
-            let implicit_null = style == TScalarStyle::Plain
-                && matches!(value.as_str(), "" | "~" | "null" | "Null" | "NULL");
+            let key_kind = if style == TScalarStyle::Plain
+                && value == "<<"
+                && tag
+                    .as_ref()
+                    .is_none_or(|t| t.handle == "tag:yaml.org,2002:" && t.suffix == "merge")
+            {
+                KeyKind::Merge
+            } else {
+                KeyKind::Normal
+            };
+            let is_null = matches!(
+                (ScalarTag::classify(tag.as_ref()), style, value.as_str()),
+                (ScalarTag::ExplicitNull, _, _)
+                    | (
+                        ScalarTag::Untagged,
+                        TScalarStyle::Plain,
+                        "" | "~" | "null" | "Null" | "NULL"
+                    )
+            );
             insert(
                 root,
                 stack,
                 anchors,
-                if tagged_null || implicit_null {
+                if is_null {
                     Value::Null
                 } else {
                     Value::String(value)
                 },
                 NonZeroUsize::new(anchor),
+                key_kind,
             )?;
         }
         Event::Alias(anchor) => {
@@ -311,7 +362,7 @@ fn step(
                 .and_then(|id| anchors.get(&id))
                 .cloned()
                 .ok_or(LoadFailure::Structure(StructureError::UnknownAnchor))?;
-            insert(root, stack, anchors, value, None)?;
+            insert(root, stack, anchors, value, None, KeyKind::Normal)?;
         }
         _ => {}
     }
@@ -345,7 +396,7 @@ fn preferred_rank(key: &str) -> usize {
         .unwrap_or(PREFERRED_KEYS.len())
 }
 
-fn simple_key(key: &str) -> bool {
+pub(crate) fn is_simple_key(key: &str) -> bool {
     let mut bytes = key.bytes();
     let Some(first) = bytes.next() else {
         return false;
@@ -356,11 +407,15 @@ fn simple_key(key: &str) -> bool {
     bytes.all(|value| value.is_ascii_alphanumeric() || matches!(value, b'_' | b'.' | b'-'))
 }
 
-fn simple_scalar(value: &str) -> bool {
+pub(crate) fn is_canonical_plain_scalar(value: &str) -> bool {
     value == value.trim()
+        && !value.ends_with(':')
         && !value.contains('\t')
         && !value.contains('#')
         && !value.contains(": ")
+        && !value
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}'))
         && !value
             .chars()
             .next()
@@ -384,7 +439,7 @@ fn try_parse_canonical_mapping(source: &str) -> Option<Map<String, Value>> {
     let mut previous: Option<&str> = None;
     for line in source.split('\n') {
         let (key, remainder) = line.split_once(':')?;
-        if !simple_key(key) {
+        if !is_simple_key(key) {
             return None;
         }
         if let Some(prior) = previous
@@ -401,7 +456,7 @@ fn try_parse_canonical_mapping(source: &str) -> Option<Map<String, Value>> {
             }
             value
         };
-        if !simple_scalar(value) {
+        if !is_canonical_plain_scalar(value) {
             return None;
         }
         let parsed = if matches!(value, "" | "~" | "null" | "Null" | "NULL") {
@@ -832,5 +887,58 @@ mod tests {
             parse_frontmatter("---\na: 1\n---\nb: 2"),
             Err(FrontmatterError::MultipleDocuments)
         ));
+    }
+
+    #[test]
+    fn merge_keys_allow_explicit_overrides_in_any_order_and_keep_quoted_literal() {
+        let merge_first =
+            "defaults: &d\n  active: true\n  role: base\nitem:\n  <<: *d\n  active: false\n";
+        let override_first =
+            "defaults: &d\n  active: true\n  role: base\nitem:\n  active: false\n  <<: *d\n";
+        let a = parse_mapping(merge_first).unwrap();
+        let b = parse_mapping(override_first).unwrap();
+        assert_eq!(a["item"], json!({"active": "false", "role": "base"}));
+        assert_eq!(a, b);
+
+        let quoted = parse_mapping("\"<<\": literal\n").unwrap();
+        assert_eq!(quoted["<<"], "literal");
+
+        let seq_merge = "a: &a\n  x: 1\nb: &b\n  x: 2\n  y: 3\nout:\n  <<: [*a, *b]\n  y: 9\n";
+        assert_eq!(
+            parse_mapping(seq_merge).unwrap()["out"],
+            json!({"x": "1", "y": "9"})
+        );
+    }
+
+    #[test]
+    fn tagged_plain_scalars_do_not_become_implicit_null() {
+        let parsed = parse_frontmatter(
+            "a: !!str null\nb: !!str ~\nc: ! null\nd: !custom null\ne: !!null \"\"\nf: null\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.mapping["a"], json!("null"));
+        assert_eq!(parsed.mapping["b"], json!("~"));
+        assert_eq!(parsed.mapping["c"], json!("null"));
+        assert_eq!(parsed.mapping["d"], json!("null"));
+        assert_eq!(parsed.mapping["e"], Value::Null);
+        assert_eq!(parsed.mapping["f"], Value::Null);
+    }
+
+    #[test]
+    fn fast_path_rejects_trailing_colon_and_control_characters() {
+        for source in [
+            "type: Note:",
+            "type: a\0b",
+            "type: a\rb",
+            "type: a\u{85}b",
+            "type: a\u{2028}b",
+        ] {
+            assert!(try_parse_canonical_mapping(source).is_none(), "{source:?}");
+            assert_eq!(
+                parse_mapping(source),
+                parse_mapping_yaml(source),
+                "{source:?}"
+            );
+        }
     }
 }

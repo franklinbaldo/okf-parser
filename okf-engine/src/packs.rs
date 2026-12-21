@@ -210,16 +210,25 @@ fn assemble(label: &str, manifest: &str, files: Vec<PackFile>) -> Result<Pack, P
     Ok(Pack { manifest, files })
 }
 
+fn pack_relative_path(path: &Path, root: &Path, label: &str) -> Result<String, PackError> {
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| PackError::File {
+            pack: label.to_owned(),
+            detail: format!("{} is outside pack root", path.display()),
+        })?
+        .to_str()
+        .ok_or_else(|| PackError::File {
+            pack: label.to_owned(),
+            detail: format!("{} is not valid UTF-8", path.display()),
+        })?;
+    Ok(relative.replace('\\', "/"))
+}
+
 fn embedded_files(dir: &Dir<'_>, root: &Path, label: &str) -> Result<Vec<PackFile>, PackError> {
     let mut files = Vec::new();
     for file in dir.files() {
-        let path = file
-            .path()
-            .strip_prefix(root)
-            .ok()
-            .and_then(|path| path.to_str())
-            .map(|path| path.replace('\\', "/"))
-            .unwrap_or_default();
+        let path = pack_relative_path(file.path(), root, label)?;
         let content = file.contents_utf8().ok_or_else(|| PackError::File {
             pack: label.to_owned(),
             detail: format!("{path} is not UTF-8"),
@@ -270,13 +279,16 @@ pub fn from_dir(root: &Path) -> Result<Pack, PackError> {
         .sort_by_file_name()
     {
         let entry = entry.map_err(io::Error::from)?;
-        let relative = entry
-            .path()
-            .strip_prefix(root)
-            .ok()
-            .and_then(|path| path.to_str())
-            .map(|path| path.replace('\\', "/"))
-            .unwrap_or_default();
+        if entry.depth() == 0 {
+            if entry.file_type().is_symlink() {
+                return Err(PackError::File {
+                    pack: label.clone(),
+                    detail: format!("{label} is a symbolic link"),
+                });
+            }
+            continue;
+        }
+        let relative = pack_relative_path(entry.path(), root, &label)?;
         if entry.file_type().is_symlink() {
             return Err(PackError::File {
                 pack: label,
@@ -354,38 +366,15 @@ fn canonical_or_self(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+struct PlannedCreate<'a> {
+    relative: &'a str,
+    content: &'a [u8],
+}
+
 enum PlannedFile<'a> {
     Unchanged(&'a str),
     Collision(&'a str),
-    Create {
-        relative: &'a str,
-        target: PathBuf,
-        content: &'a [u8],
-    },
-}
-
-struct CreatedFiles(Vec<PathBuf>);
-
-impl CreatedFiles {
-    fn new() -> Self {
-        Self(Vec::new())
-    }
-
-    fn push(&mut self, path: PathBuf) {
-        self.0.push(path);
-    }
-
-    fn disarm(mut self) {
-        self.0.clear();
-    }
-}
-
-impl Drop for CreatedFiles {
-    fn drop(&mut self) {
-        for path in self.0.drain(..) {
-            let _ = fs::remove_file(path);
-        }
-    }
+    Create(PlannedCreate<'a>),
 }
 
 enum InstallOutcome {
@@ -394,6 +383,7 @@ enum InstallOutcome {
         unchanged: Vec<String>,
     },
     Blocked {
+        write: bool,
         planned: Vec<String>,
         unchanged: Vec<String>,
         collisions: Vec<String>,
@@ -406,19 +396,22 @@ enum InstallOutcome {
 }
 
 impl InstallOutcome {
-    fn into_report<'a>(self, pack: &'a Pack, destination: &Path, write: bool) -> InstallReport<'a> {
-        let (planned, unchanged, collisions, written) = match self {
-            Self::DryRun { planned, unchanged } => (planned, unchanged, Vec::new(), Vec::new()),
+    fn into_report<'a>(self, pack: &'a Pack, destination: &Path) -> InstallReport<'a> {
+        let (write, planned, unchanged, collisions, written) = match self {
+            Self::DryRun { planned, unchanged } => {
+                (false, planned, unchanged, Vec::new(), Vec::new())
+            }
             Self::Blocked {
+                write,
                 planned,
                 unchanged,
                 collisions,
-            } => (planned, unchanged, collisions, Vec::new()),
+            } => (write, planned, unchanged, collisions, Vec::new()),
             Self::Written {
                 planned,
                 unchanged,
                 written,
-            } => (planned, unchanged, Vec::new(), written),
+            } => (true, planned, unchanged, Vec::new(), written),
         };
         InstallReport {
             pack: pack.summary(),
@@ -447,15 +440,21 @@ pub fn install<'a>(
             path: destination.to_path_buf(),
         });
     }
+    let _lock = if write && destination.is_dir() {
+        Some(crate::write::lock_bundle(destination)?)
+    } else {
+        None
+    };
     let mut plan = Vec::with_capacity(pack.files.len());
     for file in &pack.files {
         let target = safe_target(destination, &file.path)?;
         let entry = match fs::symlink_metadata(&target) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => PlannedFile::Create {
-                relative: &file.path,
-                target,
-                content: file.content.as_bytes(),
-            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                PlannedFile::Create(PlannedCreate {
+                    relative: &file.path,
+                    content: file.content.as_bytes(),
+                })
+            }
             Err(error) => return Err(error.into()),
             Ok(metadata) if !metadata.is_file() => PlannedFile::Collision(&file.path),
             Ok(_) => match fs::read(&target) {
@@ -469,7 +468,6 @@ pub fn install<'a>(
         plan.push(entry);
     }
 
-    let mut planned = Vec::new();
     let mut unchanged = Vec::new();
     let mut collisions = Vec::new();
     let mut to_create = Vec::new();
@@ -477,19 +475,17 @@ pub fn install<'a>(
         match entry {
             PlannedFile::Unchanged(path) => unchanged.push(path.to_owned()),
             PlannedFile::Collision(path) => collisions.push(path.to_owned()),
-            PlannedFile::Create {
-                relative,
-                target,
-                content,
-            } => {
-                planned.push(relative.to_owned());
-                to_create.push((relative, target, content));
-            }
+            PlannedFile::Create(item) => to_create.push(item),
         }
     }
+    let planned: Vec<String> = to_create
+        .iter()
+        .map(|item| item.relative.to_owned())
+        .collect();
 
     let outcome = if !collisions.is_empty() {
         InstallOutcome::Blocked {
+            write,
             planned,
             unchanged,
             collisions,
@@ -497,19 +493,23 @@ pub fn install<'a>(
     } else if !write {
         InstallOutcome::DryRun { planned, unchanged }
     } else {
-        let mut created = CreatedFiles::new();
+        let mut created = crate::write::CreatedTreeGuard::new();
         let mut written = Vec::with_capacity(to_create.len());
-        for (relative, target, content) in to_create {
+        for item in to_create {
+            let target = safe_target(destination, item.relative)?;
             if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
+                created.ensure_dir(parent)?;
             }
-            if create_exclusive(&target, content)? {
-                created.push(target);
-                written.push(relative.to_owned());
+            if create_exclusive(&target, item.content)? {
+                created.record_file(target);
+                written.push(item.relative.to_owned());
             } else {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
-                    format!("{relative} was created while the pack was being installed"),
+                    format!(
+                        "{} was created while the pack was being installed",
+                        item.relative
+                    ),
                 )
                 .into());
             }
@@ -522,7 +522,7 @@ pub fn install<'a>(
         }
     };
 
-    Ok(outcome.into_report(pack, destination, write))
+    Ok(outcome.into_report(pack, destination))
 }
 
 #[cfg(test)]
@@ -679,8 +679,32 @@ mod tests {
         let error = install(&pack, &dest, true).unwrap_err();
         assert!(
             !dest.join("docs/a.md").exists(),
-            "CreatedFiles guard should remove earlier file after error: {error}"
+            "CreatedTreeGuard should remove earlier file after error: {error}"
+        );
+        assert!(
+            !dest.join("docs").exists(),
+            "CreatedTreeGuard should remove empty created directories after error: {error}"
         );
         fs::remove_dir_all(dest).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn from_dir_rejects_non_utf8_paths() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = temp_dir("non-utf8");
+        fs::write(
+            dir.join(MANIFEST),
+            r#"{"name":"bad","version":"1","description":"d","types":[],"files":["specs"]}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("specs")).unwrap();
+        let bad = dir
+            .join("specs")
+            .join(std::ffi::OsStr::from_bytes(b"bad-\xff.md"));
+        fs::write(bad, "---\ntype: Note\n---\n").unwrap();
+        let err = from_dir(&dir).unwrap_err();
+        assert!(matches!(err, PackError::File { .. }), "{err:?}");
+        fs::remove_dir_all(dir).unwrap();
     }
 }

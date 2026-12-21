@@ -9,9 +9,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::specs::{
-    SpecTemplate, SpecTemplateError, missing_type_specs, required_type_spec_fields,
-};
+use crate::specs::{SpecTemplate, SpecTemplateError};
 use crate::{
     BundleData, BundlePath, Diagnostic, LoadError, ReservedFile, Severity, discover_unfiltered,
     load_bundle,
@@ -154,15 +152,24 @@ pub fn check_loaded_with_policy(
     match policy {
         SpecPolicy::Disabled => {}
         SpecPolicy::Advisory(template) | SpecPolicy::Normative(template) => {
-            let normative = matches!(policy, SpecPolicy::Normative(_));
+            let severity = match policy {
+                SpecPolicy::Normative(_) => Severity::Error,
+                SpecPolicy::Advisory(_) => Severity::Warning,
+                SpecPolicy::Disabled => unreachable!(),
+            };
             let bundle_root = Path::new(&data.root);
             let types = data.concepts.iter().map(|c| c.concept_type.as_str());
-            diagnostics.extend(missing_type_specs(bundle_root, types, template, normative));
-            diagnostics.extend(required_type_spec_fields(
+            diagnostics.extend(crate::specs::missing_type_specs_with_severity(
+                bundle_root,
+                types,
+                template,
+                severity,
+            ));
+            diagnostics.extend(crate::specs::required_type_spec_fields_with_severity(
                 bundle_root,
                 &data.concepts,
                 template,
-                normative,
+                severity,
             ));
         }
     }
@@ -200,7 +207,7 @@ pub fn classification(data: &BundleData) -> Result<Classification, LoadError> {
     let typed: BTreeSet<&str> = data
         .concepts
         .iter()
-        .filter(|c| !c.concept_type.is_empty())
+        .filter(|c| c.typed_name().is_some())
         .map(|c| c.path.as_str())
         .collect();
     let active: BTreeSet<&str> = all_concepts

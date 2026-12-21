@@ -9,7 +9,7 @@
 //! `## Required fields` table names the frontmatter each concept must author.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::{fmt, fs, io};
 
 use serde::Serialize;
@@ -129,6 +129,15 @@ pub fn missing_type_specs<'a>(
     template: SpecTemplate<'_>,
     normative: bool,
 ) -> Vec<Diagnostic> {
+    missing_type_specs_with_severity(root, concept_types, template, severity(normative))
+}
+
+pub(crate) fn missing_type_specs_with_severity<'a>(
+    root: &Path,
+    concept_types: impl IntoIterator<Item = &'a str>,
+    template: SpecTemplate<'_>,
+    severity: Severity,
+) -> Vec<Diagnostic> {
     let types: BTreeSet<&str> = concept_types
         .into_iter()
         .filter(|kind| !kind.is_empty())
@@ -148,7 +157,7 @@ pub fn missing_type_specs<'a>(
         };
         diagnostics.push(Diagnostic {
             code: Code::Okf010,
-            severity: severity(normative),
+            severity,
             path,
             message,
         });
@@ -243,29 +252,46 @@ fn push_field(fields: &mut Vec<String>, cell: &str) {
 /// explicit contract OKF producer specs already use.
 pub fn required_fields(spec: &str) -> Vec<String> {
     #[derive(Clone, Copy)]
-    enum TablePhase {
+    enum TablePhase<'a> {
         SeekingHeader,
         SeekingSeparator,
+        PendingFirstCell(&'a str),
         Rows,
         Done,
     }
 
     #[derive(Clone, Copy)]
-    enum Section {
+    enum Section<'a> {
         Outside,
-        InRequired(TablePhase),
+        InRequired(TablePhase<'a>),
+    }
+
+    impl<'a> Section<'a> {
+        fn close_active_table(self, fields: &mut Vec<String>) -> Self {
+            match self {
+                Self::InRequired(TablePhase::PendingFirstCell(cell)) => {
+                    push_field(fields, cell);
+                    Self::InRequired(TablePhase::Done)
+                }
+                Self::InRequired(TablePhase::SeekingSeparator | TablePhase::Rows) => {
+                    Self::InRequired(TablePhase::Done)
+                }
+                other => other,
+            }
+        }
     }
 
     #[derive(Clone, Copy)]
-    enum SpecScan {
-        Normal(Section),
+    enum SpecScan<'a> {
+        Normal(Section<'a>),
         InFence {
             marker: char,
             len: usize,
-            resume: Section,
+            resume: Section<'a>,
         },
     }
 
+    let spec = spec.strip_prefix('\u{feff}').unwrap_or(spec);
     let mut scan = SpecScan::Normal(Section::Outside);
     let mut fields: Vec<String> = Vec::new();
     for line in split_lines(spec) {
@@ -282,31 +308,41 @@ pub fn required_fields(spec: &str) -> Vec<String> {
             }
             SpecScan::Normal(section) => {
                 if let Some((marker, len)) = fence_open(stripped) {
+                    let resume = section.close_active_table(&mut fields);
                     scan = SpecScan::InFence {
                         marker,
                         len,
-                        resume: section,
+                        resume,
                     };
                     continue;
                 }
                 if let Some(heading) = stripped.strip_prefix("## ") {
                     let heading = casefold(heading.trim_matches(is_space));
                     match (section, heading.as_str()) {
-                        (Section::InRequired(_), h) if h != "required fields" => break,
-                        (_, "required fields") => {
+                        (Section::InRequired(_), _) => {
+                            section.close_active_table(&mut fields);
+                            break;
+                        }
+                        (Section::Outside, "required fields") => {
                             scan = SpecScan::Normal(Section::InRequired(TablePhase::SeekingHeader));
                         }
                         _ => {}
                     }
                     continue;
                 }
+                if stripped.starts_with("# ") && matches!(section, Section::InRequired(_)) {
+                    section.close_active_table(&mut fields);
+                    break;
+                }
                 let Section::InRequired(phase) = section else {
                     continue;
                 };
                 if !stripped.starts_with('|') {
-                    if matches!(phase, TablePhase::SeekingSeparator | TablePhase::Rows) {
-                        scan = SpecScan::Normal(Section::InRequired(TablePhase::Done));
+                    let next = section.close_active_table(&mut fields);
+                    if matches!(next, Section::InRequired(TablePhase::Done)) {
+                        break;
                     }
+                    scan = SpecScan::Normal(next);
                     continue;
                 }
                 let first = first_table_cell(stripped);
@@ -317,8 +353,7 @@ pub fn required_fields(spec: &str) -> Vec<String> {
                         } else if is_separator_cell(first) {
                             TablePhase::Rows
                         } else {
-                            push_field(&mut fields, first);
-                            TablePhase::Rows
+                            TablePhase::PendingFirstCell(first)
                         }
                     }
                     TablePhase::SeekingSeparator => {
@@ -331,17 +366,31 @@ pub fn required_fields(spec: &str) -> Vec<String> {
                             TablePhase::Rows
                         }
                     }
+                    TablePhase::PendingFirstCell(pending) => {
+                        if is_separator_cell(first) {
+                            TablePhase::Rows
+                        } else {
+                            push_field(&mut fields, pending);
+                            if !first.is_empty() {
+                                push_field(&mut fields, first);
+                            }
+                            TablePhase::Rows
+                        }
+                    }
                     TablePhase::Rows => {
                         if !first.is_empty() && !is_separator_cell(first) {
                             push_field(&mut fields, first);
                         }
                         TablePhase::Rows
                     }
-                    TablePhase::Done => TablePhase::Done,
+                    TablePhase::Done => break,
                 };
                 scan = SpecScan::Normal(Section::InRequired(next_phase));
             }
         }
+    }
+    if let SpecScan::Normal(Section::InRequired(TablePhase::PendingFirstCell(cell))) = scan {
+        push_field(&mut fields, cell);
     }
     fields
 }
@@ -365,6 +414,15 @@ pub fn required_type_spec_fields(
     concepts: &[ConceptRecord],
     template: SpecTemplate<'_>,
     normative: bool,
+) -> Vec<Diagnostic> {
+    required_type_spec_fields_with_severity(root, concepts, template, severity(normative))
+}
+
+pub(crate) fn required_type_spec_fields_with_severity(
+    root: &Path,
+    concepts: &[ConceptRecord],
+    template: SpecTemplate<'_>,
+    severity: Severity,
 ) -> Vec<Diagnostic> {
     let mut required_by_type: HashMap<&str, Vec<String>> = HashMap::new();
     let mut diagnostics = Vec::new();
@@ -391,7 +449,7 @@ pub fn required_type_spec_fields(
             if missing {
                 diagnostics.push(Diagnostic {
                     code: Code::Okf011,
-                    severity: severity(normative),
+                    severity,
                     path: concept.path.clone(),
                     message: format!(
                         r#"type "{kind}" requires non-empty frontmatter field "{field}""#
@@ -433,30 +491,6 @@ pub enum ScaffoldPlan {
     Blocked(Vec<Collision>),
     /// `(type, bundle-relative path)` for each missing document.
     Ready(Vec<(String, String)>),
-}
-
-struct CreatedGuard(Vec<PathBuf>);
-
-impl CreatedGuard {
-    fn new() -> Self {
-        Self(Vec::new())
-    }
-
-    fn push(&mut self, path: PathBuf) {
-        self.0.push(path);
-    }
-
-    fn disarm(mut self) {
-        self.0.clear();
-    }
-}
-
-impl Drop for CreatedGuard {
-    fn drop(&mut self) {
-        for path in self.0.drain(..) {
-            let _ = fs::remove_file(path);
-        }
-    }
 }
 
 /// Plan a stub for every type in use whose derived document is missing.
@@ -518,15 +552,20 @@ pub fn commit_scaffold(root: &Path, plan: ScaffoldPlan, write: bool) -> io::Resu
             written: false,
         });
     }
+    let _lock = if !to_create.is_empty() && root.is_dir() {
+        Some(crate::write::lock_bundle(root)?)
+    } else {
+        None
+    };
     let mut created = Vec::with_capacity(to_create.len());
-    let mut guard = CreatedGuard::new();
+    let mut guard = crate::write::CreatedTreeGuard::new();
     for (kind, relative) in to_create {
         let destination = root.join(&relative);
         if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent)?;
+            guard.ensure_dir(parent)?;
         }
         if create_exclusive(&destination, stub(&kind).as_bytes())? {
-            guard.push(destination);
+            guard.record_file(destination);
             created.push(relative);
         }
     }
@@ -727,6 +766,38 @@ Trailing paragraph ending first table.
         assert_eq!(scaffold.collisions.len(), 1);
         assert!(scaffold.created.is_empty());
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn required_fields_closes_table_on_fence_h1_handles_bom_and_non_field_headers() {
+        let after_fence = "\u{feff}## Required fields\n\n| Field | Desc |\n|---|---|\n| `owner` | who |\n```\ncode\n```\n\n| `later` | nope |\n|---|---|\n";
+        assert_eq!(required_fields(after_fence), ["owner"]);
+
+        let h1_stop =
+            "## Required fields\n\n# Appendix\n\n| Field | Desc |\n|---|---|\n| `nope` | x |\n";
+        assert!(required_fields(h1_stop).is_empty());
+
+        let renamed_header =
+            "## Required fields\n\n| Name | Desc |\n|---|---|\n| `owner` | who |\n";
+        assert_eq!(required_fields(renamed_header), ["owner"]);
+
+        let headerless = "## Required fields\n\n| `only` | desc |\n";
+        assert_eq!(required_fields(headerless), ["only"]);
+
+        let dup_section = "## Required fields\n\n| Field | Desc |\n|---|---|\n| `a` | x |\n\n## Required fields\n\n| Field | Desc |\n|---|---|\n| `b` | y |\n";
+        assert_eq!(required_fields(dup_section), ["a"]);
+    }
+
+    #[test]
+    fn commit_scaffold_rolls_back_created_directories() {
+        let root = temp_root("dir-rollback");
+        let plan = ScaffoldPlan::Ready(vec![
+            ("First".into(), "nested/dir/first.md".into()),
+            ("Second".into(), "nested/dir/first.md/sub/second.md".into()),
+        ]);
+        let _ = commit_scaffold(&root, plan, true).unwrap_err();
+        assert!(!root.join("nested").exists());
         fs::remove_dir_all(root).unwrap();
     }
 }

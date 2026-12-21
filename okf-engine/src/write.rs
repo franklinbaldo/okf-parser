@@ -167,12 +167,64 @@ impl DocumentBody {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FrontmatterBlock {
+    Empty,
+    /// Normalized YAML text *between* `---\n` and `\n---\n` (never including
+    /// the closing delimiter's separator newline).
+    Content(String),
+}
+
+impl FrontmatterBlock {
+    fn from_split(frontmatter: &str) -> Self {
+        if frontmatter.is_empty() {
+            Self::Empty
+        } else {
+            Self::Content(frontmatter.to_owned())
+        }
+    }
+
+    fn from_edited(frontmatter: String) -> Self {
+        let normalized = if frontmatter.as_bytes().contains(&b'\r') {
+            normalized_newlines(&frontmatter).into_owned()
+        } else {
+            frontmatter
+        };
+        if normalized.is_empty() {
+            return Self::Empty;
+        }
+        if let Some(stripped) = normalized.strip_suffix('\n') {
+            let stripped_meaning = crate::yaml::parse_frontmatter(stripped)
+                .ok()
+                .map(|parsed| parsed.mapping);
+            let full_meaning = crate::yaml::parse_frontmatter(&normalized)
+                .ok()
+                .map(|parsed| parsed.mapping);
+            if stripped_meaning.is_some() && stripped_meaning == full_meaning {
+                return if stripped.is_empty() {
+                    Self::Empty
+                } else {
+                    Self::Content(stripped.to_owned())
+                };
+            }
+        }
+        Self::Content(normalized)
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Empty => "",
+            Self::Content(text) => text.as_str(),
+        }
+    }
+}
+
 /// A document's bytes split so it can be rebuilt with its physical style.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RawDocument {
     bom: bool,
     line_ending: LineEnding,
-    frontmatter: String,
+    frontmatter: FrontmatterBlock,
     body: DocumentBody,
 }
 
@@ -203,7 +255,7 @@ impl RawDocument {
             // The opening delimiter's line ending is the frontmatter's style;
             // a `\r\n` that occurs only in the body says nothing about it.
             line_ending,
-            frontmatter: frontmatter.to_owned(),
+            frontmatter: FrontmatterBlock::from_split(frontmatter),
             body: DocumentBody::Unmodified {
                 normalized: body.to_owned(),
                 raw: raw_tail(text, body.len()).to_owned(),
@@ -213,11 +265,10 @@ impl RawDocument {
 
     /// The exact bytes a write commits, keeping the BOM and line endings.
     pub fn render(&self) -> Vec<u8> {
-        let mut head = format!("---\n{}", self.frontmatter);
-        if !head.ends_with('\n') {
-            head.push('\n');
-        }
-        head.push_str("---\n");
+        let mut head = match &self.frontmatter {
+            FrontmatterBlock::Empty => String::from("---\n---\n"),
+            FrontmatterBlock::Content(content) => format!("---\n{content}\n---\n"),
+        };
         let text = match &self.body {
             DocumentBody::Unmodified { raw, .. } => {
                 let mut out = self.line_ending.apply(head);
@@ -247,20 +298,15 @@ impl RawDocument {
     }
 
     pub fn with_frontmatter(&self, frontmatter: String) -> Self {
-        let frontmatter = if frontmatter.as_bytes().contains(&b'\r') {
-            normalized_newlines(&frontmatter).into_owned()
-        } else {
-            frontmatter
-        };
         Self {
-            frontmatter,
+            frontmatter: FrontmatterBlock::from_edited(frontmatter),
             ..self.clone()
         }
     }
 
     /// The frontmatter text between the delimiters, newlines normalized.
     pub fn frontmatter(&self) -> &str {
-        &self.frontmatter
+        self.frontmatter.as_str()
     }
 
     /// The body after the closing delimiter, newlines normalized.
@@ -465,15 +511,17 @@ fn stage_sibling(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
 
 /// A staged sibling file that unlinks itself on drop unless disarmed by a
 /// successful rename.
-struct StagedFile(PathBuf);
+struct StagedFile(Option<PathBuf>);
 
 impl StagedFile {
     fn stage(target: &Path, bytes: &[u8]) -> io::Result<Self> {
-        stage_sibling(target, bytes).map(Self)
+        stage_sibling(target, bytes).map(|path| Self(Some(path)))
     }
 
     fn path(&self) -> &Path {
-        &self.0
+        self.0
+            .as_deref()
+            .expect("StagedFile is present until committed or dropped")
     }
 
     fn commit(
@@ -481,16 +529,79 @@ impl StagedFile {
         target: &Path,
         rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
     ) -> io::Result<()> {
-        rename(&self.0, target)?;
-        self.0 = PathBuf::new();
+        let path = self
+            .0
+            .as_deref()
+            .expect("StagedFile is present until committed");
+        rename(path, target)?;
+        self.0 = None;
         Ok(())
     }
 }
 
 impl Drop for StagedFile {
     fn drop(&mut self) {
-        if !self.0.as_os_str().is_empty() {
-            let _ = fs::remove_file(&self.0);
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Tracks newly created files and parent directories so mid-loop errors roll
+/// back both files and empty directories created by the transaction.
+pub(crate) struct CreatedTreeGuard {
+    files: Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
+}
+
+impl CreatedTreeGuard {
+    pub(crate) fn new() -> Self {
+        Self {
+            files: Vec::new(),
+            dirs: Vec::new(),
+        }
+    }
+
+    pub(crate) fn ensure_dir(&mut self, dir: &Path) -> io::Result<()> {
+        if dir.as_os_str().is_empty() || dir.is_dir() {
+            return Ok(());
+        }
+        let mut missing = Vec::new();
+        let mut cursor = dir;
+        while !cursor.as_os_str().is_empty() && !cursor.exists() {
+            missing.push(cursor.to_path_buf());
+            let Some(parent) = cursor.parent() else {
+                break;
+            };
+            cursor = parent;
+        }
+        for current in missing.into_iter().rev() {
+            match fs::create_dir(&current) {
+                Ok(()) => self.dirs.push(current),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists && current.is_dir() => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_file(&mut self, path: PathBuf) {
+        self.files.push(path);
+    }
+
+    pub(crate) fn disarm(mut self) {
+        self.files.clear();
+        self.dirs.clear();
+    }
+}
+
+impl Drop for CreatedTreeGuard {
+    fn drop(&mut self) {
+        for path in self.files.drain(..).rev() {
+            let _ = fs::remove_file(path);
+        }
+        for dir in self.dirs.drain(..).rev() {
+            let _ = fs::remove_dir(dir);
         }
     }
 }
@@ -670,29 +781,54 @@ impl Drop for StagingDir {
     }
 }
 
+enum TreeBuild {
+    Built,
+    ChangedDuringStage(Vec<String>),
+}
+
 /// Mirror the visible bundle into `staging`, substituting candidate documents.
 fn build_candidate_tree(
     root: &Path,
     staging: &Path,
     candidates: &BTreeMap<String, Candidate>,
     exclude: &[String],
-) -> Result<(), WriteError> {
+) -> Result<TreeBuild, WriteError> {
     let rules = exclusion_rules(root, exclude)?;
+    let mut seen_candidates = BTreeSet::new();
+    let mut changed = BTreeSet::new();
     for (source, relative) in visible_files(root, &rules)? {
         let destination = staging.join(&relative);
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)?;
         }
         match candidates.get(&relative) {
-            Some(candidate) => atomic_write(&destination, &candidate.raw.render())?,
+            Some(candidate) => {
+                seen_candidates.insert(relative);
+                atomic_write(&destination, &candidate.raw.render())?;
+            }
             None => {
                 if fs::hard_link(&source, &destination).is_err() {
-                    fs::copy(&source, &destination)?;
+                    match fs::copy(&source, &destination) {
+                        Ok(_) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                            changed.insert(relative);
+                        }
+                        Err(error) => return Err(WriteError::Io(error)),
+                    }
                 }
             }
         }
     }
-    Ok(())
+    for key in candidates.keys() {
+        if !seen_candidates.contains(key) {
+            changed.insert(key.clone());
+        }
+    }
+    if changed.is_empty() {
+        Ok(TreeBuild::Built)
+    } else {
+        Ok(TreeBuild::ChangedDuringStage(changed.into_iter().collect()))
+    }
 }
 
 pub type DiagnosticKey = (Code, String, String);
@@ -740,11 +876,18 @@ pub enum WriteOutcome {
     Conflict(Vec<String>),
 }
 
+/// Outcome of locking and committing an already-validated write transaction.
+#[derive(Debug, PartialEq, Eq)]
+enum CommitOutcome {
+    Written,
+    Conflict(Vec<String>),
+}
+
 /// Take the bundle's exclusive write lock; it is released when the file drops.
 ///
 /// The lock file is created once and never removed, so every writer locks the
 /// same inode.
-fn lock_bundle(root: &Path) -> io::Result<fs::File> {
+pub(crate) fn lock_bundle(root: &Path) -> io::Result<fs::File> {
     let lock = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -773,9 +916,15 @@ fn detect_conflicts(
         }
     }
     for (relative, candidate) in candidates {
-        let live = fs::read(&candidate.live_path).map(|bytes| sha256_hex(&bytes));
-        if live.ok().as_deref() != Some(candidate.expected_hash.as_str()) {
-            conflicts.insert(relative.clone());
+        match fs::read(&candidate.live_path) {
+            Ok(bytes) if sha256_hex(&bytes) == candidate.expected_hash => {}
+            Ok(_) => {
+                conflicts.insert(relative.clone());
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                conflicts.insert(relative.clone());
+            }
+            Err(error) => return Err(WriteError::Io(error)),
         }
     }
     Ok(conflicts.into_iter().collect())
@@ -829,7 +978,14 @@ impl<'a> WriteTransaction<'a> {
         let staging = StagingDir::new("okf-write-")?;
         let candidate_root = staging.0.join("bundle");
         fs::create_dir(&candidate_root)?;
-        build_candidate_tree(self.root, &candidate_root, self.candidates, self.exclude)?;
+        if let TreeBuild::ChangedDuringStage(paths) =
+            build_candidate_tree(self.root, &candidate_root, self.candidates, self.exclude)?
+        {
+            return Ok(StageResult::Conflict {
+                paths,
+                staged_bundle: None,
+            });
+        }
         let staged_bundle = load_bundle(&candidate_root, self.exclude, READ_CONCURRENCY)
             .map_err(WriteError::Load)?;
         drop(staging);
@@ -871,7 +1027,7 @@ impl ValidatedWrite<'_> {
         &self.staged_bundle
     }
 
-    fn lock_and_commit(self) -> Result<WriteOutcome, WriteError> {
+    fn lock_and_commit(self) -> Result<CommitOutcome, WriteError> {
         let _lock = lock_bundle(self.tx.root)?;
         let conflicts = detect_conflicts(
             self.tx.root,
@@ -880,7 +1036,7 @@ impl ValidatedWrite<'_> {
             self.tx.candidates,
         )?;
         if !conflicts.is_empty() {
-            return Ok(WriteOutcome::Conflict(conflicts));
+            return Ok(CommitOutcome::Conflict(conflicts));
         }
 
         let replacements: Vec<(PathBuf, Vec<u8>)> = self
@@ -890,7 +1046,7 @@ impl ValidatedWrite<'_> {
             .map(|candidate| (candidate.live_path.clone(), candidate.raw.render()))
             .collect();
         commit_all(&replacements, |from, to| fs::rename(from, to))?;
-        Ok(WriteOutcome::Written)
+        Ok(CommitOutcome::Written)
     }
 }
 
@@ -910,7 +1066,10 @@ pub fn stage_validate_write(
         baseline_manifest,
     );
     match tx.stage_and_validate()? {
-        StageResult::Validated(validated) => validated.lock_and_commit(),
+        StageResult::Validated(validated) => match validated.lock_and_commit()? {
+            CommitOutcome::Written => Ok(WriteOutcome::Written),
+            CommitOutcome::Conflict(paths) => Ok(WriteOutcome::Conflict(paths)),
+        },
         StageResult::Invalid { items, .. } => Ok(WriteOutcome::Invalid(items)),
         StageResult::Conflict { paths, .. } => Ok(WriteOutcome::Conflict(paths)),
     }
@@ -1076,12 +1235,16 @@ pub fn edit_concept(request: &EditRequest) -> Result<EditReport, WriteError> {
                 }
             };
             if !request.write {
+                let conflicts =
+                    detect_conflicts(&root, &request.exclude, &snapshot.manifest, &candidates)?;
+                if !conflicts.is_empty() {
+                    return Ok(report(live, EditOutcome::Conflict(conflicts)));
+                }
                 return Ok(report(candidate, EditOutcome::Previewed));
             }
             let outcome = match validated.lock_and_commit()? {
-                WriteOutcome::Written => EditOutcome::Written,
-                WriteOutcome::Invalid(items) => EditOutcome::Invalid(items),
-                WriteOutcome::Conflict(paths) => EditOutcome::Conflict(paths),
+                CommitOutcome::Written => EditOutcome::Written,
+                CommitOutcome::Conflict(paths) => EditOutcome::Conflict(paths),
             };
             Ok(report(candidate, outcome))
         }
@@ -1220,6 +1383,55 @@ pub struct ApplyReport {
     pub preview_token: Option<String>,
 }
 
+enum PathEditState {
+    Candidate(Candidate),
+    Lossy,
+}
+
+enum FingerprintedOutcome {
+    Unchanged,
+    TokenMismatch(Vec<String>),
+    Previewed(Vec<String>),
+    Written(Vec<String>),
+    Invalid(Vec<ValidationItem>),
+    Conflict(Vec<String>),
+}
+
+enum ApplyPlanResult {
+    Replanned,
+    Lossy(Vec<String>),
+    Fingerprinted {
+        token: String,
+        outcome: FingerprintedOutcome,
+    },
+}
+
+impl From<ApplyPlanResult> for ApplyReport {
+    fn from(result: ApplyPlanResult) -> Self {
+        match result {
+            ApplyPlanResult::Replanned => Self {
+                outcome: ApplyOutcome::Replanned,
+                preview_token: None,
+            },
+            ApplyPlanResult::Lossy(paths) => Self {
+                outcome: ApplyOutcome::Lossy(paths),
+                preview_token: None,
+            },
+            ApplyPlanResult::Fingerprinted { token, outcome } => Self {
+                outcome: match outcome {
+                    FingerprintedOutcome::Unchanged => ApplyOutcome::Unchanged,
+                    FingerprintedOutcome::TokenMismatch(p) => ApplyOutcome::TokenMismatch(p),
+                    FingerprintedOutcome::Previewed(p) => ApplyOutcome::Previewed(p),
+                    FingerprintedOutcome::Written(p) => ApplyOutcome::Written(p),
+                    FingerprintedOutcome::Invalid(items) => ApplyOutcome::Invalid(items),
+                    FingerprintedOutcome::Conflict(p) => ApplyOutcome::Conflict(p),
+                },
+                preview_token: Some(token),
+            },
+        }
+    }
+}
+
 const PREVIEW_PREFIX: &str = "okf-apply-preview-v2-sha256:";
 
 fn preview_token(
@@ -1255,50 +1467,45 @@ pub fn apply_commit(request: &ApplyRequest) -> Result<ApplyReport, WriteError> {
     let snapshot = snapshot_bundle(&root, &request.exclude)?;
     let digest = snapshot_digest(&snapshot);
     if digest != request.snapshot_digest {
-        return Ok(ApplyReport {
-            outcome: ApplyOutcome::Replanned,
-            preview_token: None,
-        });
+        return Ok(ApplyPlanResult::Replanned.into());
     }
     let by_path: BTreeMap<&str, &ConceptSnapshot> = snapshot
         .concepts
         .iter()
         .map(|concept| (concept.relative.as_str(), concept))
         .collect();
-    let mut candidates: BTreeMap<String, Candidate> = BTreeMap::new();
-    let mut lossy = BTreeSet::new();
+    let mut edits: BTreeMap<String, PathEditState> = BTreeMap::new();
     for change in &request.changes {
         let concept = by_path
             .get(change.path.as_str())
             .ok_or_else(|| WriteError::UnknownConcept(change.path.clone()))?;
-        if lossy.contains(&concept.relative) {
-            continue;
-        }
-        let base_raw = candidates
-            .get(&concept.relative)
-            .map_or(&concept.raw, |existing| &existing.raw);
-        match edit_frontmatter(base_raw.frontmatter(), &change.fields) {
-            Ok(frontmatter) => {
-                candidates.insert(
-                    concept.relative.clone(),
-                    Candidate {
-                        raw: base_raw.with_frontmatter(frontmatter),
-                        live_path: concept.path.clone(),
-                        expected_hash: concept.content_hash.clone(),
-                    },
-                );
+        let base_raw = match edits.get(&concept.relative) {
+            Some(PathEditState::Lossy) => continue,
+            Some(PathEditState::Candidate(existing)) => &existing.raw,
+            None => &concept.raw,
+        };
+        let next = match edit_frontmatter(base_raw.frontmatter(), &change.fields) {
+            Ok(frontmatter) => PathEditState::Candidate(Candidate {
+                raw: base_raw.with_frontmatter(frontmatter),
+                live_path: concept.path.clone(),
+                expected_hash: concept.content_hash.clone(),
+            }),
+            Err(_) => PathEditState::Lossy,
+        };
+        edits.insert(concept.relative.clone(), next);
+    }
+    let mut candidates = BTreeMap::new();
+    let mut lossy = Vec::new();
+    for (path, state) in edits {
+        match state {
+            PathEditState::Candidate(candidate) => {
+                candidates.insert(path, candidate);
             }
-            Err(_) => {
-                candidates.remove(&concept.relative);
-                lossy.insert(concept.relative.clone());
-            }
+            PathEditState::Lossy => lossy.push(path),
         }
     }
     if !lossy.is_empty() {
-        return Ok(ApplyReport {
-            outcome: ApplyOutcome::Lossy(lossy.into_iter().collect()),
-            preview_token: None,
-        });
+        return Ok(ApplyPlanResult::Lossy(lossy).into());
     }
     let token = preview_token(request, &digest, &candidates);
     let changed: Vec<String> = candidates.keys().cloned().collect();
@@ -1307,11 +1514,11 @@ pub fn apply_commit(request: &ApplyRequest) -> Result<ApplyReport, WriteError> {
         .as_deref()
         .is_none_or(|expected| expected == token);
     let outcome = if !reviewed {
-        ApplyOutcome::TokenMismatch(changed)
+        FingerprintedOutcome::TokenMismatch(changed)
     } else if changed.is_empty() {
-        ApplyOutcome::Unchanged
+        FingerprintedOutcome::Unchanged
     } else if !request.write {
-        ApplyOutcome::Previewed(changed)
+        FingerprintedOutcome::Previewed(changed)
     } else {
         let baseline = error_keys(&root, &request.exclude)?;
         match stage_validate_write(
@@ -1321,15 +1528,12 @@ pub fn apply_commit(request: &ApplyRequest) -> Result<ApplyReport, WriteError> {
             &baseline,
             &snapshot.manifest,
         )? {
-            WriteOutcome::Written => ApplyOutcome::Written(changed),
-            WriteOutcome::Invalid(items) => ApplyOutcome::Invalid(items),
-            WriteOutcome::Conflict(paths) => ApplyOutcome::Conflict(paths),
+            WriteOutcome::Written => FingerprintedOutcome::Written(changed),
+            WriteOutcome::Invalid(items) => FingerprintedOutcome::Invalid(items),
+            WriteOutcome::Conflict(paths) => FingerprintedOutcome::Conflict(paths),
         }
     };
-    Ok(ApplyReport {
-        outcome,
-        preview_token: Some(token),
-    })
+    Ok(ApplyPlanResult::Fingerprinted { token, outcome }.into())
 }
 
 #[cfg(test)]
@@ -1897,7 +2101,7 @@ mod tests {
                 .parsed,
             crate::parsed_digest("---\ntype: Note\n---\n# Staged\n").unwrap()
         );
-        assert_eq!(validated.lock_and_commit().unwrap(), WriteOutcome::Written);
+        assert_eq!(validated.lock_and_commit().unwrap(), CommitOutcome::Written);
 
         let current_digest = digest(&dir.0, "a");
         let report = edit_concept(&request(&dir.0, "# Final\n", current_digest, true)).unwrap();
@@ -1933,5 +2137,48 @@ mod tests {
             fs::read_to_string(dir.0.join("a.md")).unwrap(),
             "---\r\ntype: Note # kept\r\nstatus: final\r\nreviewed: 'yes'\r\n---\r\n# A\r\n"
         );
+    }
+
+    #[test]
+    fn keep_chomped_block_scalar_survives_body_and_frontmatter_edits() {
+        let source = b"---\ntype: Note\ndesc: |+\n  hello\n\n\n---\n# A\n";
+        let raw = RawDocument::parse(source).unwrap();
+        let edited_body = raw.with_body("# B\n".into()).render();
+        let text = String::from_utf8(edited_body).unwrap();
+        let parsed = crate::engine::parse_text(&text, false).unwrap();
+        assert_eq!(parsed.frontmatter.unwrap()["desc"], "hello\n\n");
+        assert_eq!(parsed.body, "# B\n");
+
+        let dir = bundle(&[("a.md", std::str::from_utf8(source).unwrap())]);
+        let planned = planning_snapshot(&dir.0, &[]).unwrap();
+        let mut req = apply_request(&dir.0, planned.digest, true);
+        req.changes = vec![ConceptChanges {
+            path: "a.md".into(),
+            fields: vec![("status".into(), Some(Value::String("final".into())))],
+        }];
+        let report = apply_commit(&req).unwrap();
+        assert_eq!(report.outcome, ApplyOutcome::Written(vec!["a.md".into()]));
+        let after = fs::read_to_string(dir.0.join("a.md")).unwrap();
+        let reparsed = crate::engine::parse_text(&after, false).unwrap();
+        assert_eq!(reparsed.frontmatter.unwrap()["desc"], "hello\n\n");
+    }
+
+    #[test]
+    fn build_candidate_tree_reports_deleted_candidate_as_conflict() {
+        let dir = bundle(&[("a.md", "---\ntype: Note\n---\n# A\n")]);
+        let snapshot = snapshot_bundle(&dir.0, &[]).unwrap();
+        let concept = &snapshot.concepts[0];
+        let candidates = BTreeMap::from([(
+            concept.relative.clone(),
+            Candidate {
+                raw: concept.raw.with_body("# B\n".into()),
+                live_path: concept.path.clone(),
+                expected_hash: concept.content_hash.clone(),
+            },
+        )]);
+        fs::remove_file(dir.0.join("a.md")).unwrap();
+        let staging = StagingDir::new("okf-missing-cand-").unwrap();
+        let result = build_candidate_tree(&dir.0, &staging.0, &candidates, &[]).unwrap();
+        assert!(matches!(result, TreeBuild::ChangedDuringStage(paths) if paths == ["a.md"]));
     }
 }

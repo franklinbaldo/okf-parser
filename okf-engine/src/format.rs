@@ -87,7 +87,8 @@ impl FormatReport {
 #[derive(Debug)]
 pub enum FormatTreeError {
     Load(LoadError),
-    /// Writing failed; every file already replaced was restored.
+    /// Writing failed; reports whether previously replaced files were restored
+    /// or lists any paths that could not be restored.
     Write(io::Error),
 }
 
@@ -126,7 +127,7 @@ pub fn format_tree(
     let paths = discover(&root, exclude).map_err(FormatTreeError::Load)?;
     let mut changed_paths = Vec::new();
     let mut skipped = Vec::new();
-    let mut replacements: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    let mut replacements: Vec<(PathBuf, String, Vec<u8>, Vec<u8>)> = Vec::new();
     for path in &paths {
         let relative = path
             .strip_prefix(&root)
@@ -152,8 +153,13 @@ pub fn format_tree(
         };
         match format_markdown(&text) {
             Ok(formatted) if formatted != text => {
-                changed_paths.push(relative);
-                replacements.push((path.clone(), formatted.into_bytes()));
+                changed_paths.push(relative.clone());
+                replacements.push((
+                    path.clone(),
+                    relative,
+                    text.into_bytes(),
+                    formatted.into_bytes(),
+                ));
             }
             Ok(_) => {}
             Err(error) => skipped.push(Skipped {
@@ -163,7 +169,20 @@ pub fn format_tree(
         }
     }
     if write && !replacements.is_empty() {
-        crate::write::commit_all(&replacements, |from, to| fs::rename(from, to))
+        let _lock = crate::write::lock_bundle(&root).map_err(FormatTreeError::Write)?;
+        for (path, relative, original, _) in &replacements {
+            let current = fs::read(path).map_err(FormatTreeError::Write)?;
+            if current != *original {
+                return Err(FormatTreeError::Write(io::Error::other(format!(
+                    "{relative} changed while formatting"
+                ))));
+            }
+        }
+        let pending: Vec<(PathBuf, Vec<u8>)> = replacements
+            .into_iter()
+            .map(|(path, _, _, formatted)| (path, formatted))
+            .collect();
+        crate::write::commit_all(&pending, |from, to| fs::rename(from, to))
             .map_err(|error| FormatTreeError::Write(error.into()))?;
     }
     Ok(FormatReport {
@@ -179,7 +198,7 @@ pub fn format_markdown(text: &str) -> Result<String, FormatError> {
     let text = normalized_newlines(text);
     let (frontmatter, body) = match split_source(&text) {
         FrontmatterSplit::Present { frontmatter, body } => (Some(frontmatter), body),
-        FrontmatterSplit::Absent | FrontmatterSplit::Unclosed => (None, text.as_ref()),
+        FrontmatterSplit::Absent { body } | FrontmatterSplit::Unclosed { body } => (None, body),
     };
     let body = format_body(body)?;
     let Some(block) = frontmatter else {
@@ -295,14 +314,19 @@ enum TableState {
     },
 }
 
+enum Container {
+    BlockQuote(ContainerFrame),
+    List(ListState),
+    Item(ContainerFrame),
+}
+
 /// Walks the parsed document and records the rewrites of one tier.
 struct Collector<'a> {
     source: &'a str,
     tier: Tier,
     edits: Vec<Edit>,
-    lists: Vec<ListState>,
     root: ContainerFrame,
-    nested: Vec<ContainerFrame>,
+    containers: Vec<Container>,
     top_level: TopLevelSpacing,
     table: TableState,
 }
@@ -312,9 +336,8 @@ fn edits(source: &str, tier: Tier) -> Vec<Edit> {
         source,
         tier,
         edits: Vec::new(),
-        lists: Vec::new(),
         root: ContainerFrame::default(),
-        nested: Vec::new(),
+        containers: Vec::new(),
         top_level: TopLevelSpacing::BeforeFirstBlock,
         table: TableState::Outside,
     };
@@ -327,7 +350,7 @@ fn edits(source: &str, tier: Tier) -> Vec<Edit> {
                 match tag {
                     Tag::List(start) => collector.list_start(start),
                     Tag::Item => collector.item_start(&range),
-                    Tag::BlockQuote(_) => collector.enter(),
+                    Tag::BlockQuote(_) => collector.enter_blockquote(),
                     Tag::Emphasis => collector.emphasis(&range, 1),
                     Tag::Strong => collector.emphasis(&range, 2),
                     Tag::Heading { level, .. } => collector.heading(&range, level as usize),
@@ -339,7 +362,8 @@ fn edits(source: &str, tier: Tier) -> Vec<Edit> {
             Event::End(end) => {
                 match end {
                     TagEnd::List(_) => collector.list_end(),
-                    TagEnd::Item | TagEnd::BlockQuote(_) => collector.leave(),
+                    TagEnd::Item => collector.leave_item(),
+                    TagEnd::BlockQuote(_) => collector.leave_blockquote(),
                     TagEnd::TableHead => collector.table_row_end(&range, true),
                     TagEnd::TableRow => collector.table_row_end(&range, false),
                     TagEnd::Table => collector.table_end(),
@@ -401,6 +425,29 @@ fn line_end(source: &str, at: usize) -> usize {
         .map_or(source.len(), |newline| at + newline)
 }
 
+enum ContinuationLine {
+    Outside,
+    Inside { indent_at: usize, spaces: usize },
+}
+
+fn classify_continuation(line: &str, cursor: usize, column: usize) -> ContinuationLine {
+    if line.trim().is_empty() || line.len() <= column {
+        return ContinuationLine::Outside;
+    }
+    let Some(prefix) = line.as_bytes().get(..column) else {
+        return ContinuationLine::Outside;
+    };
+    if !prefix.iter().all(|&b| b == b' ' || b == b'>') {
+        return ContinuationLine::Outside;
+    }
+    // Every prefix byte is ASCII (' ' or '>'), so `column` is a UTF-8 boundary.
+    let indent = &line[column..];
+    ContinuationLine::Inside {
+        indent_at: cursor + column,
+        spaces: indent.len() - indent.trim_start_matches(' ').len(),
+    }
+}
+
 impl Collector<'_> {
     fn push(&mut self, range: Range<usize>, text: impl Into<String>) {
         self.edits.push(Edit {
@@ -410,23 +457,46 @@ impl Collector<'_> {
     }
 
     fn is_top_level(&self) -> bool {
-        self.nested.is_empty()
+        self.containers.is_empty()
     }
 
     fn current_frame(&self) -> &ContainerFrame {
-        self.nested.last().unwrap_or(&self.root)
+        self.containers
+            .iter()
+            .rev()
+            .find_map(|container| match container {
+                Container::BlockQuote(frame) | Container::Item(frame) => Some(frame),
+                Container::List(_) => None,
+            })
+            .unwrap_or(&self.root)
     }
 
     fn current_frame_mut(&mut self) -> &mut ContainerFrame {
-        self.nested.last_mut().unwrap_or(&mut self.root)
+        self.containers
+            .iter_mut()
+            .rev()
+            .find_map(|container| match container {
+                Container::BlockQuote(frame) | Container::Item(frame) => Some(frame),
+                Container::List(_) => None,
+            })
+            .unwrap_or(&mut self.root)
     }
 
-    fn enter(&mut self) {
-        self.nested.push(ContainerFrame::default());
+    fn enter_blockquote(&mut self) {
+        self.containers
+            .push(Container::BlockQuote(ContainerFrame::default()));
     }
 
-    fn leave(&mut self) {
-        self.nested.pop();
+    fn leave_blockquote(&mut self) {
+        if matches!(self.containers.last(), Some(Container::BlockQuote(_))) {
+            self.containers.pop();
+        }
+    }
+
+    fn leave_item(&mut self) {
+        if matches!(self.containers.last(), Some(Container::Item(_))) {
+            self.containers.pop();
+        }
     }
 
     fn separate_top_level_block(&mut self, range: &Range<usize>) {
@@ -481,17 +551,19 @@ impl Collector<'_> {
                 items: 0,
             },
         };
-        self.lists.push(state);
+        self.containers.push(Container::List(state));
     }
 
     fn list_end(&mut self) {
-        if let Some(list) = self.lists.pop() {
+        if matches!(self.containers.last(), Some(Container::List(_)))
+            && let Some(Container::List(list)) = self.containers.pop()
+        {
             self.current_frame_mut().previous_list = Some(list.marker());
         }
     }
 
     fn item_start(&mut self, range: &Range<usize>) {
-        if let Some(list) = self.lists.last_mut() {
+        if let Some(Container::List(list)) = self.containers.last_mut() {
             let source = self.source;
             let item = token_start(source, range.start)..range.end;
             let (old_marker_end, new) = match list {
@@ -517,7 +589,8 @@ impl Collector<'_> {
             };
             self.remark(&item, old_marker_end, &new);
         }
-        self.enter();
+        self.containers
+            .push(Container::Item(ContainerFrame::default()));
     }
 
     /// Rewrite an item's marker as `new` followed by one space, and move the
@@ -549,14 +622,10 @@ impl Collector<'_> {
         while cursor < range.end {
             let end = line_end(source, cursor);
             let line = &source[cursor..end];
-            let in_container =
-                line.len() > column && line[..column].chars().all(|c| c == ' ' || c == '>');
-            if !line.trim().is_empty() && in_container {
-                let indent = &line[column..];
-                lines.push((
-                    cursor + column,
-                    indent.len() - indent.trim_start_matches(' ').len(),
-                ));
+            if let ContinuationLine::Inside { indent_at, spaces } =
+                classify_continuation(line, cursor, column)
+            {
+                lines.push((indent_at, spaces));
             }
             cursor = end + 1;
         }
@@ -786,11 +855,7 @@ fn frontmatter_order(key: &str) -> (usize, &str) {
 /// The key of a `key: plain value` line whose YAML meaning is obvious.
 fn simple_key(line: &str) -> Option<&str> {
     let (key, remainder) = line.split_once(':')?;
-    let mut chars = key.chars();
-    let first = chars.next()?;
-    if !(first.is_ascii_alphabetic() || first == '_')
-        || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
-    {
+    if !crate::yaml::is_simple_key(key) {
         return None;
     }
     let value = match remainder {
@@ -798,15 +863,7 @@ fn simple_key(line: &str) -> Option<&str> {
         _ if remainder.starts_with("  ") || !remainder.starts_with(' ') => return None,
         _ => &remainder[1..],
     };
-    let unsafe_start = value
-        .chars()
-        .next()
-        .is_some_and(|c| "-?:,[]{}#&*!|>'\"%@`".contains(c));
-    if value != value.trim() || value.contains(['\t', '#']) || value.contains(": ") || unsafe_start
-    {
-        return None;
-    }
-    Some(key)
+    crate::yaml::is_canonical_plain_scalar(value).then_some(key)
 }
 
 #[cfg(test)]
@@ -921,6 +978,31 @@ mod tests {
     }
 
     #[test]
+    fn bom_prefixed_document_without_frontmatter_strips_bom() {
+        let input = "\u{feff}*   item\n";
+        let formatted = format_markdown(input).unwrap();
+        assert_eq!(formatted, "- item\n");
+        assert_eq!(format(&formatted), formatted);
+    }
+
+    #[test]
+    fn utf8_lazy_continuation_lines_do_not_panic() {
+        for input in [" - item\nção\n", "  * item\n日本語\n", "> - item\n>ção\n"] {
+            let formatted = format_markdown(input).unwrap();
+            assert!(!formatted.is_empty(), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn trailing_colon_frontmatter_is_not_reordered_by_fast_path() {
+        let input = "---\ntitle: X\ntype: Note:\n---\n# H\n";
+        assert_eq!(
+            format_markdown(input).unwrap(),
+            "---\ntitle: X\ntype: Note:\n---\n\n# H\n"
+        );
+    }
+
+    #[test]
     fn nested_lists_tables_and_rules_preserve_boundaries() {
         let input = "---\ntype: Note\n---\n1. first\n   *   nested\n   3) sub\n1. second\n\n---\n\n|  A |B|\n|:---|---:|\n| 1 | 2 |\n";
         assert_eq!(
@@ -935,14 +1017,13 @@ mod tests {
             source: "- item\n",
             tier: Tier::Core,
             edits: Vec::new(),
-            lists: Vec::new(),
             root: ContainerFrame::default(),
-            nested: Vec::new(),
+            containers: Vec::new(),
             top_level: TopLevelSpacing::BeforeFirstBlock,
             table: TableState::Outside,
         };
         collector.item_start(&(0..2));
-        collector.leave();
+        collector.leave_item();
     }
 
     #[test]
