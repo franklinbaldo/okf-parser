@@ -2,46 +2,47 @@
 
 use serde_json::{Map, Value, json};
 
-use super::contract::{CastKind, Contract, Field, Node, Reference, ScalarNode};
-use crate::catalog::{LogicalKind, LogicalType, ScalarType};
+use super::contract::{CastKind, Contract, DeclaredScalar, Field, Node, Reference, ScalarNode};
+use crate::catalog::ScalarType;
 
-fn declared_scalar(declared: &LogicalType) -> Map<String, Value> {
+fn escape_json_pointer(segment: &str) -> String {
+    segment.replace('~', "~0").replace('/', "~1")
+}
+
+fn declared_scalar(declared: &DeclaredScalar) -> Map<String, Value> {
     let mut schema = Map::new();
     schema.insert("x-okf-duckdb-type".to_owned(), json!(declared.sql));
     let mut set = |key: &str, value: Value| {
         schema.insert(key.to_owned(), value);
     };
-    match &declared.kind {
-        LogicalKind::Scalar(scalar) => match scalar {
-            ScalarType::String => set("type", json!("string")),
-            ScalarType::Boolean => set("type", json!("boolean")),
-            ScalarType::Integer { .. } => set("type", json!("integer")),
-            ScalarType::Float => set("type", json!("number")),
-            ScalarType::Decimal { scale, .. } => {
-                set("type", json!("number"));
-                if let Some(scale) = scale.filter(|scale| *scale > 0) {
-                    set("multipleOf", json!(10f64.powf(-f64::from(scale))));
-                }
+    match &declared.scalar {
+        ScalarType::String => set("type", json!("string")),
+        ScalarType::Boolean => set("type", json!("boolean")),
+        ScalarType::Integer { .. } => set("type", json!("integer")),
+        ScalarType::Float => set("type", json!("number")),
+        ScalarType::Decimal(params) => {
+            set("type", json!("number"));
+            if let Some(scale) = params.map(|p| p.scale).filter(|scale| *scale > 0) {
+                set("multipleOf", json!(10f64.powf(-f64::from(scale))));
             }
-            ScalarType::Date => {
-                set("type", json!("string"));
-                set("format", json!("date"));
-            }
-            ScalarType::Timestamp => {
-                set("type", json!("string"));
-                set("x-okf-temporal-kind", json!("timestamp-without-time-zone"));
-            }
-            ScalarType::Timestamptz => {
-                set("type", json!("string"));
-                set("format", json!("date-time"));
-            }
-            ScalarType::Uuid => {
-                set("type", json!("string"));
-                set("format", json!("uuid"));
-            }
-            ScalarType::Unsupported => {}
-        },
-        LogicalKind::List(_) => {}
+        }
+        ScalarType::Date => {
+            set("type", json!("string"));
+            set("format", json!("date"));
+        }
+        ScalarType::Timestamp => {
+            set("type", json!("string"));
+            set("x-okf-temporal-kind", json!("timestamp-without-time-zone"));
+        }
+        ScalarType::Timestamptz => {
+            set("type", json!("string"));
+            set("format", json!("date-time"));
+        }
+        ScalarType::Uuid => {
+            set("type", json!("string"));
+            set("format", json!("uuid"));
+        }
+        ScalarType::Unsupported => {}
     }
     schema
 }
@@ -75,7 +76,10 @@ fn reference(reference: &Reference) -> Map<String, Value> {
             let mut schema = Map::new();
             schema.insert(
                 "$ref".to_owned(),
-                json!(format!("#/$defs/{}", meta.concept_type)),
+                json!(format!(
+                    "#/$defs/{}",
+                    escape_json_pointer(&meta.concept_type)
+                )),
             );
             schema
         }
@@ -185,4 +189,22 @@ pub fn render_json_schema(
         payload["defs"] = payload["schemas"].clone();
     }
     payload
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::contract::ForeignKeyMeta;
+
+    #[test]
+    fn embedded_ref_escapes_rfc6901_pointer_segments() {
+        let fragment = reference(&Reference::Embedded {
+            meta: ForeignKeyMeta {
+                concept_type: "a/b~c".to_owned(),
+                columns: vec!["target".to_owned()],
+                referenced_columns: vec!["id".to_owned()],
+            },
+        });
+        assert_eq!(fragment["$ref"], json!("#/$defs/a~1b~0c"));
+    }
 }

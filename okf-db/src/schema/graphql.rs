@@ -11,8 +11,31 @@ use serde::Serialize;
 use unicode_normalization::UnicodeNormalization;
 
 use super::SchemaError;
-use super::contract::{CastKind, Contract, Field, Node, Reference, ScalarNode};
-use crate::catalog::{LogicalKind, LogicalType, ScalarType};
+use super::contract::{CastKind, Contract, DeclaredScalar, Field, Node, Reference, ScalarNode};
+use crate::catalog::ScalarType;
+
+const BUILTIN_TYPE_NAMES: [&str; 15] = [
+    "Query",
+    "Concept",
+    "Link",
+    "Diagnostic",
+    "JSON",
+    "BigInt",
+    "Decimal",
+    "Date",
+    "DateTime",
+    "UUID",
+    "String",
+    "Int",
+    "Float",
+    "Boolean",
+    "ID",
+];
+
+enum TypeOwner<'a> {
+    Builtin,
+    Concept(&'a str),
+}
 
 const GENERIC_FIELDS: [&str; 13] = [
     "id",
@@ -97,23 +120,20 @@ fn field_name(name: &str) -> String {
     }
 }
 
-fn declared_scalar(declared: &LogicalType) -> &'static str {
-    match &declared.kind {
-        LogicalKind::Scalar(scalar) => match scalar {
-            ScalarType::Integer { signed, bits } => {
-                let small = if *signed { *bits <= 32 } else { *bits < 32 };
-                if small { "Int" } else { "BigInt" }
-            }
-            ScalarType::String => "String",
-            ScalarType::Boolean => "Boolean",
-            ScalarType::Float => "Float",
-            ScalarType::Decimal { .. } => "Decimal",
-            ScalarType::Date => "Date",
-            ScalarType::Timestamp | ScalarType::Timestamptz => "DateTime",
-            ScalarType::Uuid => "UUID",
-            ScalarType::Unsupported => "JSON",
-        },
-        LogicalKind::List(_) => "JSON",
+fn declared_scalar(declared: &DeclaredScalar) -> &'static str {
+    match &declared.scalar {
+        ScalarType::Integer { signed, bits } => {
+            let small = if *signed { *bits <= 32 } else { *bits < 32 };
+            if small { "Int" } else { "BigInt" }
+        }
+        ScalarType::String => "String",
+        ScalarType::Boolean => "Boolean",
+        ScalarType::Float => "Float",
+        ScalarType::Decimal(_) => "Decimal",
+        ScalarType::Date => "Date",
+        ScalarType::Timestamp | ScalarType::Timestamptz => "DateTime",
+        ScalarType::Uuid => "UUID",
+        ScalarType::Unsupported => "JSON",
     }
 }
 
@@ -176,21 +196,42 @@ fn literal(value: &str) -> String {
 pub fn render_graphql(contracts: &[Contract]) -> Result<GraphqlSdl, SchemaError> {
     let collision = SchemaError::GraphqlNameCollision;
     let mut types: BTreeMap<String, GraphqlType> = BTreeMap::new();
-    let mut type_owners: BTreeMap<String, &str> = BTreeMap::new();
+    let mut type_owners: BTreeMap<String, TypeOwner<'_>> = BUILTIN_TYPE_NAMES
+        .iter()
+        .map(|&name| (name.to_owned(), TypeOwner::Builtin))
+        .collect();
     let mut type_names: BTreeMap<&str, String> = BTreeMap::new();
     for contract in contracts {
         let type_name = ascii_identifier(&contract.model_name, "Concept");
-        if let Some(previous) = type_owners.get(&type_name)
-            && *previous != contract.concept_type
-        {
-            return Err(collision(format!(
-                "concept types {} and {} both map to GraphQL type {}",
-                super::py_repr(previous),
-                super::py_repr(&contract.concept_type),
-                super::py_repr(&type_name)
-            )));
+        match type_owners.get(&type_name) {
+            Some(TypeOwner::Builtin) => {
+                return Err(collision(format!(
+                    "concept type {} maps to reserved GraphQL type {}",
+                    super::py_repr(&contract.concept_type),
+                    super::py_repr(&type_name)
+                )));
+            }
+            Some(TypeOwner::Concept(previous)) => {
+                if *previous == contract.concept_type {
+                    return Err(collision(format!(
+                        "duplicate contract for concept type {} (GraphQL type {})",
+                        super::py_repr(&contract.concept_type),
+                        super::py_repr(&type_name)
+                    )));
+                }
+                return Err(collision(format!(
+                    "concept types {} and {} both map to GraphQL type {}",
+                    super::py_repr(previous),
+                    super::py_repr(&contract.concept_type),
+                    super::py_repr(&type_name)
+                )));
+            }
+            None => {}
         }
-        type_owners.insert(type_name.clone(), &contract.concept_type);
+        type_owners.insert(
+            type_name.clone(),
+            TypeOwner::Concept(&contract.concept_type),
+        );
         type_names.insert(contract.concept_type.as_str(), type_name);
     }
     let mut lines: Vec<String> = [
@@ -381,6 +422,33 @@ mod tests {
         assert!(
             matches!(err, SchemaError::Reference(ref msg) if msg.contains("missing_author")),
             "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn builtin_and_duplicate_contract_collisions_are_rejected() {
+        for reserved in ["Query", "Link", "Concept"] {
+            let contract = Contract {
+                concept_type: reserved.to_lowercase(),
+                model_name: reserved.to_owned(),
+                fields: Vec::new(),
+            };
+            let err = render_graphql(&[contract]).unwrap_err();
+            assert!(
+                matches!(err, SchemaError::GraphqlNameCollision(ref msg) if msg.contains("reserved")),
+                "{reserved}: {err:?}"
+            );
+        }
+
+        let dup = Contract {
+            concept_type: "book".to_owned(),
+            model_name: "Book".to_owned(),
+            fields: Vec::new(),
+        };
+        let err = render_graphql(&[dup.clone(), dup]).unwrap_err();
+        assert!(
+            matches!(err, SchemaError::GraphqlNameCollision(ref msg) if msg.contains("duplicate contract")),
+            "{err:?}"
         );
     }
 }

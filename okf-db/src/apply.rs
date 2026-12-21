@@ -35,7 +35,7 @@ use okf_engine::specs::{SpecTemplate, SpecTemplateError, split_lines};
 use okf_engine::write::{ConceptChanges, PlannedConcept};
 use serde_json::{Map, Value};
 
-use crate::catalog::{identifier_key, quote_ident, quote_literal};
+use crate::catalog::{LogicalType, RawCarrier, Schema, identifier_key, quote_ident, quote_literal};
 use crate::declared::{DeclaredSchema, DeclaredSchemaError, discover_declared_schemas};
 use crate::query::{LockedSandbox, MaterializingDb};
 use crate::typed::{ConceptRow, TypedField, TypedTableError, TypedTablePlan, compile_plan};
@@ -149,6 +149,12 @@ impl ObservedShape {
     }
 }
 
+struct ObservedField {
+    canonical: String,
+    shape: ObservedShape,
+    conflict: Option<String>,
+}
+
 /// Single authoritative classification for every column/field of a type table,
 /// built once before materialization and immutable afterward.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,39 +180,56 @@ impl ColumnRole {
     }
 }
 
+struct ColumnEntry {
+    canonical: String,
+    role: ColumnRole,
+}
+
 /// One type's table: what was materialized and what the script may change.
 struct TypeTable<'a> {
     name: &'a str,
     concepts: Vec<&'a PlannedConcept>,
-    roles: BTreeMap<String, ColumnRole>,
+    roles: BTreeMap<String, ColumnEntry>,
 }
 
 impl<'a> TypeTable<'a> {
     fn new_plain(
         name: &'a str,
         concepts: Vec<&'a PlannedConcept>,
-        observed: BTreeMap<String, ObservedShape>,
-    ) -> Self {
+        observed: BTreeMap<String, ObservedField>,
+    ) -> Result<Self, PlanError> {
         let mut roles = Self::base_roles();
-        for (field, shape) in observed {
-            let role = match shape {
+        for (key, field) in observed {
+            if let Some(other) = field.conflict {
+                return Err(PlanError::Collision {
+                    concept_type: name.to_owned(),
+                    detail: format!("field `{}` collides with `{other}`", field.canonical),
+                });
+            }
+            let role = match field.shape {
                 ObservedShape::NullOnly | ObservedShape::Scalar => ColumnRole::WritableScalar,
                 ObservedShape::FlatList => ColumnRole::WritableList { declared: false },
                 ObservedShape::Structured => ColumnRole::NonWritableStructured,
             };
-            roles.insert(field, role);
+            roles.insert(
+                key,
+                ColumnEntry {
+                    canonical: field.canonical,
+                    role,
+                },
+            );
         }
-        Self {
+        Ok(Self {
             name,
             concepts,
             roles,
-        }
+        })
     }
 
     fn new_declared(
         name: &'a str,
         concepts: Vec<&'a PlannedConcept>,
-        observed: BTreeMap<String, ObservedShape>,
+        observed: BTreeMap<String, ObservedField>,
         plan: &TypedTablePlan,
     ) -> Self {
         let mut roles = Self::base_roles();
@@ -219,30 +242,65 @@ impl<'a> TypeTable<'a> {
                     logical_type,
                     ..
                 } => {
-                    declared_keys.insert(identifier_key(name));
-                    if logical_type.is_list() {
-                        roles.insert(name.clone(), ColumnRole::WritableList { declared: true });
+                    let key = identifier_key(name);
+                    let observed_shape = observed.get(&key).map(|entry| entry.shape);
+                    let writable_list = logical_type.raw_carrier() == RawCarrier::FlatListJson
+                        && matches!(
+                            observed_shape,
+                            None | Some(ObservedShape::NullOnly | ObservedShape::FlatList)
+                        );
+                    declared_keys.insert(key.clone());
+                    if writable_list {
+                        roles.insert(
+                            key,
+                            ColumnEntry {
+                                canonical: name.clone(),
+                                role: ColumnRole::WritableList { declared: true },
+                            },
+                        );
                     } else {
-                        roles.insert(raw_name.clone(), ColumnRole::DeclaredRawCarrier);
-                        roles.insert(name.clone(), ColumnRole::DeclaredReadOnly);
+                        roles.insert(
+                            identifier_key(raw_name),
+                            ColumnEntry {
+                                canonical: raw_name.clone(),
+                                role: ColumnRole::DeclaredRawCarrier,
+                            },
+                        );
+                        roles.insert(
+                            key,
+                            ColumnEntry {
+                                canonical: name.clone(),
+                                role: ColumnRole::DeclaredReadOnly,
+                            },
+                        );
                     }
                 }
                 TypedField::Undeclared { name } => {
-                    roles.insert(name.clone(), ColumnRole::WritableScalar);
+                    roles.insert(
+                        identifier_key(name),
+                        ColumnEntry {
+                            canonical: name.clone(),
+                            role: ColumnRole::WritableScalar,
+                        },
+                    );
                 }
             }
         }
         // Any undeclared field omitted from `plan.fields` (including flat
         // lists on declared types!) must remain non-writable so an ALTER TABLE
         // ADD COLUMN cannot overwrite authored structured/list data.
-        for (field, shape) in observed {
-            if declared_keys.contains(&identifier_key(&field)) {
+        for (key, field) in observed {
+            if declared_keys.contains(&key) {
                 continue;
             }
-            if matches!(shape, ObservedShape::FlatList | ObservedShape::Structured) {
-                roles
-                    .entry(field)
-                    .or_insert(ColumnRole::NonWritableStructured);
+            if matches!(
+                field.shape,
+                ObservedShape::FlatList | ObservedShape::Structured
+            ) {
+                roles.entry(key).or_insert(ColumnEntry {
+                    canonical: field.canonical,
+                    role: ColumnRole::NonWritableStructured,
+                });
             }
         }
         Self {
@@ -252,32 +310,50 @@ impl<'a> TypeTable<'a> {
         }
     }
 
-    fn base_roles() -> BTreeMap<String, ColumnRole> {
+    fn base_roles() -> BTreeMap<String, ColumnEntry> {
         PROTECTED
             .iter()
-            .map(|(name, _)| ((*name).to_owned(), ColumnRole::CompilerProtected))
+            .map(|(name, _)| {
+                (
+                    identifier_key(name),
+                    ColumnEntry {
+                        canonical: (*name).to_owned(),
+                        role: ColumnRole::CompilerProtected,
+                    },
+                )
+            })
             .collect()
+    }
+
+    fn role(&self, column: &str) -> Option<ColumnRole> {
+        self.roles
+            .get(&identifier_key(column))
+            .map(|entry| entry.role)
+    }
+
+    fn is_declared_writable_list(&self, column: &str) -> bool {
+        self.role(column) == Some(ColumnRole::WritableList { declared: true })
     }
 
     /// The columns whose values the script may not change.
     fn owned(&self) -> Vec<String> {
         self.roles
-            .iter()
-            .filter(|(_, role)| role.is_owned())
-            .map(|(name, _)| name.clone())
+            .values()
+            .filter(|entry| entry.role.is_owned())
+            .map(|entry| entry.canonical.clone())
             .collect()
     }
 
     fn writable_fields(&self) -> impl Iterator<Item = (&String, ColumnRole)> {
         self.roles
-            .iter()
-            .filter(|(_, role)| role.is_writable())
-            .map(|(name, role)| (name, *role))
+            .values()
+            .filter(|entry| entry.role.is_writable())
+            .map(|entry| (&entry.canonical, entry.role))
     }
 
     fn refuse_owned(&self, column: &str, what: &str) -> PlanError {
         let name = self.name;
-        let message = match self.roles.get(column) {
+        let message = match self.role(column) {
             Some(ColumnRole::DeclaredReadOnly) => format!(
                 "the script {what} declared field `{name}`.`{column}`; declared fields are \
                  read-only with --spec-template (run apply without it to edit them as text)"
@@ -391,9 +467,16 @@ fn create(connection: &Connection, name: &str, columns: &[String]) -> Result<(),
             quote_ident(name),
             columns.join(", ")
         ))
-        .map_err(|error| PlanError::Collision {
-            concept_type: name.to_owned(),
-            detail: error.to_string(),
+        .map_err(|error| {
+            let message = error.to_string().to_ascii_lowercase();
+            if message.contains("already exists") || message.contains("duplicate column") {
+                PlanError::Collision {
+                    concept_type: name.to_owned(),
+                    detail: error.to_string(),
+                }
+            } else {
+                PlanError::Db(error)
+            }
         })
 }
 
@@ -451,15 +534,11 @@ fn materialize_typed(
         .iter()
         .map(|column| (identifier_key(&column.name), column))
         .collect();
-    let writable_list_keys: HashSet<String> = plan
-        .fields
+    let writable_list_keys: HashSet<String> = table
+        .roles
         .iter()
-        .filter_map(|field| match field {
-            TypedField::Declared {
-                name, logical_type, ..
-            } if logical_type.is_list() => Some(identifier_key(name)),
-            _ => None,
-        })
+        .filter(|(_, entry)| entry.role == ColumnRole::WritableList { declared: true })
+        .map(|(key, _)| key.clone())
         .collect();
     for field in &plan.fields {
         match field {
@@ -474,7 +553,7 @@ fn materialize_typed(
                 ..
             } => {
                 let raw_type = logical_type.raw_sql_type();
-                if logical_type.is_list() {
+                if table.is_declared_writable_list(name) {
                     let nullable = declared_columns
                         .get(&identifier_key(name))
                         .is_none_or(|column| column.nullable);
@@ -521,44 +600,55 @@ fn materialize_typed(
             let mut row = protected_values(concept);
             row.extend(plan.fields.iter().map(|field| match field {
                 TypedField::Undeclared { name } => text(concept.frontmatter.get(name)),
+                TypedField::Declared { name, .. } if table.is_declared_writable_list(name) => {
+                    raw_list(declared_value(&concept.frontmatter, name))
+                }
                 TypedField::Declared {
                     name, logical_type, ..
-                } if logical_type.is_list() => raw_list(declared_value(&concept.frontmatter, name)),
-                TypedField::Declared { name, .. } => {
-                    text(declared_value(&concept.frontmatter, name))
-                }
+                } => crate::typed::raw_value(
+                    declared_value(&concept.frontmatter, name),
+                    logical_type,
+                ),
             }));
             row
         }),
     )
 }
 
-/// The columns of `table` as DuckDB stores them, or `None` if it is gone.
+/// The columns of the persistent table `main.<table>`, or `None` if it is gone.
 fn columns(connection: &Connection, table: &str) -> Result<Option<Vec<String>>, PlanError> {
     let names: Vec<String> = connection
         .prepare(
-            "SELECT column_name FROM duckdb_columns() \
-             WHERE schema_name = 'main' AND table_name = ? ORDER BY column_index",
+            "SELECT c.column_name FROM duckdb_columns() c \
+             JOIN duckdb_tables() t \
+               ON c.database_oid = t.database_oid \
+              AND c.schema_oid = t.schema_oid \
+              AND c.table_oid = t.table_oid \
+             WHERE t.database_name = current_database() \
+               AND t.schema_name = 'main' \
+               AND NOT t.temporary \
+               AND t.table_name = ? \
+             ORDER BY c.column_index",
         )?
         .query_map([table], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
     Ok((!names.is_empty()).then_some(names))
 }
 
-/// Every row of `table` as text, keyed by concept id.
+/// Every row of the persistent table `main.<table>` as text, keyed by concept id.
 fn rows(
     connection: &Connection,
     table: &str,
     names: &[String],
 ) -> Result<BTreeMap<String, Vec<Option<String>>>, PlanError> {
+    let qualified = Schema::current(connection, "main")?.table(table);
     let select: Vec<String> = names
         .iter()
         .map(|name| format!("CAST({} AS VARCHAR)", quote_ident(name)))
         .collect();
     let mut statement = connection.prepare(&format!(
-        "SELECT CAST(\"__okf_concept_id\" AS VARCHAR), {} FROM {}",
+        "SELECT CAST(\"__okf_concept_id\" AS VARCHAR), {} FROM {qualified}",
         select.join(", "),
-        quote_ident(table)
     ))?;
     let mut out = BTreeMap::new();
     let mut result = statement.query([])?;
@@ -604,50 +694,85 @@ fn normalize_list_json(text: &str, table: &str, column: &str) -> Result<Value, P
     Ok(Value::Array(normalized))
 }
 
-/// Every writable row, preserving list values as arrays rather than flattening them to text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FinalColumnKind {
+    Scalar,
+    FlatList,
+    UnsupportedStructured,
+}
+
+fn classify_final_column(data_type: &str) -> FinalColumnKind {
+    match LogicalType::from_catalog(data_type, None, None).raw_carrier() {
+        RawCarrier::ScalarText => FinalColumnKind::Scalar,
+        RawCarrier::FlatListJson => FinalColumnKind::FlatList,
+        RawCarrier::StructuredJson => FinalColumnKind::UnsupportedStructured,
+    }
+}
+
+/// Every writable row from the persistent table `main.<table>`, preserving flat list values as arrays.
 fn writable_rows(
     connection: &Connection,
     table: &str,
     names: &[String],
 ) -> Result<BTreeMap<String, Vec<Option<Value>>>, PlanError> {
+    let qualified = Schema::current(connection, "main")?.table(table);
     let types: HashMap<String, String> = connection
         .prepare(
-            "SELECT column_name, data_type FROM duckdb_columns() \
-             WHERE schema_name = 'main' AND table_name = ?",
+            "SELECT c.column_name, c.data_type FROM duckdb_columns() c \
+             JOIN duckdb_tables() t \
+               ON c.database_oid = t.database_oid \
+              AND c.schema_oid = t.schema_oid \
+              AND c.table_oid = t.table_oid \
+             WHERE t.database_name = current_database() \
+               AND t.schema_name = 'main' \
+               AND NOT t.temporary \
+               AND t.table_name = ?",
         )?
-        .query_map([table], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .query_map([table], |row| {
+            let name: String = row.get(0)?;
+            let data_type: String = row.get(1)?;
+            Ok((identifier_key(&name), data_type))
+        })?
         .collect::<Result<_, _>>()?;
-    let list_columns: Vec<bool> = names
-        .iter()
-        .map(|name| types.get(name).is_some_and(|kind| kind.ends_with("[]")))
-        .collect();
+    let mut column_kinds = Vec::with_capacity(names.len());
+    for name in names {
+        let data_type = types.get(&identifier_key(name)).map_or("", String::as_str);
+        let kind = classify_final_column(data_type);
+        if kind == FinalColumnKind::UnsupportedStructured {
+            return Err(PlanError::Contract(format!(
+                "`{table}`.`{name}` has structured type `{data_type}`; apply only writes scalars \
+                 and flat scalar lists"
+            )));
+        }
+        column_kinds.push(kind);
+    }
     let select: Vec<String> = names
         .iter()
-        .zip(&list_columns)
-        .map(|(name, list)| {
-            if *list {
-                format!("CAST(to_json({}) AS VARCHAR)", quote_ident(name))
-            } else {
-                format!("CAST({} AS VARCHAR)", quote_ident(name))
-            }
+        .zip(&column_kinds)
+        .map(|(name, kind)| match kind {
+            FinalColumnKind::FlatList => format!("CAST(to_json({}) AS VARCHAR)", quote_ident(name)),
+            FinalColumnKind::Scalar => format!("CAST({} AS VARCHAR)", quote_ident(name)),
+            FinalColumnKind::UnsupportedStructured => unreachable!(),
         })
         .collect();
     let mut statement = connection.prepare(&format!(
-        "SELECT CAST(\"__okf_concept_id\" AS VARCHAR), {} FROM {}",
+        "SELECT CAST(\"__okf_concept_id\" AS VARCHAR), {} FROM {qualified}",
         select.join(", "),
-        quote_ident(table)
     ))?;
     let mut out = BTreeMap::new();
     let mut result = statement.query([])?;
     while let Some(row) = result.next()? {
         let id: Option<String> = row.get(0)?;
         let mut values = Vec::with_capacity(names.len());
-        for (index, (name, list)) in names.iter().zip(&list_columns).enumerate() {
+        for (index, (name, kind)) in names.iter().zip(&column_kinds).enumerate() {
             let raw: Option<String> = row.get(index + 1)?;
-            values.push(match (raw, list) {
+            values.push(match (raw, kind) {
                 (None, _) => None,
-                (Some(value), false) => Some(Value::String(value)),
-                (Some(value), true) => Some(normalize_list_json(&value, table, name)?),
+                (Some(value), FinalColumnKind::Scalar) => Some(Value::String(value)),
+                (Some(value), FinalColumnKind::FlatList) => {
+                    Some(normalize_list_json(&value, table, name)?)
+                }
+                (Some(_), FinalColumnKind::UnsupportedStructured) => unreachable!(),
             });
         }
         if out.insert(id.unwrap_or_default(), values).is_some() {
@@ -711,6 +836,18 @@ pub fn plan_apply(
             .or_default()
             .push(concept);
     }
+    let mut type_owners: HashMap<String, &str> = HashMap::new();
+    for &name in by_type.keys() {
+        let key = identifier_key(name);
+        if let Some(previous) = type_owners.insert(key, name)
+            && previous != name
+        {
+            return Err(PlanError::Collision {
+                concept_type: name.to_owned(),
+                detail: format!("concept type `{name}` collides with `{previous}`"),
+            });
+        }
+    }
     let declarations = match spec_template {
         Some(template) => {
             let template = SpecTemplate::new(template).map_err(PlanError::SpecTemplate)?;
@@ -724,7 +861,7 @@ pub fn plan_apply(
     db.connection().execute_batch("SET TimeZone = 'UTC'")?;
     let mut tables = Vec::with_capacity(by_type.len());
     for (name, members) in by_type {
-        let mut observed: BTreeMap<String, ObservedShape> = BTreeMap::new();
+        let mut observed: BTreeMap<String, ObservedField> = BTreeMap::new();
         for concept in &members {
             for (key, value) in &concept.frontmatter {
                 if is_reserved(key) {
@@ -733,15 +870,21 @@ pub fn plan_apply(
                         field: key.clone(),
                     });
                 }
-                observed
-                    .entry(key.clone())
-                    .or_insert(ObservedShape::NullOnly)
-                    .observe(value);
+                let folded = identifier_key(key);
+                let entry = observed.entry(folded).or_insert_with(|| ObservedField {
+                    canonical: key.clone(),
+                    shape: ObservedShape::NullOnly,
+                    conflict: None,
+                });
+                if entry.canonical != *key && entry.conflict.is_none() {
+                    entry.conflict = Some(key.clone());
+                }
+                entry.shape.observe(value);
             }
         }
         let table = match declarations.get(name) {
             None => {
-                let table = TypeTable::new_plain(name, members, observed);
+                let table = TypeTable::new_plain(name, members, observed)?;
                 materialize_plain(db.connection(), &table)?;
                 table
             }
@@ -791,11 +934,11 @@ fn compile(
     {
         return Err(table.refuse_owned(column, "removed"));
     }
-    let structured: HashMap<String, &String> = table
+    let structured: HashMap<&str, &String> = table
         .roles
         .iter()
-        .filter(|(_, role)| **role == ColumnRole::NonWritableStructured)
-        .map(|(field, _)| (identifier_key(field), field))
+        .filter(|(_, entry)| entry.role == ColumnRole::NonWritableStructured)
+        .map(|(key, entry)| (key.as_str(), &entry.canonical))
         .collect();
     let owned_names: HashSet<&str> = owned.iter().map(String::as_str).collect();
     let mut writable = Vec::new();
@@ -808,7 +951,7 @@ fn compile(
                 "`{name}`.`{column}` is in the reserved __okf_ namespace"
             )));
         }
-        if let Some(field) = structured.get(&identifier_key(column)) {
+        if let Some(field) = structured.get(identifier_key(column).as_str()) {
             return Err(PlanError::Contract(format!(
                 "`{name}`.`{column}` would overwrite `{field}`, a structured (list or \
                  mapping) field, which apply cannot write"
@@ -836,26 +979,19 @@ fn compile(
         .collect();
     let mut changes = Vec::new();
     for concept in &table.concepts {
-        let mut fields: Vec<(String, Option<Value>)> = Vec::new();
+        let mut fields: BTreeMap<String, Option<Value>> = BTreeMap::new();
         for field in &removed {
-            if matches!(
-                table.roles.get(field.as_str()),
-                Some(ColumnRole::WritableList { declared: true })
-            ) {
+            if table.is_declared_writable_list(field.as_str()) {
                 if let Some((authored_key, _)) = declared_entry(&concept.frontmatter, field) {
-                    fields.push((authored_key.clone(), None));
+                    fields.insert(authored_key.clone(), None);
                 }
             } else if concept.frontmatter.contains_key(field.as_str()) {
-                fields.push(((*field).clone(), None));
+                fields.insert((*field).clone(), None);
             }
         }
         let values = &after[&concept.concept_id];
         for (column, value) in writable.iter().zip(values) {
-            let declared_list = matches!(
-                table.roles.get(column.as_str()),
-                Some(ColumnRole::WritableList { declared: true })
-            );
-            let (target_key, authored) = if declared_list {
+            let (target_key, authored) = if table.is_declared_writable_list(column.as_str()) {
                 match declared_entry(&concept.frontmatter, column) {
                     Some((key, value)) => (key.as_str(), Some(value)),
                     None => (column.as_str(), None),
@@ -865,16 +1001,19 @@ fn compile(
             };
             match (value, authored) {
                 (Some(value), Some(old)) if value == old => {}
-                (Some(value), _) => fields.push((target_key.to_owned(), Some(value.clone()))),
+                (Some(value), _) => {
+                    fields.insert(target_key.to_owned(), Some(value.clone()));
+                }
                 (None, Some(Value::Null)) | (None, None) => {}
-                (None, Some(_)) => fields.push((target_key.to_owned(), None)),
+                (None, Some(_)) => {
+                    fields.insert(target_key.to_owned(), None);
+                }
             }
         }
         if !fields.is_empty() {
-            fields.sort_by(|left, right| left.0.cmp(&right.0));
             changes.push(ConceptChanges {
                 path: concept.path.clone(),
-                fields,
+                fields: fields.into_iter().collect(),
             });
         }
     }
@@ -1125,5 +1264,92 @@ mod tests {
         assert_eq!(list_ok, [list_change("r1.md", "tags", &["1", "2", "3"])]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn declared_nested_and_malformed_lists_stay_read_only_on_noop() {
+        let dir =
+            std::env::temp_dir().join(format!("okf-apply-nested-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("specs")).unwrap();
+        std::fs::write(
+            dir.join("specs/rotina.schema.sql"),
+            "CREATE TABLE \"Rotina\" (matrix VARCHAR[][], tags VARCHAR[]);\n",
+        )
+        .unwrap();
+        let items = vec![concept(
+            "r1.md",
+            "Rotina",
+            json!({
+                "type": "Rotina",
+                "matrix": [["a", "b"]],
+                "tags": "not-a-list"
+            }),
+        )];
+        let changes = plan_apply(&dir, &items, "SELECT 1", Some("specs/{slug}.md")).unwrap();
+        assert!(changes.is_empty(), "expected no-op, got: {changes:?}");
+
+        let err = plan_apply(
+            &dir,
+            &items,
+            "UPDATE \"Rotina\" SET matrix = [['x']]",
+            Some("specs/{slug}.md"),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, PlanError::Script(_) | PlanError::Contract(_)),
+            "{err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temp_shadowing_views_and_structured_columns_are_rejected() {
+        // Temp table shadowing main.Note must not affect diffs.
+        let noop = plan(
+            "CREATE TEMP TABLE Note AS SELECT 'x'::VARCHAR AS \"__okf_concept_id\"; \
+             DELETE FROM temp.main.Note;",
+        )
+        .unwrap();
+        assert!(noop.is_empty());
+
+        // Replacing persistent table with a VIEW must fail cleanly.
+        let view_err = plan("DROP TABLE Note; CREATE VIEW Note AS SELECT 1 AS x;").unwrap_err();
+        assert!(
+            matches!(view_err, PlanError::Contract(ref msg) if msg.contains("dropped or renamed")),
+            "{view_err:?}"
+        );
+
+        // Structured/array final columns must be rejected.
+        for sql in [
+            "ALTER TABLE Note ADD COLUMN s STRUCT(a INT)",
+            "ALTER TABLE Note ADD COLUMN arr INT[2]",
+            "ALTER TABLE Note ADD COLUMN mat VARCHAR[][]",
+        ] {
+            let err = plan(sql).unwrap_err();
+            assert!(
+                matches!(err, PlanError::Contract(ref msg) if msg.contains("structured type")),
+                "{sql}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn case_colliding_types_and_plain_fields_are_rejected() {
+        let type_collision = vec![
+            concept("a.md", "Note", json!({"type": "Note"})),
+            concept("b.md", "note", json!({"type": "note"})),
+        ];
+        let err = plan_apply(Path::new("/nowhere"), &type_collision, "SELECT 1", None).unwrap_err();
+        assert!(matches!(err, PlanError::Collision { .. }), "{err:?}");
+
+        let field_collision = vec![concept(
+            "a.md",
+            "Note",
+            json!({"type": "Note", "status": "draft", "Status": "final"}),
+        )];
+        let err =
+            plan_apply(Path::new("/nowhere"), &field_collision, "SELECT 1", None).unwrap_err();
+        assert!(matches!(err, PlanError::Collision { .. }), "{err:?}");
     }
 }

@@ -15,7 +15,7 @@ use okf_engine::specs::{Collision, Scaffold, SpecTemplate};
 use okf_engine::write::create_exclusive;
 use serde_json::Value;
 
-use crate::catalog::quote_ident;
+use crate::catalog::{identifier_key, quote_ident};
 use crate::declared::declared_schema_relative_path;
 
 /// A starter column's type.
@@ -73,8 +73,8 @@ struct ColumnProbe<'a> {
 }
 
 impl<'a> ColumnProbe<'a> {
-    fn new(name: &'a str) -> Self {
-        let column = quote_ident(name);
+    fn new(name: &'a str, sql_name: &str) -> Self {
+        let column = quote_ident(sql_name);
         let non_null_expr = format!("count({column})");
         let candidate_exprs = std::array::from_fn(|index| {
             let (sql, kind, fit) = CANDIDATES[index];
@@ -133,9 +133,15 @@ pub fn infer_kinds(
         return Ok(BTreeMap::new());
     }
     let connection = Connection::open_in_memory()?;
-    let definition: Vec<String> = columns
+    connection.execute_batch("SET TimeZone = 'UTC'")?;
+    let synthetic: Vec<(&str, String)> = columns
         .keys()
-        .map(|name| format!("{} VARCHAR", quote_ident(name)))
+        .enumerate()
+        .map(|(index, name)| (name.as_str(), format!("c{index}")))
+        .collect();
+    let definition: Vec<String> = synthetic
+        .iter()
+        .map(|(_, sql_name)| format!("{} VARCHAR", quote_ident(sql_name)))
         .collect();
     connection.execute_batch(&format!("CREATE TABLE t ({})", definition.join(", ")))?;
     let rows = columns.values().map(Vec::len).max().unwrap_or(0);
@@ -152,9 +158,9 @@ pub fn infer_kinds(
             })))?;
         }
     }
-    let probes: Vec<ColumnProbe<'_>> = columns
-        .keys()
-        .map(|name| ColumnProbe::new(name.as_str()))
+    let probes: Vec<ColumnProbe<'_>> = synthetic
+        .iter()
+        .map(|(name, sql_name)| ColumnProbe::new(name, sql_name))
         .collect();
     let select: Vec<&str> = probes.iter().flat_map(ColumnProbe::exprs).collect();
     connection.query_row(&format!("SELECT {} FROM t", select.join(", ")), [], |row| {
@@ -209,38 +215,67 @@ impl FieldShape {
     }
 }
 
+enum InferredFieldState<'a> {
+    Single {
+        canonical: &'a str,
+        shape: FieldShape,
+    },
+    CaseConflict,
+}
+
 /// The starter columns of one type, from its documents' frontmatter.
 pub fn starter_columns(
     documents: &[serde_json::Map<String, Value>],
 ) -> Result<BTreeMap<String, StarterKind>, duckdb::Error> {
-    let mut shapes: BTreeMap<&str, FieldShape> = BTreeMap::new();
+    let mut fields: BTreeMap<String, InferredFieldState<'_>> = BTreeMap::new();
     for document in documents {
         for (key, value) in document {
             if key == "type" {
                 continue;
             }
-            shapes
-                .entry(key.as_str())
-                .or_insert(FieldShape::NullOnly)
-                .observe(value);
+            let folded = identifier_key(key);
+            match fields.get_mut(&folded) {
+                None => {
+                    let mut shape = FieldShape::NullOnly;
+                    shape.observe(value);
+                    fields.insert(
+                        folded,
+                        InferredFieldState::Single {
+                            canonical: key.as_str(),
+                            shape,
+                        },
+                    );
+                }
+                Some(InferredFieldState::Single { canonical, shape }) => {
+                    if *canonical != key.as_str() {
+                        fields.insert(folded, InferredFieldState::CaseConflict);
+                    } else {
+                        shape.observe(value);
+                    }
+                }
+                Some(InferredFieldState::CaseConflict) => {}
+            }
         }
     }
     let mut scalar_columns: BTreeMap<String, Vec<Option<String>>> = BTreeMap::new();
     let mut structured_names: Vec<&str> = Vec::new();
-    for (name, shape) in shapes {
+    for state in fields.into_values() {
+        let InferredFieldState::Single { canonical, shape } = state else {
+            continue;
+        };
         match shape {
             FieldShape::Scalar => {
                 let values = documents
                     .iter()
-                    .map(|document| match document.get(name) {
+                    .map(|document| match document.get(canonical) {
                         None | Some(Value::Null) => None,
                         Some(Value::String(text)) => Some(text.clone()),
                         Some(other) => Some(other.to_string()),
                     })
                     .collect();
-                scalar_columns.insert(name.to_owned(), values);
+                scalar_columns.insert(canonical.to_owned(), values);
             }
-            FieldShape::Structured => structured_names.push(name),
+            FieldShape::Structured => structured_names.push(canonical),
             FieldShape::NullOnly | FieldShape::Mixed => {}
         }
     }
@@ -285,26 +320,60 @@ pub enum StarterSchemaPlan {
     Ready(Vec<(String, String)>),
 }
 
-struct CreatedGuard(Vec<PathBuf>);
+struct CreatedTreeGuard {
+    files: Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
+}
 
-impl CreatedGuard {
+impl CreatedTreeGuard {
     fn new() -> Self {
-        Self(Vec::new())
+        Self {
+            files: Vec::new(),
+            dirs: Vec::new(),
+        }
     }
 
-    fn push(&mut self, path: PathBuf) {
-        self.0.push(path);
+    fn ensure_parent(&mut self, root: &Path, parent: &Path) -> std::io::Result<()> {
+        let mut missing = Vec::new();
+        let mut current = Some(parent);
+        while let Some(dir) = current {
+            if dir.exists() {
+                break;
+            }
+            missing.push(dir.to_path_buf());
+            if dir == root {
+                break;
+            }
+            current = dir.parent();
+        }
+        for dir in missing.into_iter().rev() {
+            match std::fs::create_dir(&dir) {
+                Ok(()) => self.dirs.push(dir),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => {
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn push_file(&mut self, path: PathBuf) {
+        self.files.push(path);
     }
 
     fn disarm(mut self) {
-        self.0.clear();
+        self.files.clear();
+        self.dirs.clear();
     }
 }
 
-impl Drop for CreatedGuard {
+impl Drop for CreatedTreeGuard {
     fn drop(&mut self) {
-        for path in self.0.drain(..) {
+        for path in self.files.drain(..).rev() {
             let _ = std::fs::remove_file(path);
+        }
+        for dir in self.dirs.drain(..).rev() {
+            let _ = std::fs::remove_dir(dir);
         }
     }
 }
@@ -344,8 +413,17 @@ pub fn plan_starter_schemas(
     }
     let mut planned = Vec::new();
     for (relative, types) in by_path {
-        if root.join(&relative).is_file() {
-            continue;
+        let path = root.join(&relative);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_file() => continue,
+            Ok(_) => {
+                return Err(InferError::Io(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("starter schema path exists and is not a regular file: {relative}"),
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(InferError::Io(error)),
         }
         let concept_type = types[0];
         let columns = starter_columns(&documents[concept_type]).map_err(InferError::Db)?;
@@ -357,7 +435,7 @@ pub fn plan_starter_schemas(
 }
 
 /// Carry out a planned starter-schema scaffold, rolling back newly created
-/// files if a mid-loop I/O error occurs.
+/// files and directories if a mid-loop I/O error occurs.
 pub fn commit_starter_schemas(
     root: &Path,
     plan: StarterSchemaPlan,
@@ -383,14 +461,14 @@ pub fn commit_starter_schemas(
         });
     }
     let mut created = Vec::with_capacity(planned.len());
-    let mut guard = CreatedGuard::new();
+    let mut guard = CreatedTreeGuard::new();
     for (relative, content) in planned {
         let destination = root.join(&relative);
         if let Some(parent) = destination.parent() {
-            std::fs::create_dir_all(parent).map_err(InferError::Io)?;
+            guard.ensure_parent(root, parent).map_err(InferError::Io)?;
         }
         if create_exclusive(&destination, content.as_bytes()).map_err(InferError::Io)? {
-            guard.push(destination);
+            guard.push_file(destination);
             created.push(relative);
         }
     }
@@ -496,6 +574,55 @@ mod tests {
             !root.join("specs/first.schema.sql").exists(),
             "rollback failed after: {error}"
         );
+        assert!(
+            !root.join("specs").exists(),
+            "created parent directory was not rolled back after: {error}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn case_colliding_fields_are_omitted_and_non_file_destination_is_rejected() {
+        let documents: Vec<serde_json::Map<String, Value>> = [serde_json::json!({
+            "type": "Note",
+            "status": "draft",
+            "Status": "final",
+            "count": "3"
+        })]
+        .into_iter()
+        .map(|value| value.as_object().unwrap().clone())
+        .collect();
+        let columns = starter_columns(&documents).unwrap();
+        assert_eq!(
+            columns,
+            BTreeMap::from([("count".to_owned(), StarterKind::Integer)])
+        );
+
+        let root = std::env::temp_dir().join(format!("okf-infer-nonfile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("specs/note.schema.sql")).unwrap();
+        let data = BundleData {
+            root: root.display().to_string(),
+            concepts: vec![okf_engine::ConceptRecord {
+                concept_id: "a".to_owned(),
+                logical_key: "a.md".to_owned(),
+                path: "a.md".to_owned(),
+                concept_type: "Note".to_owned(),
+                title: None,
+                description: None,
+                source_digest: String::new(),
+                parsed_digest: String::new(),
+                frontmatter_json: serde_json::json!({"type": "Note", "count": "1"}).to_string(),
+                body: String::new(),
+            }],
+            reserved: Vec::new(),
+            links: Vec::new(),
+            diagnostics: Vec::new(),
+            markdown_count: 1,
+        };
+        let err =
+            plan_starter_schemas(&data, SpecTemplate::new("specs/{slug}.md").unwrap()).unwrap_err();
+        assert!(matches!(err, InferError::Io(_)), "{err:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

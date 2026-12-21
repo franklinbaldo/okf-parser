@@ -10,7 +10,7 @@ use unicode_general_category::{GeneralCategory, get_general_category};
 use unicode_normalization::UnicodeNormalization;
 
 use super::SchemaError;
-use crate::catalog::{LogicalKind, LogicalType, ScalarType, TypeFamily};
+use crate::catalog::{LogicalKind, LogicalType, ScalarType, TypeFamily, identifier_key};
 
 /// The scalar vocabulary observations and casts share.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -67,7 +67,7 @@ impl CastKind {
             ScalarType::String | ScalarType::Uuid => Some(Self::String),
             ScalarType::Boolean => Some(Self::Boolean),
             ScalarType::Integer { .. } => Some(Self::Integer),
-            ScalarType::Float | ScalarType::Decimal { .. } => Some(Self::Number),
+            ScalarType::Float | ScalarType::Decimal(_) => Some(Self::Number),
             ScalarType::Date => Some(Self::Date),
             ScalarType::Timestamp | ScalarType::Timestamptz => Some(Self::Datetime),
             ScalarType::Unsupported => None,
@@ -75,27 +75,96 @@ impl CastKind {
     }
 }
 
-/// Scalar payload: either an inferred/cast kind or a declared SQL catalog type.
+/// A declared scalar SQL type carried without a dead list branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredScalar {
+    pub sql: String,
+    pub scalar: ScalarType,
+}
+
+impl DeclaredScalar {
+    pub const fn family(&self) -> TypeFamily {
+        self.scalar.family()
+    }
+
+    pub const fn precision(&self) -> Option<u32> {
+        match self.scalar {
+            ScalarType::Decimal(Some(params)) => Some(params.precision),
+            _ => None,
+        }
+    }
+
+    pub const fn scale(&self) -> Option<u32> {
+        match self.scalar {
+            ScalarType::Decimal(Some(params)) => Some(params.scale),
+            _ => None,
+        }
+    }
+}
+
+impl serde::Serialize for DeclaredScalar {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct WireDeclaredScalar<'a> {
+            sql: &'a str,
+            family: TypeFamily,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            precision: Option<u32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            scale: Option<u32>,
+        }
+        WireDeclaredScalar {
+            sql: &self.sql,
+            family: self.family(),
+            precision: self.precision(),
+            scale: self.scale(),
+        }
+        .serialize(serializer)
+    }
+}
+
+/// A declared list SQL type carrying its exact element type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredList {
+    pub sql: String,
+    pub element: Box<LogicalType>,
+}
+
+impl serde::Serialize for DeclaredList {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct WireDeclaredList<'a> {
+            sql: &'a str,
+            family: TypeFamily,
+            element: &'a LogicalType,
+        }
+        WireDeclaredList {
+            sql: &self.sql,
+            family: TypeFamily::List,
+            element: &self.element,
+        }
+        .serialize(serializer)
+    }
+}
+
+/// Scalar payload: either an inferred/cast kind or a declared SQL scalar type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScalarNode {
     Inferred(CastKind),
-    Declared(LogicalType),
+    Declared(DeclaredScalar),
 }
 
 impl ScalarNode {
     pub fn kind(&self) -> CastKind {
         match self {
             Self::Inferred(kind) => *kind,
-            Self::Declared(declared) => match &declared.kind {
-                LogicalKind::Scalar(scalar) => {
-                    CastKind::of_scalar(scalar).unwrap_or(CastKind::String)
-                }
-                LogicalKind::List(_) => CastKind::String,
-            },
+            Self::Declared(declared) => {
+                CastKind::of_scalar(&declared.scalar).unwrap_or(CastKind::String)
+            }
         }
     }
 
-    pub const fn declared_type(&self) -> Option<&LogicalType> {
+    pub const fn declared_type(&self) -> Option<&DeclaredScalar> {
         match self {
             Self::Inferred(_) => None,
             Self::Declared(declared) => Some(declared),
@@ -109,7 +178,7 @@ impl serde::Serialize for ScalarNode {
         struct WireScalar<'a> {
             kind: CastKind,
             #[serde(skip_serializing_if = "Option::is_none")]
-            declared_type: Option<&'a LogicalType>,
+            declared_type: Option<&'a DeclaredScalar>,
         }
         match self {
             Self::Inferred(kind) => WireScalar {
@@ -141,7 +210,7 @@ pub enum Node {
         item: Box<Node>,
         item_nullable: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
-        declared_type: Option<LogicalType>,
+        declared_type: Option<DeclaredList>,
     },
     /// A value identifying a document of another concept type.
     Ref(Reference),
@@ -488,15 +557,29 @@ impl Compiler<'_> {
         documents: &[&Map<String, Value>],
         scope: Scope<'_>,
     ) -> Result<Vec<Field>, SchemaError> {
+        let declared_by_key: BTreeMap<String, &str> = match scope {
+            Scope::Root { concept_type } => self
+                .options
+                .declared
+                .get(concept_type)
+                .into_iter()
+                .flat_map(|columns| columns.keys())
+                .map(|col| (identifier_key(col), col.as_str()))
+                .collect(),
+            Scope::Nested { .. } => BTreeMap::new(),
+        };
         let mut keys: BTreeSet<String> = documents
             .iter()
-            .flat_map(|document| document.keys().cloned())
+            .flat_map(|document| document.keys())
+            .map(|key| {
+                declared_by_key
+                    .get(&identifier_key(key))
+                    .map_or_else(|| key.clone(), |canonical| (*canonical).to_owned())
+            })
             .collect();
-        if let Scope::Root { concept_type } = scope {
+        if let Scope::Root { .. } = scope {
             keys.extend(["type", "title", "description"].map(str::to_owned));
-            if let Some(declared) = self.options.declared.get(concept_type) {
-                keys.extend(declared.keys().cloned());
-            }
+            keys.extend(declared_by_key.values().map(|col| (*col).to_owned()));
         }
         let mut fields = Vec::with_capacity(keys.len());
         for name in keys {
@@ -504,10 +587,37 @@ impl Compiler<'_> {
                 Scope::Root { .. } => name.clone(),
                 Scope::Nested { path } => format!("{path}.{name}"),
             };
-            let present: Vec<&Value> = documents
-                .iter()
-                .filter_map(|document| document.get(&name))
-                .collect();
+            let is_declared_root = matches!(scope, Scope::Root { .. })
+                && declared_by_key.contains_key(&identifier_key(&name));
+            let present: Vec<&Value> = if is_declared_root {
+                let wanted = identifier_key(&name);
+                let mut collected = Vec::new();
+                for document in documents {
+                    let mut matches: Vec<(&String, &Value)> = document
+                        .iter()
+                        .filter(|(k, _)| identifier_key(k) == wanted)
+                        .collect();
+                    if matches.len() > 1 {
+                        matches.sort_by_key(|(k, _)| k.as_str());
+                        let names: Vec<String> = matches.iter().map(|(k, _)| py_repr(k)).collect();
+                        return Err(SchemaError::Export(format!(
+                            "frontmatter keys {} both fill declared column {} (DuckDB identifiers \
+                             ignore ASCII case); keep one",
+                            names.join(" and "),
+                            py_repr(&name)
+                        )));
+                    }
+                    if let Some((_, value)) = matches.pop() {
+                        collected.push(value);
+                    }
+                }
+                collected
+            } else {
+                documents
+                    .iter()
+                    .filter_map(|document| document.get(&name))
+                    .collect()
+            };
             let (required, nullable, value) = match scope {
                 Scope::Root { concept_type } if name == "type" => {
                     if self.options.casts.contains_key("type") {
@@ -547,11 +657,15 @@ impl Compiler<'_> {
     ) -> Result<Node, SchemaError> {
         let non_null: Vec<&Value> = values.iter().copied().filter(|v| !v.is_null()).collect();
         let declared = match scope {
-            Scope::Root { concept_type } if !self.options.casts.contains_key(path) => self
-                .options
-                .declared
-                .get(concept_type)
-                .and_then(|columns| columns.get(path)),
+            Scope::Root { concept_type } if !self.options.casts.contains_key(path) => {
+                let wanted = identifier_key(path);
+                self.options.declared.get(concept_type).and_then(|columns| {
+                    columns
+                        .iter()
+                        .find(|(col, _)| identifier_key(col) == wanted)
+                        .map(|(_, ty)| ty)
+                })
+            }
             _ => None,
         };
         if let Some(declared) = declared {
@@ -609,7 +723,7 @@ impl Compiler<'_> {
             if !can_classify_as(values, explicit) {
                 if let Some(sample) = values
                     .iter()
-                    .find(|value| !can_classify_as(std::slice::from_ref(value), explicit))
+                    .find(|value| !can_classify_value(value, explicit))
                 {
                     return Err(SchemaError::Cast(format!(
                         "cannot cast {} to {}: {} is incompatible",
@@ -646,18 +760,27 @@ fn scalar_text(value: &Value) -> String {
 fn declared_node(declared: &LogicalType, non_null: &[&Value]) -> Node {
     match &declared.kind {
         LogicalKind::List(element) => {
-            let item_nullable = non_null
+            let items: Vec<&Value> = non_null
                 .iter()
                 .filter_map(|value| value.as_array())
                 .flatten()
-                .any(Value::is_null);
+                .collect();
+            let item_nullable = items.iter().any(|value| value.is_null());
+            let inner_non_null: Vec<&Value> =
+                items.into_iter().filter(|value| !value.is_null()).collect();
             Node::List {
-                item: Box::new(declared_node(element, &[])),
+                item: Box::new(declared_node(element, &inner_non_null)),
                 item_nullable,
-                declared_type: Some(declared.clone()),
+                declared_type: Some(DeclaredList {
+                    sql: declared.sql.clone(),
+                    element: element.clone(),
+                }),
             }
         }
-        LogicalKind::Scalar(_) => Node::Scalar(ScalarNode::Declared(declared.clone())),
+        LogicalKind::Scalar(scalar) => Node::Scalar(ScalarNode::Declared(DeclaredScalar {
+            sql: declared.sql.clone(),
+            scalar: *scalar,
+        })),
     }
 }
 
@@ -761,16 +884,34 @@ fn is_datetime(value: &str) -> bool {
     }
 }
 
+fn is_boolean(value: &str) -> bool {
+    let folded = caseless::default_case_fold_str(value);
+    folded == "true" || folded == "false"
+}
+
+fn classify_value(value: &str) -> CastKind {
+    if is_boolean(value) {
+        CastKind::Boolean
+    } else if is_signed_digits(value) {
+        CastKind::Integer
+    } else if is_number(value) {
+        CastKind::Number
+    } else if is_calendar_date(value) {
+        CastKind::Date
+    } else if is_datetime(value) {
+        CastKind::Datetime
+    } else {
+        CastKind::String
+    }
+}
+
 /// Classify an aggregate only when every spelling supports one kind.
 pub fn classify_lexemes(values: &[String]) -> CastKind {
     if values.is_empty() {
         return CastKind::String;
     }
     let all = |test: fn(&str) -> bool| values.iter().all(|value| test(value));
-    if values.iter().all(|value| {
-        let folded = caseless::default_case_fold_str(value);
-        folded == "true" || folded == "false"
-    }) {
+    if all(is_boolean) {
         CastKind::Boolean
     } else if all(is_signed_digits) {
         CastKind::Integer
@@ -785,17 +926,25 @@ pub fn classify_lexemes(values: &[String]) -> CastKind {
     }
 }
 
-/// Whether every spelling satisfies an explicit cast without coercion.
-pub fn can_classify_as(values: &[String], kind: CastKind) -> bool {
-    if values.is_empty() || kind == CastKind::String {
+/// Whether one spelling satisfies an explicit cast without coercion.
+pub fn can_classify_value(value: &str, kind: CastKind) -> bool {
+    if kind == CastKind::String {
         return true;
     }
-    let inferred = classify_lexemes(values);
+    let inferred = classify_value(value);
     match kind {
         CastKind::Number => matches!(inferred, CastKind::Integer | CastKind::Number),
         CastKind::Datetime => matches!(inferred, CastKind::Date | CastKind::Datetime),
         _ => inferred == kind,
     }
+}
+
+/// Whether every spelling satisfies an explicit cast without coercion.
+pub fn can_classify_as(values: &[String], kind: CastKind) -> bool {
+    if values.is_empty() || kind == CastKind::String {
+        return true;
+    }
+    values.iter().all(|value| can_classify_value(value, kind))
 }
 
 #[cfg(test)]
@@ -840,6 +989,59 @@ mod tests {
             &strings(&["2024-01-02"]),
             CastKind::Datetime
         ));
+        assert!(can_classify_as(
+            &strings(&["2024-01-01", "2024-01-02T12:00:00Z"]),
+            CastKind::Datetime
+        ));
+        assert!(can_classify_as(&strings(&["1", "1.5"]), CastKind::Number));
+    }
+
+    #[test]
+    fn nested_declared_lists_propagate_inner_nullability_and_fold_case() {
+        let matrix_type = LogicalType::from_catalog("VARCHAR[][]", None, None);
+        let value = serde_json::json!([["a", null], ["b"]]);
+        let node = declared_node(&matrix_type, &[&value]);
+        match node {
+            Node::List {
+                item,
+                item_nullable,
+                ..
+            } => {
+                assert!(!item_nullable);
+                match *item {
+                    Node::List { item_nullable, .. } => assert!(item_nullable),
+                    other => panic!("expected inner List, got {other:?}"),
+                }
+            }
+            other => panic!("expected outer List, got {other:?}"),
+        }
+
+        let mut doc = Map::new();
+        doc.insert("type".to_owned(), Value::String("Note".to_owned()));
+        doc.insert("custo".to_owned(), Value::String("10.50".to_owned()));
+        let sources = BTreeMap::from([("Note".to_owned(), TypeSource::Observed(vec![doc]))]);
+        let declared = BTreeMap::from([(
+            "Note".to_owned(),
+            BTreeMap::from([(
+                "Custo".to_owned(),
+                LogicalType::from_catalog("DECIMAL(9,2)", None, None),
+            )]),
+        )]);
+        let contracts = compile_contracts(
+            &sources,
+            CompileOptions {
+                infer_types: false,
+                casts: BTreeMap::new(),
+                declared: &declared,
+            },
+        )
+        .unwrap();
+        let names: Vec<&str> = contracts[0]
+            .fields
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(names, ["Custo", "description", "title", "type"]);
     }
 
     fn kind(name: &str) -> CastKind {

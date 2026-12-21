@@ -15,7 +15,10 @@ use okf_engine::specs::split_lines;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::catalog::{LogicalType, Schema, identifier_key, quote_ident, quote_literal};
+use crate::catalog::{
+    LogicalType, RawCarrier, Schema, SchemaRelation, SchemaRelationKind, identifier_key,
+    quote_ident, quote_literal,
+};
 use crate::declared::DeclaredSchema;
 use crate::export::ExportTx;
 
@@ -164,6 +167,12 @@ pub struct TypedTablePlan {
     pub table_comment: Option<String>,
 }
 
+/// Pure in-memory typed table plans validated before opening a target database.
+pub(crate) struct PlannedTypedTables<'a> {
+    rows: BTreeMap<&'a str, Vec<ConceptRow<'a>>>,
+    plans: Vec<TypedTablePlan>,
+}
+
 /// What `materialize_typed_tables` left in the schema.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TypedMaterialization {
@@ -240,6 +249,11 @@ fn declared_keys(declaration: &DeclaredSchema) -> HashMap<String, &str> {
         .collect()
 }
 
+enum UndeclaredField<'a> {
+    Scalar { spellings: BTreeSet<&'a str> },
+    Structured,
+}
+
 /// Declared fields in catalog order, then the undeclared scalar fields the
 /// documents use, in key order. A field that is a list or mapping on any
 /// document is left out.
@@ -249,8 +263,7 @@ pub fn compile_plan(
     declaration: &DeclaredSchema,
 ) -> Result<TypedTablePlan, TypedTableError> {
     let declared = declared_keys(declaration);
-    let mut spellings: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
-    let mut structured: BTreeSet<String> = BTreeSet::new();
+    let mut undeclared: BTreeMap<String, UndeclaredField<'_>> = BTreeMap::new();
     for row in rows {
         declared_aliases(row.path, &row.frontmatter, &declared)?;
         for (name, value) in &row.frontmatter {
@@ -258,9 +271,15 @@ pub fn compile_plan(
             if declared.contains_key(&key) || is_reserved(name) {
                 continue;
             }
-            spellings.entry(key.clone()).or_default().insert(name);
+            let entry = undeclared
+                .entry(key)
+                .or_insert_with(|| UndeclaredField::Scalar {
+                    spellings: BTreeSet::new(),
+                });
             if !matches!(value, Value::String(_) | Value::Null) {
-                structured.insert(key);
+                *entry = UndeclaredField::Structured;
+            } else if let UndeclaredField::Scalar { spellings } = entry {
+                spellings.insert(name);
             }
         }
     }
@@ -275,11 +294,11 @@ pub fn compile_plan(
             comment: column.comment.clone(),
         })
         .collect();
-    for (key, names) in spellings {
-        if structured.contains(&key) {
+    for (_, state) in undeclared {
+        let UndeclaredField::Scalar { spellings } = state else {
             continue;
-        }
-        let names: Vec<&str> = names.into_iter().collect();
+        };
+        let names: Vec<&str> = spellings.into_iter().collect();
         let [name] = names.as_slice() else {
             return Err(TypedTableError::UndeclaredAlias {
                 concept_type: concept_type.to_owned(),
@@ -346,22 +365,28 @@ fn text(value: Option<&Value>) -> DbValue {
 }
 
 /// The authored value's lossless raw form for a declared type.
-fn raw_value(value: Option<&Value>, logical_type: &LogicalType) -> DbValue {
-    if !logical_type.is_list() {
-        return text(value);
+pub(crate) fn raw_value(value: Option<&Value>, logical_type: &LogicalType) -> DbValue {
+    match logical_type.raw_carrier() {
+        RawCarrier::ScalarText => text(value),
+        RawCarrier::FlatListJson => {
+            let Some(Value::Array(items)) = value else {
+                return DbValue::Null;
+            };
+            let strings: Option<Vec<Option<String>>> = items
+                .iter()
+                .map(|item| match item {
+                    Value::String(text) => Some(Some(text.clone())),
+                    Value::Null => Some(None),
+                    _ => None,
+                })
+                .collect();
+            strings.map_or(DbValue::Null, list_value)
+        }
+        RawCarrier::StructuredJson => match value {
+            None | Some(Value::Null) => DbValue::Null,
+            Some(other) => DbValue::Text(other.to_string()),
+        },
     }
-    let Some(Value::Array(items)) = value else {
-        return DbValue::Null;
-    };
-    let strings: Option<Vec<Option<String>>> = items
-        .iter()
-        .map(|item| match item {
-            Value::String(text) => Some(Some(text.clone())),
-            Value::Null => Some(None),
-            _ => None,
-        })
-        .collect();
-    strings.map_or(DbValue::Null, list_value)
 }
 
 fn row_values(
@@ -401,25 +426,25 @@ fn row_values(
 }
 
 fn matching_table<'e>(
-    existing: &'e [String],
+    existing: &'e [SchemaRelation],
     name: &str,
-) -> Result<Option<&'e str>, TypedTableError> {
+) -> Result<Option<&'e SchemaRelation>, TypedTableError> {
     let wanted = identifier_key(name);
-    let matches: Vec<&String> = existing
+    let matches: Vec<&SchemaRelation> = existing
         .iter()
-        .filter(|table| identifier_key(table) == wanted)
+        .filter(|relation| identifier_key(&relation.name) == wanted)
         .collect();
     match matches.as_slice() {
         [] => Ok(None),
-        [table] => Ok(Some(table.as_str())),
+        [relation] => Ok(Some(*relation)),
         _ => Err(TypedTableError::AmbiguousTable {
-            tables: matches.into_iter().cloned().collect(),
+            tables: matches.into_iter().map(|rel| rel.name.clone()).collect(),
         }),
     }
 }
 
 /// Comments a replaced table carried, so an overwrite keeps the ones its
-/// declaration does not restate.
+/// declaration does not restate. Column keys are folded with [`identifier_key`].
 fn existing_comments(
     connection: &Connection,
     schema: &Schema,
@@ -429,7 +454,8 @@ fn existing_comments(
     let table_comment = connection
         .prepare(
             "SELECT comment FROM duckdb_tables() \
-             WHERE database_name = ? AND schema_name = ? AND table_name = ?",
+             WHERE lower(database_name) = lower(?) AND lower(schema_name) = lower(?) \
+             AND lower(table_name) = lower(?)",
         )?
         .query_map(key, |row| row.get::<_, Option<String>>(0))?
         .next()
@@ -438,12 +464,21 @@ fn existing_comments(
     let columns = connection
         .prepare(
             "SELECT column_name, comment FROM duckdb_columns() \
-             WHERE database_name = ? AND schema_name = ? AND table_name = ? \
-             AND comment IS NOT NULL",
+             WHERE lower(database_name) = lower(?) AND lower(schema_name) = lower(?) \
+             AND lower(table_name) = lower(?) AND comment IS NOT NULL",
         )?
-        .query_map(key, |row| Ok((row.get(0)?, row.get(1)?)))?
+        .query_map(key, |row| {
+            let name: String = row.get(0)?;
+            let comment: String = row.get(1)?;
+            Ok((identifier_key(&name), comment))
+        })?
         .collect::<Result<_, _>>()?;
     Ok((table_comment, columns))
+}
+
+enum TzSetting {
+    Present(String),
+    Unsupported,
 }
 
 /// RAII guard switching `TimeZone` to `'UTC'` for the duration of a typed cast
@@ -456,12 +491,27 @@ struct UtcTimezoneGuard<'a> {
 
 impl<'a> UtcTimezoneGuard<'a> {
     fn enter(connection: &'a Connection) -> Result<Self, duckdb::Error> {
-        let previous: Option<String> = connection
-            .query_row("SELECT current_setting('TimeZone')", [], |row| row.get(0))
-            .ok();
-        if previous.is_some() {
-            connection.execute_batch("SET TimeZone = 'UTC'")?;
-        }
+        let setting = match connection.query_row("SELECT current_setting('TimeZone')", [], |row| {
+            row.get::<_, String>(0)
+        }) {
+            Ok(previous) => TzSetting::Present(previous),
+            Err(error)
+                if error
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("unrecognized configuration parameter") =>
+            {
+                TzSetting::Unsupported
+            }
+            Err(error) => return Err(error),
+        };
+        let previous = match setting {
+            TzSetting::Present(previous) => {
+                connection.execute_batch("SET TimeZone = 'UTC'")?;
+                Some(previous)
+            }
+            TzSetting::Unsupported => None,
+        };
         Ok(Self {
             connection,
             previous,
@@ -534,7 +584,7 @@ fn apply_comments(
         let name = field.name();
         let comment = field
             .comment()
-            .or_else(|| prior_columns.get(name).map(String::as_str));
+            .or_else(|| prior_columns.get(&identifier_key(name)).map(String::as_str));
         if let Some(comment) = comment {
             connection.execute_batch(&format!(
                 "COMMENT ON COLUMN {table}.{} IS {}",
@@ -570,6 +620,37 @@ pub fn build_plans(
     build_plans_from_rows(&rows, declarations)
 }
 
+/// Plan and collision-check every declared type in memory before opening a database.
+pub(crate) fn plan_typed_tables<'a>(
+    data: &'a BundleData,
+    declarations: &BTreeMap<String, DeclaredSchema>,
+) -> Result<PlannedTypedTables<'a>, TypedTableError> {
+    let rows = rows_by_type(data);
+    let plans = build_plans_from_rows(&rows, declarations)?;
+    let mut planned: HashMap<String, &str> = HashMap::new();
+    for plan in &plans {
+        let key = identifier_key(&plan.concept_type);
+        if let Some(previous) = planned.insert(key, &plan.concept_type)
+            && previous != plan.concept_type
+        {
+            return Err(TypedTableError::TypeAlias {
+                types: [previous.to_owned(), plan.concept_type.clone()],
+            });
+        }
+    }
+    Ok(PlannedTypedTables { rows, plans })
+}
+
+/// Write pre-planned declared type tables into `schema` inside an active [`ExportTx`].
+pub(crate) fn materialize_planned_typed_tables_in_tx(
+    tx: &ExportTx<'_>,
+    planned: PlannedTypedTables<'_>,
+    schema: &Schema,
+    overwrite: bool,
+) -> Result<TypedMaterialization, TypedTableError> {
+    materialize_planned_inner(tx.connection(), planned, schema, overwrite)
+}
+
 /// Write every declared type table into `schema` inside an active [`ExportTx`].
 pub fn materialize_typed_tables_in_tx(
     tx: &ExportTx<'_>,
@@ -578,7 +659,8 @@ pub fn materialize_typed_tables_in_tx(
     declarations: &BTreeMap<String, DeclaredSchema>,
     overwrite: bool,
 ) -> Result<TypedMaterialization, TypedTableError> {
-    materialize_typed_tables_inner(tx.connection(), data, schema, declarations, overwrite)
+    let planned = plan_typed_tables(data, declarations)?;
+    materialize_planned_inner(tx.connection(), planned, schema, overwrite)
 }
 
 /// Write every declared type table into `schema`, inside the caller's
@@ -591,36 +673,28 @@ pub fn materialize_typed_tables(
     declarations: &BTreeMap<String, DeclaredSchema>,
     overwrite: bool,
 ) -> Result<TypedMaterialization, TypedTableError> {
-    materialize_typed_tables_inner(connection, data, schema, declarations, overwrite)
+    let planned = plan_typed_tables(data, declarations)?;
+    materialize_planned_inner(connection, planned, schema, overwrite)
 }
 
-fn materialize_typed_tables_inner(
+fn materialize_planned_inner(
     connection: &Connection,
-    data: &BundleData,
+    planned_tables: PlannedTypedTables<'_>,
     schema: &Schema,
-    declarations: &BTreeMap<String, DeclaredSchema>,
     overwrite: bool,
 ) -> Result<TypedMaterialization, TypedTableError> {
-    let rows = rows_by_type(data);
-    let plans = build_plans_from_rows(&rows, declarations)?;
-    let existing = schema.tables(connection)?;
-    let mut planned: HashMap<String, &str> = HashMap::new();
-    for plan in &plans {
-        let key = identifier_key(&plan.concept_type);
-        if let Some(previous) = planned.insert(key, &plan.concept_type)
-            && previous != plan.concept_type
-        {
-            return Err(TypedTableError::TypeAlias {
-                types: [previous.to_owned(), plan.concept_type.clone()],
-            });
-        }
-    }
+    let PlannedTypedTables { rows, plans } = planned_tables;
+    let planned_keys: BTreeSet<String> = plans
+        .iter()
+        .map(|plan| identifier_key(&plan.concept_type))
+        .collect();
+    let existing = schema.relations(connection)?;
     let mut existing_matches = Vec::with_capacity(plans.len());
     let mut collisions = Vec::new();
     for plan in &plans {
         let matched = matching_table(&existing, &plan.concept_type)?;
-        if let Some(table) = matched {
-            collisions.push(table.to_owned());
+        if let Some(relation) = matched {
+            collisions.push(relation.name.clone());
         }
         existing_matches.push(matched);
     }
@@ -633,17 +707,25 @@ fn materialize_typed_tables_inner(
     }
     let unrecognized = existing
         .iter()
-        .filter(|table| !planned.contains_key(&identifier_key(table)))
-        .cloned()
+        .filter(|relation| !planned_keys.contains(&identifier_key(&relation.name)))
+        .map(|relation| relation.name.clone())
         .collect();
     connection.execute_batch(&format!("CREATE SCHEMA IF NOT EXISTS {}", schema.sql()))?;
     for (plan, matched) in plans.iter().zip(existing_matches) {
         let (prior_table, prior_columns) = match matched {
-            Some(table) => {
-                let comments = existing_comments(connection, schema, table)?;
-                connection.execute_batch(&format!("DROP TABLE {}", schema.table(table)))?;
-                comments
-            }
+            Some(relation) => match relation.kind {
+                SchemaRelationKind::Table => {
+                    let comments = existing_comments(connection, schema, &relation.name)?;
+                    connection
+                        .execute_batch(&format!("DROP TABLE {}", schema.table(&relation.name)))?;
+                    comments
+                }
+                SchemaRelationKind::View => {
+                    connection
+                        .execute_batch(&format!("DROP VIEW {}", schema.table(&relation.name)))?;
+                    (None, HashMap::new())
+                }
+            },
             None => (None, HashMap::new()),
         };
         connection.execute_batch(&ddl(plan, schema))?;
@@ -694,10 +776,12 @@ fn materialize_typed_tables_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::declared::parse_declared_schema;
+    use okf_engine::ConceptRecord;
 
     #[test]
     fn utc_timezone_guard_preserves_primary_update_error_without_masking() {
-        let connection = Connection::open_in_memory().unwrap();
+        let mut connection = Connection::open_in_memory().unwrap();
         connection.execute_batch("SET TimeZone = 'UTC'").unwrap();
         let schema = Schema::current(&connection, "main").unwrap();
         let plan = TypedTablePlan {
@@ -714,7 +798,7 @@ mod tests {
         // Inside an aborted transaction, restoring TimeZone fails with
         // "Current transaction is aborted". UtcTimezoneGuard::drop must ignore
         // that failure and preserve the primary UPDATE error.
-        let tx = ExportTx::begin(&connection).unwrap();
+        let tx = ExportTx::begin(&mut connection).unwrap();
         let error = populate_typed_columns(tx.connection(), &schema, &plan).unwrap_err();
         drop(tx);
         let message = error.to_string();
@@ -741,5 +825,102 @@ mod tests {
             .query_row("SELECT current_setting('TimeZone')", [], |row| row.get(0))
             .unwrap();
         assert_eq!(after, initial);
+    }
+
+    #[test]
+    fn json_and_nested_list_columns_materialize_non_null_values() {
+        let connection = Connection::open_in_memory().unwrap();
+        let schema = Schema::current(&connection, "okf_types").unwrap();
+        let decl = parse_declared_schema(
+            "CREATE TABLE \"Note\" (meta JSON, matrix BIGINT[][]);",
+            "Note",
+        )
+        .unwrap();
+        let declarations = BTreeMap::from([("Note".to_owned(), decl)]);
+        let data = BundleData {
+            root: "/b".to_owned(),
+            concepts: vec![ConceptRecord {
+                concept_id: "a".to_owned(),
+                logical_key: "a.md".to_owned(),
+                path: "a.md".to_owned(),
+                concept_type: "Note".to_owned(),
+                title: None,
+                description: None,
+                source_digest: String::new(),
+                parsed_digest: String::new(),
+                frontmatter_json: serde_json::json!({
+                    "type": "Note",
+                    "meta": {"k": "v"},
+                    "matrix": [["1", "2"], ["3"]]
+                })
+                .to_string(),
+                body: String::new(),
+            }],
+            reserved: Vec::new(),
+            links: Vec::new(),
+            diagnostics: Vec::new(),
+            markdown_count: 1,
+        };
+        materialize_typed_tables(&connection, &data, &schema, &declarations, false).unwrap();
+        let (meta, matrix): (String, String) = connection
+            .query_row(
+                "SELECT CAST(meta AS VARCHAR), CAST(to_json(matrix) AS VARCHAR) FROM okf_types.\"Note\"",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&meta).unwrap(),
+            serde_json::json!({"k": "v"})
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&matrix).unwrap(),
+            serde_json::json!([[1, 2], [3]])
+        );
+    }
+
+    #[test]
+    fn overwrite_preserves_comments_across_casing_and_replaces_views() {
+        let connection = Connection::open_in_memory().unwrap();
+        let schema = Schema::current(&connection, "okf_types").unwrap();
+        connection
+            .execute_batch(
+                "CREATE SCHEMA okf_types;
+                 CREATE TABLE okf_types.\"note\" (\"CODE\" VARCHAR);
+                 COMMENT ON COLUMN okf_types.\"note\".\"CODE\" IS 'kept comment';",
+            )
+            .unwrap();
+        let decl = parse_declared_schema("CREATE TABLE \"Note\" (code VARCHAR);", "Note").unwrap();
+        let declarations = BTreeMap::from([("Note".to_owned(), decl)]);
+        let data = BundleData {
+            root: "/b".to_owned(),
+            concepts: Vec::new(),
+            reserved: Vec::new(),
+            links: Vec::new(),
+            diagnostics: Vec::new(),
+            markdown_count: 0,
+        };
+        materialize_typed_tables(&connection, &data, &schema, &declarations, true).unwrap();
+        let comment: String = connection
+            .query_row(
+                "SELECT comment FROM duckdb_columns() \
+                 WHERE schema_name = 'okf_types' AND table_name = 'Note' AND column_name = 'code'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(comment, "kept comment");
+
+        // View collision must fail without overwrite, and succeed with overwrite.
+        connection
+            .execute_batch(
+                "DROP TABLE okf_types.\"Note\"; CREATE VIEW okf_types.\"note\" AS SELECT 1 AS x;",
+            )
+            .unwrap();
+        assert!(matches!(
+            materialize_typed_tables(&connection, &data, &schema, &declarations, false),
+            Err(TypedTableError::Collision { .. })
+        ));
+        materialize_typed_tables(&connection, &data, &schema, &declarations, true).unwrap();
     }
 }
