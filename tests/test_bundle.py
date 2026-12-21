@@ -360,3 +360,19 @@ def test_check_report_and_link_record_enforce_model_invariants(tmp_path: Path) -
             exists=False,
             origin="body",
         )
+
+    from okf_parser.models import MarkdownFacts, ReservedRecord  # noqa: PLC0415
+
+    with pytest.raises(ValidationError):
+        CheckReport(
+            root=tmp_path,
+            conformant=True,
+            markdown_count=-1,
+            concept_count=0,
+            reserved_count=0,
+            diagnostics=(),
+        )
+    with pytest.raises(ValidationError):
+        ReservedRecord.model_validate({"path": "other.md", "filename": "other.md", "body": ""})
+    with pytest.raises(ValueError, match="heading level"):
+        MarkdownFacts(links=(), headings=((7, "Too deep"),))

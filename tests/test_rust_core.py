@@ -115,3 +115,35 @@ def test_native_result_maps_failure_kinds(monkeypatch: pytest.MonkeyPatch) -> No
     assert cast("dict[str, object]", native_result("__cmd", _DummyRequest(value="x"))) == {
         "done": True
     }
+
+
+def test_blank_okf_core_is_ignored_and_malformed_facts_rejected(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from okf_parser.rust_core import native_binary, rust_markdown_facts_batch  # noqa: PLC0415
+
+    monkeypatch.setenv("OKF_CORE", "   ")
+    assert native_binary().exists()
+
+    (tmp_path / "a.md").write_text("---\ntype: Note\n---\n# A\n", encoding="utf-8")
+    pinned = Path(native_binary())
+    bundle = load_bundle(tmp_path, rust_core=pinned)
+    assert bundle._rust_core == pinned  # noqa: SLF001
+
+    class _Completed:
+        returncode = 0
+        stderr = ""
+        stdout = '[{"links": [], "headings": []}]'
+
+    monkeypatch.setattr("okf_parser.rust_core.subprocess.run", lambda *_a, **_kw: _Completed())
+    with pytest.raises(RustCoreError, match="cardinality"):
+        rust_markdown_facts_batch(("# A", "# B"), pinned)
+
+    class _BadCompleted:
+        returncode = 0
+        stderr = ""
+        stdout = '[{"links": [123], "headings": []}]'
+
+    monkeypatch.setattr("okf_parser.rust_core.subprocess.run", lambda *_a, **_kw: _BadCompleted())
+    with pytest.raises(RustCoreError, match="invalid okf-core response"):
+        rust_markdown_facts_batch(("# A",), pinned)

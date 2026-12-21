@@ -995,3 +995,29 @@ def test_apply_rejects_preview_token_without_write(
             write=False,
             expected_preview_token="stale-token",  # noqa: S106 - non-secret test token
         )
+
+
+def test_apply_rejects_blank_inputs_bare_exclude_and_bad_report(tmp_path: Path) -> None:
+    from pydantic import ValidationError  # noqa: PLC0415
+
+    from okf_parser.apply import ApplyError, _ApplyReport  # noqa: PLC0415
+
+    with pytest.raises(ApplyError, match="sql must not be blank"):
+        apply_bundle(str(tmp_path), sql="   ")
+    with pytest.raises(ApplyError, match="type_name must not be blank"):
+        apply_bundle(str(tmp_path), type_name=" ", field_name="x", from_value="a", to_value="b")
+    with pytest.raises(ApplyError, match="field_name must not be blank"):
+        apply_bundle(str(tmp_path), type_name="Note", field_name=" ", from_value="a", to_value="b")
+    with pytest.raises(TypeError, match="exclude"):
+        apply_bundle(str(tmp_path), sql="SELECT 1", exclude="vendor")
+
+    with pytest.raises(ValidationError):
+        _ApplyReport(
+            changed_paths=(),
+            skipped_paths=(),
+            succeeded=True,
+            written=False,
+            validation=(),
+            conflict_paths=(),
+            error="contradiction",
+        )

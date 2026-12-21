@@ -8,16 +8,16 @@ contracts it returns.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, JsonValue
+from pydantic import BaseModel, ConfigDict, JsonValue, model_validator
 
 from okf_parser.pydantic_projection import (
     build_dynamic_pydantic_models,
     render_pydantic_source,
 )
 from okf_parser.relational_schema import RelationalSchemaError
-from okf_parser.rust_core import ErrorKind, native_result
+from okf_parser.rust_core import ErrorKind, native_result, normalize_exclude
 from okf_parser.schema_contract import (
     ProjectionError,
     RefsMode,
@@ -38,10 +38,40 @@ if TYPE_CHECKING:
 type SchemaTarget = Literal["contracts", "json", "zod", "graphql"]
 
 
+def validate_schema_options(
+    *,
+    target: SchemaTarget | Literal["pydantic"],
+    zod_import: str,
+    relational_schema: str | None,
+    refs: str,
+) -> None:
+    """Reject incompatible schema export option combinations with SchemaExportError."""
+    if refs not in {"key", "embed"}:
+        msg = f"unsupported refs mode: {refs!r}"
+        raise SchemaExportError(msg)
+    if zod_import not in {"zod", "astro"}:
+        msg = f"unsupported zod_import: {zod_import!r}"
+        raise SchemaExportError(msg)
+    if target == "graphql":
+        if relational_schema is not None or refs == "embed":
+            msg = "GraphQL schema export does not accept a relational schema or refs='embed'"
+            raise SchemaExportError(msg)
+        if zod_import != "zod":
+            msg = "zod_import is only valid for Zod schema output"
+            raise SchemaExportError(msg)
+        return
+    if target != "zod" and zod_import != "zod":
+        msg = "zod_import is only valid for Zod schema output"
+        raise SchemaExportError(msg)
+    if refs == "embed" and relational_schema is None:
+        msg = "refs='embed' requires a relational schema"
+        raise SchemaExportError(msg)
+
+
 class SchemaRequest(BaseModel):
     """One ``__schema`` request: a bundle, its compile options, and a target."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     path: str
     target: SchemaTarget
@@ -52,6 +82,16 @@ class SchemaRequest(BaseModel):
     spec_template: str | None = None
     relational_schema: str | None = None
     refs: RefsMode = "key"
+
+    @model_validator(mode="after")
+    def _validate_options(self) -> Self:
+        validate_schema_options(
+            target=self.target,
+            zod_import=self.zod_import,
+            relational_schema=self.relational_schema,
+            refs=self.refs,
+        )
+        return self
 
 
 SCHEMA_ERRORS: Mapping[ErrorKind, Callable[[str], Exception]] = {
@@ -71,9 +111,12 @@ def native_schema(
     errors: Mapping[ErrorKind, Callable[[str], Exception]] = SCHEMA_ERRORS,
 ) -> dict[str, JsonValue]:
     """Answer one ``__schema`` request, raising the schema error it names."""
-    if request.refs == "embed" and request.relational_schema is None:
-        msg = "refs='embed' requires a relational schema"
-        raise SchemaExportError(msg)
+    validate_schema_options(
+        target=request.target,
+        zod_import=request.zod_import,
+        relational_schema=request.relational_schema,
+        refs=request.refs,
+    )
     return native_result("__schema", request, errors)
 
 
@@ -98,11 +141,18 @@ def build_schema_contracts(
     compose a root contract with named sibling-schema references; they never
     become concept types themselves.
     """
+    patterns = normalize_exclude(exclude)
+    validate_schema_options(
+        target="contracts",
+        zod_import="zod",
+        relational_schema=relational_schema,
+        refs=refs,
+    )
     result = native_schema(
         SchemaRequest(
             path=path,
             target="contracts",
-            exclude=tuple(exclude),
+            exclude=patterns,
             infer_types=infer_types,
             casts=tuple(casts),
             spec_template=spec_template,
@@ -170,11 +220,18 @@ def export_json_schema(
     refs: RefsMode = "key",
 ) -> dict[str, Any]:
     """Export the canonical JSON Schema representation for each concept type."""
+    patterns = normalize_exclude(exclude)
+    validate_schema_options(
+        target="json",
+        zod_import="zod",
+        relational_schema=relational_schema,
+        refs=refs,
+    )
     return native_schema(
         SchemaRequest(
             path=str(Path(path)),
             target="json",
-            exclude=tuple(exclude),
+            exclude=patterns,
             infer_types=infer_types,
             casts=tuple(casts),
             spec_template=spec_template,
@@ -196,11 +253,18 @@ def export_zod_schema(
     refs: RefsMode = "key",
 ) -> str:
     """Generate canonical Zod declarations, using generic Zod by default."""
+    patterns = normalize_exclude(exclude)
+    validate_schema_options(
+        target="zod",
+        zod_import=zod_import,
+        relational_schema=relational_schema,
+        refs=refs,
+    )
     result = native_schema(
         SchemaRequest(
             path=path,
             target="zod",
-            exclude=tuple(exclude),
+            exclude=patterns,
             infer_types=infer_types,
             casts=tuple(casts),
             zod_import=zod_import,
@@ -227,4 +291,5 @@ __all__ = [
     "export_json_schema",
     "export_pydantic_source",
     "export_zod_schema",
+    "validate_schema_options",
 ]

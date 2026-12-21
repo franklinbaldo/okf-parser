@@ -6,12 +6,13 @@ import json
 import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Protocol
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from okf_parser.models import FRONTMATTER_ADAPTER, YamlValue
-from okf_parser.rust_core import native_result
+from okf_parser.rust_core import RustCoreError, native_result
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -41,7 +42,7 @@ class OKFRepresentation:
                 msg = "OKF metadata mappings must use string keys"
                 raise TypeError(msg)
             metadata[key] = item
-        object.__setattr__(self, "metadata", metadata)
+        object.__setattr__(self, "metadata", MappingProxyType(metadata))
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,7 +74,7 @@ class OKFDocument:
             msg = "OKFDocument.body must be a string"
             raise TypeError(msg)
 
-        object.__setattr__(self, "frontmatter", frontmatter)
+        object.__setattr__(self, "frontmatter", MappingProxyType(frontmatter))
 
 
 class SupportsOKF(Protocol):
@@ -245,7 +246,7 @@ class _RenderRequest(BaseModel):
 
 
 class _Rendered(BaseModel):
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     documents: list[str]
 
@@ -268,7 +269,11 @@ def render_documents(documents: Sequence[tuple[Mapping[str, YamlValue], str]]) -
             ]
         ),
     )
-    return _Rendered.model_validate(result).documents
+    rendered = _Rendered.model_validate(result)
+    if len(rendered.documents) != len(documents):
+        msg = "okf-parser __render response cardinality does not match request"
+        raise RustCoreError(msg)
+    return rendered.documents
 
 
 def dumps(value: object, *, concept_type: str | None = None) -> str:

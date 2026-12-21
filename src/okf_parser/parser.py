@@ -108,6 +108,9 @@ def parse_texts(
         _ParseRequest(documents=tuple(_Document(text=text, optional=optional) for text in texts)),
     )
     answer = _ParseAnswer.model_validate(result)
+    if len(answer.documents) != len(texts):
+        msg = "okf-parser __parse response cardinality does not match request"
+        raise RustCoreError(msg)
     return tuple(
         DocumentParseError(item.error) if isinstance(item, _Invalid) else item
         for item in answer.documents

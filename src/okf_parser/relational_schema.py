@@ -31,6 +31,15 @@ class KeyConstraint:
     name: str
     primary: bool
 
+    def __post_init__(self) -> None:
+        """Require a non-blank table name and at least one key column."""
+        if not self.table.strip():
+            msg = "KeyConstraint.table must not be empty"
+            raise ValueError(msg)
+        if not self.columns:
+            msg = "KeyConstraint.columns must not be empty"
+            raise ValueError(msg)
+
 
 @dataclass(frozen=True, slots=True)
 class ForeignKeyConstraint:
@@ -41,6 +50,21 @@ class ForeignKeyConstraint:
     referenced_table: str
     referenced_columns: tuple[str, ...]
     name: str
+
+    def __post_init__(self) -> None:
+        """Require non-blank table names and aligned non-empty column tuples."""
+        if not self.table.strip():
+            msg = "ForeignKeyConstraint.table must not be empty"
+            raise ValueError(msg)
+        if not self.referenced_table.strip():
+            msg = "ForeignKeyConstraint.referenced_table must not be empty"
+            raise ValueError(msg)
+        if not self.columns:
+            msg = "ForeignKeyConstraint.columns must not be empty"
+            raise ValueError(msg)
+        if len(self.columns) != len(self.referenced_columns):
+            msg = "ForeignKeyConstraint columns and referenced_columns must have equal length"
+            raise ValueError(msg)
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +82,8 @@ class _RelationalSchemaRequest(BaseModel):
 
 
 class _Key(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
     table: str
     columns: tuple[str, ...]
     name: str
@@ -65,6 +91,8 @@ class _Key(BaseModel):
 
 
 class _ForeignKey(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
     table: str
     columns: tuple[str, ...]
     referenced_table: str
@@ -73,6 +101,8 @@ class _ForeignKey(BaseModel):
 
 
 class _Relational(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
     keys: tuple[_Key, ...]
     foreign_keys: tuple[_ForeignKey, ...]
 

@@ -12,9 +12,9 @@ parsed document matches, any other conflicts and blocks the import) or, with
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, JsonValue
+from pydantic import BaseModel, ConfigDict, JsonValue, model_validator
 
 from okf_parser.rust_core import native_result
 
@@ -108,6 +108,32 @@ class _ImportRequest(BaseModel):
     expected_preview_token: str | None
 
 
+class _ImportReport(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    created: tuple[str, ...]
+    would_create: tuple[str, ...]
+    skipped_existing: tuple[str, ...]
+    matched_existing: tuple[str, ...]
+    conflicting_existing: tuple[str, ...]
+    duplicate_ids: tuple[str, ...]
+    preview_token: str
+    written: bool
+
+    @model_validator(mode="after")
+    def _validate_invariants(self) -> Self:
+        if self.written and (self.would_create or self.conflicting_existing or self.duplicate_ids):
+            msg = (
+                "ImportReport cannot be written with pending or blocking paths "
+                "(would_create/conflicting_existing/duplicate_ids)"
+            )
+            raise ValueError(msg)
+        if (self.duplicate_ids or self.conflicting_existing) and (self.written or self.created):
+            msg = "ImportReport cannot create or write when blocked by duplicates or conflicts"
+            raise ValueError(msg)
+        return self
+
+
 def import_bundle(
     source: str,
     path: str,
@@ -134,7 +160,7 @@ def import_bundle(
             token = None
         case _Commit(expected_preview_token=token):
             req_write = True
-    return native_result(
+    result = native_result(
         "__import",
         _ImportRequest(
             source=source,
@@ -148,3 +174,5 @@ def import_bundle(
         ),
         {"request": BundleImportError},
     )
+    _ImportReport.model_validate(result)
+    return dict(result)

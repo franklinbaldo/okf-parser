@@ -21,11 +21,11 @@ migration script, not the safety of a JSON Schema document.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, model_validator
 
-from okf_parser.duckdb_types import logical_type_from_catalog
+from okf_parser.duckdb_types import WireLogicalType
 from okf_parser.rust_core import native_result
 from okf_parser.type_specs import spec_relative_path
 
@@ -45,6 +45,16 @@ class DeclaredSchema:
     columns: dict[str, DuckDBLogicalType]
     table_comment: str | None
     column_comments: dict[str, str]
+
+    def __post_init__(self) -> None:
+        """Require a non-empty table name and comments matching declared columns."""
+        if not self.table_name.strip():
+            msg = "DeclaredSchema.table_name must be non-empty"
+            raise ValueError(msg)
+        unknown = sorted(set(self.column_comments) - set(self.columns))
+        if unknown:
+            msg = f"column comments reference unknown column(s): {', '.join(unknown)}"
+            raise ValueError(msg)
 
 
 def declared_schema_relative_path(spec_template: str, concept_type: str) -> str | None:
@@ -68,22 +78,30 @@ class _DeclaredSchemaRequest(BaseModel):
     concept_type: str
 
 
-class _CatalogType(BaseModel):
-    sql: str
-    precision: int | None = None
-    scale: int | None = None
-
-
 class _Column(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
     name: str
-    logical_type: _CatalogType
+    logical_type: WireLogicalType
     comment: str | None = None
 
 
 class _Declared(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
     table_name: str
     columns: list[_Column]
     table_comment: str | None = None
+
+    @model_validator(mode="after")
+    def _reject_duplicate_columns(self) -> Self:
+        seen: set[str] = set()
+        for column in self.columns:
+            if column.name in seen:
+                msg = f"duplicate column in declared schema response: {column.name!r}"
+                raise ValueError(msg)
+            seen.add(column.name)
+        return self
 
 
 def parse_declared_schema(sql_text: str, concept_type: str) -> DeclaredSchema:
@@ -104,14 +122,7 @@ def parse_declared_schema(sql_text: str, concept_type: str) -> DeclaredSchema:
     declared = _Declared.model_validate(result)
     return DeclaredSchema(
         table_name=declared.table_name,
-        columns={
-            column.name: logical_type_from_catalog(
-                column.logical_type.sql,
-                numeric_precision=column.logical_type.precision,
-                numeric_scale=column.logical_type.scale,
-            )
-            for column in declared.columns
-        },
+        columns={column.name: column.logical_type.to_logical_type() for column in declared.columns},
         table_comment=declared.table_comment,
         column_comments={
             column.name: column.comment for column in declared.columns if column.comment is not None

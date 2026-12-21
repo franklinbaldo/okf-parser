@@ -112,3 +112,26 @@ def test_facts_cardinality_mismatch_raises_instead_of_misaligning(
 
     with pytest.raises(ValueError, match="zip"):
         list(ingest_documents(tmp_path, (IngestionCapability.MARKDOWN_FACTS,)))
+
+
+def test_ingestion_trims_types_rejects_bare_exclude_and_enforces_envelope_invariants(
+    tmp_path: Path,
+) -> None:
+    from okf_parser.ingestion import DocumentEnvelope, discover  # noqa: PLC0415
+
+    (tmp_path / "blank.md").write_text('---\ntype: "   "\n---\nBody\n', encoding="utf-8")
+    (tmp_path / "padded.md").write_text('---\ntype: " Note "\n---\nBody\n', encoding="utf-8")
+
+    envelopes = {
+        item.path: item for item in ingest_documents(tmp_path, (IngestionCapability.FRONTMATTER,))
+    }
+    assert envelopes["blank.md"].classification == "untyped"
+    assert envelopes["padded.md"].classification == "typed:Note"
+
+    with pytest.raises(TypeError, match="exclude"):
+        discover(tmp_path, exclude="vendor")
+
+    with pytest.raises(ValueError, match="ordinal"):
+        DocumentEnvelope(path="a.md", ordinal=-1, classification="untyped", size=0)
+    with pytest.raises(ValueError, match="error"):
+        DocumentEnvelope(path="a.md", ordinal=0, classification="invalid", size=0, error=None)

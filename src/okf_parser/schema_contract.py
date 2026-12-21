@@ -15,7 +15,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from okf_parser.duckdb_types import DuckDBLogicalType, logical_type_from_catalog
+from okf_parser.duckdb_types import DuckDBLogicalType, WireLogicalType
 
 type CastKind = Literal["string", "boolean", "integer", "number", "date", "datetime"]
 type ZodImport = Literal["zod", "astro"]
@@ -50,6 +50,12 @@ class ScalarNode:
     kind: CastKind
     declared_type: DuckDBLogicalType | None = None
 
+    def __post_init__(self) -> None:
+        """Reject list declared types on a scalar node."""
+        if self.declared_type is not None and self.declared_type.family == "list":
+            msg = "ScalarNode cannot carry a list declared_type"
+            raise ValueError(msg)
+
 
 @dataclass(frozen=True, slots=True)
 class LiteralNode:
@@ -71,6 +77,12 @@ class ListNode:
     item_nullable: bool
     declared_type: DuckDBLogicalType | None = None
 
+    def __post_init__(self) -> None:
+        """Reject non-list declared types on a list node."""
+        if self.declared_type is not None and self.declared_type.family != "list":
+            msg = f"ListNode requires a list declared_type, got {self.declared_type.family!r}"
+            raise ValueError(msg)
+
 
 @dataclass(frozen=True, slots=True)
 class RefNode:
@@ -87,6 +99,21 @@ class RefNode:
     position: int
     value: ContractNode
     embedded: bool = False
+
+    def __post_init__(self) -> None:
+        """Validate reference target, column arity, and position bounds."""
+        if not self.concept_type.strip():
+            msg = "RefNode.concept_type must be non-empty"
+            raise ValueError(msg)
+        if not self.columns:
+            msg = "RefNode.columns must be non-empty"
+            raise ValueError(msg)
+        if len(self.columns) != len(self.referenced_columns):
+            msg = "RefNode columns and referenced_columns must have the same length"
+            raise ValueError(msg)
+        if not 0 <= self.position < len(self.columns):
+            msg = f"RefNode.position ({self.position}) out of range for {len(self.columns)} columns"
+            raise ValueError(msg)
 
     @property
     def reference_metadata(self) -> dict[str, object]:
@@ -121,6 +148,15 @@ class ObjectNode:
 
     fields: tuple[FieldContract, ...]
 
+    def __post_init__(self) -> None:
+        """Reject duplicate field names within one object node."""
+        seen: set[str] = set()
+        for field in self.fields:
+            if field.name in seen:
+                msg = f"duplicate field name in ObjectNode: {field.name!r}"
+                raise ValueError(msg)
+            seen.add(field.name)
+
 
 @dataclass(frozen=True, slots=True)
 class TypeContract:
@@ -129,6 +165,15 @@ class TypeContract:
     concept_type: str
     model_name: str
     root: ObjectNode
+
+    def __post_init__(self) -> None:
+        """Require non-empty concept_type and model_name."""
+        if not self.concept_type.strip():
+            msg = "TypeContract.concept_type must be non-empty"
+            raise ValueError(msg)
+        if not self.model_name.strip():
+            msg = "TypeContract.model_name must be non-empty"
+            raise ValueError(msg)
 
 
 def model_name(value: str, suffix: str) -> str:
@@ -151,12 +196,7 @@ class _Wire(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
 
-class _WireType(_Wire):
-    sql: str
-    family: str
-    precision: int | None = None
-    scale: int | None = None
-    element: _WireType | None = None
+_WireType = WireLogicalType
 
 
 class _WireScalar(_Wire):
@@ -222,13 +262,7 @@ class _WireContracts(_Wire):
 def _logical_type(wire: _WireType) -> DuckDBLogicalType:
     # The catalog classifier is the one source of the family; the binary's
     # precision, scale, and element are DuckDB's own and win over the spelling.
-    element = None if wire.element is None else _logical_type(wire.element)
-    return logical_type_from_catalog(
-        wire.sql,
-        numeric_precision=wire.precision,
-        numeric_scale=wire.scale,
-        element=element,
-    )
+    return wire.to_logical_type()
 
 
 def _field(wire: _WireField) -> FieldContract:

@@ -246,3 +246,33 @@ def test_graphql_runtime_rejects_bundle_types_missing_from_projection(tmp_path: 
 
     with pytest.raises(SchemaExportError, match="absent from GraphQL projection: 'Rotina'"):
         _Runtime(bundle, empty_projection, {})
+
+
+def test_graphql_scalar_coercion_and_case_insensitive_typed_lookup(tmp_path: Path) -> None:
+    from okf_parser.graphql_adapter import (  # noqa: PLC0415
+        _coerce_scalar,
+        _lookup_typed_field,
+        _Runtime,
+    )
+
+    assert _coerce_scalar("42", "Int") == 42
+    assert _coerce_scalar("true", "Boolean") is True
+    assert _coerce_scalar(float("nan"), "Float") is None
+    assert _coerce_scalar("inf", "Float") is None
+    with pytest.raises(TypeError, match="boolean"):
+        _coerce_scalar(value=True, scalar="Int")
+
+    assert _lookup_typed_field({"Custo": 12.5}, {}, "custo") == 12.5
+
+    with pytest.raises(ValueError, match="pagination requires"):
+        _Runtime._pagination({"first": True, "offset": 0})  # noqa: SLF001
+    with pytest.raises(ValueError, match="pagination requires"):
+        _Runtime._pagination({"first": 10, "offset": False})  # noqa: SLF001
+
+    (tmp_path / "item.md").write_text(
+        "---\ntype: Item\ncount: 7\nactive: true\n---\nBody\n", encoding="utf-8"
+    )
+    adapter = GraphQLReadAdapter(str(tmp_path), infer_types=True)
+    result = adapter.execute("{ concepts { id ... on ItemConcept { count active } } }")
+    assert result.errors == ()
+    assert result.data == {"concepts": [{"id": "item", "count": "7", "active": True}]}

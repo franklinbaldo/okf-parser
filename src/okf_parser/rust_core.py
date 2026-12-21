@@ -18,7 +18,7 @@ import shutil
 import subprocess
 import sysconfig
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
 
@@ -56,6 +56,15 @@ def packaged_rust_core() -> Path | None:
     return None
 
 
+def normalize_exclude(exclude: Sequence[str]) -> tuple[str, ...]:
+    """Return exclusion patterns as a tuple, rejecting a bare string."""
+    if isinstance(exclude, str):
+        # A bare string is iterable and would otherwise become single-character globs.
+        msg = f"exclude takes a sequence of patterns, not the single string {exclude!r}"
+        raise TypeError(msg)
+    return tuple(exclude)
+
+
 def resolve_rust_core(
     *,
     explicit: Path | None = None,
@@ -71,7 +80,7 @@ def resolve_rust_core(
         return packaged
 
     environment = os.environ if environ is None else environ
-    configured = environment.get("OKF_CORE")
+    configured = environment.get("OKF_CORE", "").strip()
     if configured:
         return Path(configured)
 
@@ -98,10 +107,34 @@ def native_binary(explicit: Path | None = None) -> Path:
     return executable
 
 
+def _run_native(
+    argv: Sequence[str | Path],
+    *,
+    label: str,
+    input_text: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    try:
+        completed = subprocess.run(  # noqa: S603 - fixed argv to the packaged binary
+            argv,
+            input=input_text,
+            capture_output=True,
+            check=False,
+            encoding="utf-8",
+            errors="strict",
+        )
+    except (OSError, UnicodeDecodeError) as exc:
+        message = f"failed to run okf-parser {label}: {exc}"
+        raise RustCoreError(message) from exc
+    if completed.returncode != 0:
+        message = completed.stderr.strip() or f"okf-parser {label} exited {completed.returncode}"
+        raise RustCoreError(message)
+    return completed
+
+
 class BundleRecords(BaseModel):
     """One bundle's records, diagnostics and graph summary, as the binary loaded them."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     root: str
     concepts: tuple[ConceptRecord, ...]
@@ -122,6 +155,9 @@ def rust_load_bundle(
     root: Path, executable: Path, exclude: Sequence[str] = (), *, read_concurrency: int = 32
 ) -> EngineLoad:
     """Run the native engine and validate its answer against the protocol."""
+    if isinstance(read_concurrency, bool) or not 1 <= read_concurrency <= 256:  # noqa: PLR2004
+        msg = "read_concurrency must be an integer from 1 through 256"
+        raise ValueError(msg)
     command = [
         str(executable),
         "__engine-load",
@@ -129,14 +165,9 @@ def rust_load_bundle(
         "--read-concurrency",
         str(read_concurrency),
     ]
-    for pattern in exclude:
+    for pattern in normalize_exclude(exclude):
         command.extend(("--exclude", pattern))
-    completed = subprocess.run(  # noqa: S603
-        command, capture_output=True, check=False, encoding="utf-8", errors="strict"
-    )
-    if completed.returncode != 0:
-        message = completed.stderr.strip() or f"okf exited with {completed.returncode}"
-        raise RustCoreError(message)
+    completed = _run_native(command, label="__engine-load")
     try:
         return EngineLoad.model_validate_json(completed.stdout)
     except ValidationError as exc:
@@ -202,17 +233,11 @@ _NATIVE_RESPONSE_ADAPTER: TypeAdapter[NativeResponse] = TypeAdapter(NativeRespon
 
 def call_native(command: str, request: BaseModel, executable: Path | None = None) -> NativeResponse:
     """Send one JSON request to a hidden binary command and validate the answer."""
-    completed = subprocess.run(  # noqa: S603 - fixed argv to the packaged binary
+    completed = _run_native(
         [str(native_binary(executable)), command],
-        input=request.model_dump_json(),
-        capture_output=True,
-        check=False,
-        encoding="utf-8",
-        errors="strict",
+        label=command,
+        input_text=request.model_dump_json(),
     )
-    if completed.returncode != 0:
-        message = completed.stderr.strip() or f"okf-parser {command} exited {completed.returncode}"
-        raise RustCoreError(message)
     try:
         return _NATIVE_RESPONSE_ADAPTER.validate_json(completed.stdout)
     except ValidationError as exc:
@@ -230,13 +255,19 @@ def native_result(
     command: str,
     request: BaseModel,
     errors: Mapping[ErrorKind, Callable[[str], Exception]] | None = None,
+    *,
+    executable: Path | None = None,
 ) -> dict[str, JsonValue]:
     """Answer one request, or raise its error.
 
     The error becomes the exception ``errors`` maps its kind to; unmapped, a
     ``request`` error is a ``ValueError`` and any other a ``RustCoreError``.
     """
-    response = call_native(command, request)
+    response = (
+        call_native(command, request)
+        if executable is None
+        else call_native(command, request, executable=executable)
+    )
     match response:
         case NativeFailure(error=error):
             raise_as = (errors or {}).get(error.kind)
@@ -249,40 +280,29 @@ def native_result(
             return result
 
 
-class _FactsPayload(TypedDict):
-    links: list[str]
-    headings: list[tuple[int, str]]
+class _FactsItem(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
+
+    links: tuple[str, ...]
+    headings: tuple[tuple[int, str], ...]
 
 
-def _validate_payload(payload: object, expected: int) -> list[_FactsPayload]:
-    if not isinstance(payload, list) or len(payload) != expected:
-        msg = "response cardinality does not match request"
-        raise RustCoreError(msg)
-    return cast("list[_FactsPayload]", payload)
+_FACTS_ADAPTER: TypeAdapter[tuple[_FactsItem, ...]] = TypeAdapter(tuple[_FactsItem, ...])
 
 
 def rust_markdown_facts_batch(bodies: Sequence[str], executable: Path) -> tuple[MarkdownFacts, ...]:
     """Extract Markdown facts in one coarse Rust subprocess invocation."""
-    completed = subprocess.run(  # noqa: S603
+    completed = _run_native(
         [executable, "__engine-facts"],
-        input=json.dumps({"documents": bodies}, ensure_ascii=False),
-        capture_output=True,
-        check=False,
-        encoding="utf-8",
-        errors="strict",
+        label="__engine-facts",
+        input_text=json.dumps({"documents": bodies}, ensure_ascii=False),
     )
-    if completed.returncode != 0:
-        message = completed.stderr.strip() or f"okf-core exited with {completed.returncode}"
-        raise RustCoreError(message)
     try:
-        payload = _validate_payload(json.loads(completed.stdout), len(bodies))
-        return tuple(
-            MarkdownFacts(
-                links=tuple(item["links"]),
-                headings=tuple((int(level), text) for level, text in item["headings"]),
-            )
-            for item in payload
-        )
-    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        items = _FACTS_ADAPTER.validate_json(completed.stdout)
+        if len(items) != len(bodies):
+            msg = "response cardinality does not match request"
+            raise RustCoreError(msg)
+        return tuple(MarkdownFacts(links=item.links, headings=item.headings) for item in items)
+    except (ValidationError, ValueError) as exc:
         msg = f"invalid okf-core response: {exc}"
         raise RustCoreError(msg) from exc

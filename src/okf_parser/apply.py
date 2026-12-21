@@ -14,11 +14,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from okf_parser.rust_core import native_result
+from okf_parser.rust_core import native_result, normalize_exclude
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -72,6 +72,9 @@ def _resolve_edit_mode(
         if has_any_shorthand:
             msg = "sql and type_name/field_name/from_value/to_value are mutually exclusive"
             raise ApplyError(msg)
+        if not sql.strip():
+            msg = "sql must not be blank"
+            raise ApplyError(msg)
         return _SqlEdit(sql=sql)
     if (
         type_name is not None
@@ -79,6 +82,12 @@ def _resolve_edit_mode(
         and from_value is not None
         and to_value is not None
     ):
+        if not type_name.strip():
+            msg = "type_name must not be blank"
+            raise ApplyError(msg)
+        if not field_name.strip():
+            msg = "field_name must not be blank"
+            raise ApplyError(msg)
         return _FieldUpdateEdit(
             type_name=type_name,
             field_name=field_name,
@@ -119,6 +128,46 @@ class _ApplyRequest(BaseModel):
     expected_preview_token: str | None
 
 
+class _ValidationItem(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    code: str
+    path: str
+    message: str
+
+
+class _ApplyReport(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    changed_paths: tuple[str, ...]
+    skipped_paths: tuple[str, ...]
+    succeeded: bool
+    written: bool
+    validation: tuple[_ValidationItem, ...]
+    conflict_paths: tuple[str, ...]
+    error: str | None = None
+    preview_token: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_invariants(self) -> Self:
+        if self.written and (
+            not self.succeeded
+            or self.error is not None
+            or self.skipped_paths
+            or self.validation
+            or self.conflict_paths
+        ):
+            msg = "ApplyReport cannot be written unless succeeded without error/skips/conflicts"
+            raise ValueError(msg)
+        if self.succeeded and self.error is not None:
+            msg = "ApplyReport cannot report an error when succeeded is true"
+            raise ValueError(msg)
+        if not self.succeeded and self.error is None:
+            msg = "ApplyReport must report an error when succeeded is false"
+            raise ValueError(msg)
+        return self
+
+
 def apply_bundle(  # each argument is an independent public CLI flag.
     path: str,
     *,
@@ -144,6 +193,7 @@ def apply_bundle(  # each argument is an independent public CLI flag.
         write=write,
         expected_preview_token=expected_preview_token,
     )
+    normalized_exclude = list(normalize_exclude(exclude))
     match edit_mode:
         case _SqlEdit(sql=resolved_sql):
             req_sql = resolved_sql
@@ -164,7 +214,7 @@ def apply_bundle(  # each argument is an independent public CLI flag.
             token = None
         case _Commit(expected_preview_token=token):
             req_write = True
-    return native_result(
+    result = native_result(
         "__apply",
         _ApplyRequest(
             path=str(Path(path).resolve()),
@@ -173,10 +223,12 @@ def apply_bundle(  # each argument is an independent public CLI flag.
             field=req_field,
             from_value=req_from,
             to=req_to,
-            exclude=list(exclude),
+            exclude=normalized_exclude,
             spec_template=spec_template,
             write=req_write,
             expected_preview_token=token,
         ),
         {"request": ApplyError},
     )
+    _ApplyReport.model_validate(result)
+    return dict(result)

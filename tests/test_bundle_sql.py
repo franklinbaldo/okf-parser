@@ -163,3 +163,36 @@ def test_split_top_level_handles_doubled_quotes_and_rejects_unbalanced_types() -
     ):
         with pytest.raises(ValueError, match=r"unbalanced|unclosed"):
             _split_top_level(malformed)
+
+
+def test_sql_ast_and_result_invariants(tmp_path: Path) -> None:
+    from datetime import UTC, datetime, time  # noqa: PLC0415
+
+    from okf_parser.bundle import load_bundle  # noqa: PLC0415
+    from okf_parser.sql import SqlColumn, SqlResult, query_bundle  # noqa: PLC0415
+
+    assert decode_value({"a  b": "1.25"}, 'STRUCT("a  b" DECIMAL(4,2))') == {
+        "a  b": Decimal("1.25")
+    }
+    assert decode_value([1, 2], "INT[2]") == [1, 2]
+    utc_value = decode_value("2026-08-07T10:30:00-03:00", "TIMESTAMPTZ")
+    assert utc_value == datetime(2026, 8, 7, 13, 30, 0, tzinfo=UTC)
+    assert isinstance(utc_value, datetime)
+    assert utc_value.tzinfo == UTC
+    tz_time = decode_value("09:15:00-03:00", "TIME WITH TIME ZONE")
+    assert isinstance(tz_time, time)
+    assert tz_time.utcoffset() is not None
+
+    with pytest.raises(ValueError, match=r"has 2 values, expected 1"):
+        SqlResult(
+            columns=(SqlColumn(name="a", type="INTEGER"),),
+            rows=((1, 2),),
+            truncated=False,
+        )
+
+    (tmp_path / "a.md").write_text("---\ntype: Note\n---\nBody\n", encoding="utf-8")
+    bundle = load_bundle(tmp_path)
+    with pytest.raises(ValueError, match="limit"):
+        query_bundle(bundle, "SELECT 1", limit=-1)
+    with pytest.raises(ValueError, match="limit"):
+        query_bundle(bundle, "SELECT 1", limit=True)

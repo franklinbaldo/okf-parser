@@ -27,6 +27,7 @@ from okf_parser.type_specs import SpecTemplateError
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
+    from pathlib import Path
 
     from okf_parser.bundle import Bundle
 
@@ -52,6 +53,14 @@ class SqlResult:
     truncated: bool = False
     """Whether ``limit`` cut the rows short."""
 
+    def __post_init__(self) -> None:
+        """Ensure every row matches the declared column width."""
+        width = len(self.columns)
+        for index, row in enumerate(self.rows):
+            if len(row) != width:
+                msg = f"SqlResult row {index} has {len(row)} values, expected {width}"
+                raise ValueError(msg)
+
     @property
     def column_names(self) -> tuple[str, ...]:
         """The result's column names, in order."""
@@ -72,6 +81,36 @@ class SqlResult:
 
 
 _MATCHING_CLOSERS: dict[str, str] = {"(": ")", "[": "]"}
+
+
+@dataclass(frozen=True, slots=True)
+class _SqlScalar:
+    sql: str
+    upper: str
+
+
+@dataclass(frozen=True, slots=True)
+class _SqlList:
+    element: _SqlType
+
+
+@dataclass(frozen=True, slots=True)
+class _SqlStruct:
+    fields: tuple[tuple[str, _SqlType], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _SqlMap:
+    key: _SqlType
+    value: _SqlType
+
+
+@dataclass(frozen=True, slots=True)
+class _SqlUnion:
+    members: tuple[tuple[str, _SqlType], ...]
+
+
+type _SqlType = _SqlScalar | _SqlList | _SqlStruct | _SqlMap | _SqlUnion
 
 
 def _scan_quoted(text: str, start: int, quote: str) -> int:
@@ -120,41 +159,70 @@ def _split_top_level(text: str) -> list[str]:
 
 
 def _struct_field(spec: str) -> tuple[str, str]:
-    """``name TYPE`` or ``"quoted name" TYPE`` of one struct field."""
+    """``name TYPE`` or ``"quoted name" TYPE`` of one struct or union field."""
+    spec = spec.strip()
     if spec.startswith('"'):
-        end = spec.index('"', 1)
-        while spec[end + 1 : end + 2] == '"':
-            end = spec.index('"', end + 2)
-        return spec[1:end].replace('""', '"'), spec[end + 1 :].strip()
+        end = _scan_quoted(spec, 0, '"')
+        return spec[1 : end - 1].replace('""', '"'), spec[end:].strip()
     name, _, field_type = spec.partition(" ")
     return name, field_type.strip()
 
 
-def _inner(sql_type: str) -> str:
-    return sql_type[sql_type.index("(") + 1 : sql_type.rindex(")")]
+def _top_level_delimiters(text: str) -> list[tuple[str, int, int]]:
+    """Return balanced top-level ``(open_char, open_idx, close_idx)`` spans."""
+    spans: list[tuple[str, int, int]] = []
+    stack: list[tuple[str, str, int]] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        character = text[index]
+        if character in ('"', "'"):
+            index = _scan_quoted(text, index, character)
+            continue
+        closer = _MATCHING_CLOSERS.get(character)
+        if closer is not None:
+            stack.append((character, closer, index))
+        elif character in (")", "]"):
+            if not stack or stack[-1][1] != character:
+                msg = f"unbalanced delimiter {character!r} in SQL type fragment: {text!r}"
+                raise ValueError(msg)
+            opener, _, open_idx = stack.pop()
+            if not stack:
+                spans.append((opener, open_idx, index))
+        index += 1
+    if stack:
+        msg = f"unclosed delimiter(s) in SQL type fragment: {text!r}"
+        raise ValueError(msg)
+    return spans
 
 
-def _decode_nested(value: JsonValue, sql_type: str, upper: str) -> object:
-    if sql_type.endswith("]") and isinstance(value, list):
-        element = sql_type[: sql_type.rindex("[")]
-        return [decode_value(item, element) for item in value]
-    if upper.startswith("STRUCT(") and isinstance(value, dict):
-        fields = dict(_struct_field(spec) for spec in _split_top_level(_inner(sql_type)))
-        return {
-            name: decode_value(item, fields.get(name, "VARCHAR")) for name, item in value.items()
-        }
-    if upper.startswith("MAP(") and isinstance(value, list):
-        key_type, value_type = _split_top_level(_inner(sql_type))
-        pairs = [
-            (decode_value(pair[0], key_type), decode_value(pair[1], value_type))
-            for pair in value
-            if isinstance(pair, list) and len(pair) == 2  # noqa: PLR2004 - a key and a value.
-        ]
-        try:
-            return dict(pairs)
-        except TypeError:
-            return pairs
-    return value
+def _parse_sql_type(raw: str) -> _SqlType:
+    """Parse a DuckDB type string without collapsing whitespace inside quotes."""
+    text = raw.strip()
+    spans = _top_level_delimiters(text)
+    if spans:
+        opener, open_idx, close_idx = spans[-1]
+        if close_idx == len(text) - 1:
+            if opener == "[":
+                return _SqlList(element=_parse_sql_type(text[:open_idx]))
+            head = " ".join(text[:open_idx].split()).upper()
+            inner = text[open_idx + 1 : close_idx]
+            if head == "STRUCT":
+                specs = (_struct_field(spec) for spec in _split_top_level(inner))
+                fields = tuple((name, _parse_sql_type(field_type)) for name, field_type in specs)
+                return _SqlStruct(fields=fields)
+            if head == "UNION":
+                specs = (_struct_field(spec) for spec in _split_top_level(inner))
+                members = tuple((name, _parse_sql_type(member_type)) for name, member_type in specs)
+                return _SqlUnion(members=members)
+            if head == "MAP":
+                parts = _split_top_level(inner)
+                if len(parts) != 2:  # noqa: PLR2004 - MAP takes key and value types.
+                    msg = f"MAP type requires exactly 2 arguments: {text!r}"
+                    raise ValueError(msg)
+                return _SqlMap(key=_parse_sql_type(parts[0]), value=_parse_sql_type(parts[1]))
+    normalized = " ".join(text.split())
+    return _SqlScalar(sql=normalized, upper=normalized.upper())
 
 
 _TEXT_DECODERS: dict[str, Callable[[str], object]] = {
@@ -168,6 +236,8 @@ _TEXT_DECODERS: dict[str, Callable[[str], object]] = {
     "JSON": json.loads,
     "DATE": date.fromisoformat,
     "TIME": time.fromisoformat,
+    "TIMETZ": time.fromisoformat,
+    "TIME WITH TIME ZONE": time.fromisoformat,
 }
 """Types whose JSON form is text, by exact name."""
 
@@ -175,12 +245,16 @@ _TEXT_DECODERS: dict[str, Callable[[str], object]] = {
 def _decode_text(value: str, upper: str) -> object:
     decoder = _TEXT_DECODERS.get(upper)
     if decoder is not None:
-        return _temporal(decoder, value) if upper in {"DATE", "TIME"} else decoder(value)
+        return (
+            _temporal(decoder, value)
+            if upper in {"DATE", "TIME", "TIMETZ", "TIME WITH TIME ZONE"}
+            else decoder(value)
+        )
     if upper.startswith("DECIMAL"):
         return Decimal(value)
     if upper.startswith("TIMESTAMP"):
         moment = _temporal(datetime.fromisoformat, value)
-        if isinstance(moment, datetime) and "TIME ZONE" in upper:
+        if isinstance(moment, datetime) and (upper == "TIMESTAMPTZ" or "TIME ZONE" in upper):
             return moment.astimezone(UTC)
         return moment
     return value
@@ -194,17 +268,45 @@ def _temporal[T](parse: Callable[[str], T], value: str) -> T | str:
         return value
 
 
+def _decode_ast(value: JsonValue, sql_type: _SqlType) -> object:
+    decoded: object = value
+    if value is not None:
+        match sql_type:
+            case _SqlList(element=element) if isinstance(value, list):
+                decoded = [_decode_ast(item, element) for item in value]
+            case _SqlStruct(fields=fields) if isinstance(value, dict):
+                field_map = dict(fields)
+                decoded = {
+                    name: (_decode_ast(item, field_map[name]) if name in field_map else item)
+                    for name, item in value.items()
+                }
+            case _SqlMap(key=key_type, value=value_type) if isinstance(value, list):
+                pairs = [
+                    (_decode_ast(pair[0], key_type), _decode_ast(pair[1], value_type))
+                    for pair in value
+                    if isinstance(pair, list) and len(pair) == 2  # noqa: PLR2004 - key and value.
+                ]
+                try:
+                    decoded = dict(pairs)
+                except TypeError:
+                    decoded = pairs
+            case _SqlUnion(members=members) if isinstance(value, dict) and len(value) == 1:
+                member_map = dict(members)
+                tag, payload = next(iter(value.items()))
+                if tag in member_map:
+                    decoded = {tag: _decode_ast(payload, member_map[tag])}
+            case _SqlScalar(upper=upper) if isinstance(value, str):
+                decoded = _decode_text(value, upper)
+            case _:
+                pass
+    return decoded
+
+
 def decode_value(value: JsonValue, sql_type: str) -> object:
     """Read one JSON-encoded DuckDB value back as the Python value its type means."""
     if value is None:
         return None
-    sql_type = " ".join(sql_type.split())
-    upper = sql_type.upper()
-    if isinstance(value, (list, dict)):
-        return _decode_nested(value, sql_type, upper)
-    if isinstance(value, str):
-        return _decode_text(value, upper)
-    return value
+    return _decode_ast(value, _parse_sql_type(sql_type))
 
 
 class _SqlRequest(BaseModel):
@@ -219,11 +321,15 @@ class _SqlRequest(BaseModel):
 
 
 class _Column(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
     name: str
     type: str
 
 
 class _Result(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
     columns: tuple[_Column, ...]
     rows: tuple[tuple[JsonValue, ...], ...]
     truncated: bool
@@ -247,8 +353,12 @@ def query_bundle(
     *,
     spec_template: str | None = None,
     limit: int | None = None,
+    executable: Path | None = None,
 ) -> SqlResult:
     """Run one read-only query over ``bundle``; see :meth:`Bundle.sql`."""
+    if limit is not None and (isinstance(limit, bool) or limit < 0):
+        msg = "limit must be a non-negative integer"
+        raise ValueError(msg)
     result = native_result(
         "__sql",
         _SqlRequest(
@@ -262,11 +372,15 @@ def query_bundle(
             "spec_template": SpecTemplateError,
             "declared_schema": DeclaredSchemaError,
         },
+        executable=executable,
     )
     answer = _Result.model_validate(result)
     columns = tuple(SqlColumn(column.name, column.type) for column in answer.columns)
+    parsed_types = tuple(_parse_sql_type(column.type) for column in columns)
     rows = tuple(
-        tuple(decode_value(value, column.type) for value, column in zip(row, columns, strict=True))
+        tuple(
+            _decode_ast(value, sql_type) for value, sql_type in zip(row, parsed_types, strict=True)
+        )
         for row in answer.rows
     )
     return SqlResult(columns=columns, rows=rows, truncated=answer.truncated)

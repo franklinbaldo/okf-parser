@@ -24,6 +24,7 @@ from okf_parser.schema_contract import (
     RefNode,
     ScalarNode,
     SchemaNameCollisionError,
+    SchemaReferenceError,
     TypeContract,
     model_name,
 )
@@ -206,12 +207,16 @@ def _embedded_runtime_ref(
 ) -> object | None:
     if isinstance(node, RefNode) and node.embedded:
         emitted = context.reference_names.get(node.concept_type)
-        if emitted is not None:
-            built = context.built_models.get(emitted)
-            if built is not None:
-                return built
-            context.needs_rebuild.add(enclosing_model)
-            return ForwardRef(emitted)
+        if emitted is None:
+            msg = (
+                f"embedded reference target {node.concept_type!r} is missing from schema contracts"
+            )
+            raise SchemaReferenceError(msg)
+        built = context.built_models.get(emitted)
+        if built is not None:
+            return built
+        context.needs_rebuild.add(enclosing_model)
+        return ForwardRef(emitted)
     return None
 
 
@@ -280,8 +285,14 @@ def _dynamic_model(
         if field_contract.nullable:
             annotation = annotation | None
         default: Any = ... if field_contract.required else None
-        if mapped.alias is not None:
-            default = Field(default=default, alias=mapped.alias)
+        references = (
+            field_contract.value.reference_metadata
+            if isinstance(field_contract.value, RefNode)
+            else None
+        )
+        extra = {"x-okf-references": references} if references is not None else None
+        if mapped.alias is not None or extra is not None:
+            default = Field(default=default, alias=mapped.alias, json_schema_extra=extra)
         fields[mapped.python_name] = (annotation, default)
     model = create_model(
         emitted_name,
@@ -507,9 +518,13 @@ def _source_annotation(
 ) -> _SourceAnnotation:
     if isinstance(node, RefNode) and node.embedded:
         emitted = context.reference_names.get(node.concept_type)
-        if emitted is not None:
-            context.needs_rebuild.add(enclosing_model)
-            return _SourceAnnotation(emitted)
+        if emitted is None:
+            msg = (
+                f"embedded reference target {node.concept_type!r} is missing from schema contracts"
+            )
+            raise SchemaReferenceError(msg)
+        context.needs_rebuild.add(enclosing_model)
+        return _SourceAnnotation(emitted)
     carried = node
     while isinstance(carried, RefNode):
         # A reference is metadata about the value; the annotation is the value's.

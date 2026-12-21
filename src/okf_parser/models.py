@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Self
+from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, model_validator
 
@@ -18,12 +18,22 @@ FRONTMATTER_ADAPTER: TypeAdapter[dict[str, YamlValue]] = TypeAdapter(dict[str, Y
 """Validates a loaded YAML mapping before any other code touches it."""
 
 
+_MAX_HEADING_LEVEL = 6
+
+
 @dataclass(frozen=True, slots=True)
 class MarkdownFacts:
     """CommonMark facts collected from one parser pass."""
 
     links: tuple[str, ...]
     headings: tuple[tuple[int, str], ...]
+
+    def __post_init__(self) -> None:
+        """Reject heading levels outside the CommonMark 1..6 range."""
+        for level, _text in self.headings:
+            if isinstance(level, bool) or not 1 <= level <= _MAX_HEADING_LEVEL:
+                msg = f"Markdown heading level must be in 1..{_MAX_HEADING_LEVEL}, got {level!r}"
+                raise ValueError(msg)
 
 
 class Severity(StrEnum):
@@ -36,7 +46,7 @@ class Severity(StrEnum):
 class Violation(BaseModel):
     """One deterministic bundle diagnostic."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     code: str
     severity: Severity
@@ -47,7 +57,7 @@ class Violation(BaseModel):
 class ConceptRecord(BaseModel):
     """One parsed OKF concept document."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     concept_id: str
     logical_key: str
@@ -69,23 +79,23 @@ class ConceptRecord(BaseModel):
 class ReservedRecord(BaseModel):
     """One reserved index.md or log.md document."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     path: str
-    filename: str
+    filename: Literal["index.md", "log.md"]
     body: str
 
 
 class LinkRecord(BaseModel):
     """One local Markdown relationship originating in a concept."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     source_id: str
     raw_target: str
     target_id: str | None
     exists: bool
-    origin: str
+    origin: Literal["body"]
     """Producing mechanism, e.g. ``"body"``. Always category ``structural``
     (RFC 0022): a navigation link, never a semantic, epistemic, or
     provenance assertion. Consumers must not infer such meaning from it."""
@@ -101,7 +111,7 @@ class LinkRecord(BaseModel):
 class ParsedDocument(BaseModel):
     """Result of parsing one concept without applying semantic rules."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     path: Path
     frontmatter: dict[str, YamlValue]
@@ -142,13 +152,20 @@ class ParsedDocument(BaseModel):
 class ValidationReport(BaseModel):
     """Aggregate result for every Markdown file below one path."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     root: Path
     markdown_count: int
     concept_count: int
     reserved_count: int
     violations: tuple[Violation, ...]
+
+    @model_validator(mode="after")
+    def _validate_counts(self) -> Self:
+        if self.markdown_count < 0 or self.concept_count < 0 or self.reserved_count < 0:
+            msg = "ValidationReport counts must be non-negative"
+            raise ValueError(msg)
+        return self
 
     @property
     def is_conformant(self) -> bool:
