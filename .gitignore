@@ -15,3 +15,4 @@ release/
 
 # JavaScript dependencies
 node_modules/
+native-npm-*/bin/

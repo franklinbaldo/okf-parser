@@ -18,6 +18,7 @@ import pytest
 from scripts.project_version import project_version
 from scripts.release_contract import (
     KINDS,
+    NPM_NATIVE_SPECS,
     WHEEL_KINDS,
     BuildContext,
     ContractError,
@@ -40,7 +41,6 @@ BUILD_CONTEXT = BuildContext(
 def _write_source(root: Path, *, protocol_version: str = VERSION) -> None:
     (root / "typescript" / "src").mkdir(parents=True)
     (root / "typescript-duckdb").mkdir()
-    (root / "native-npm-linux-x64").mkdir()
     (root / "changelog").mkdir()
     (root / "Cargo.toml").write_text(
         '[workspace]\nmembers = ["okf-engine", "okf-db", "rust-core"]\n'
@@ -55,15 +55,17 @@ def _write_source(root: Path, *, protocol_version: str = VERSION) -> None:
             {
                 "name": "@franklinbaldo/okf-parser",
                 "version": VERSION,
-                "optionalDependencies": {"@franklinbaldo/okf-parser-native-linux-x64": VERSION},
+                "optionalDependencies": {spec.package: VERSION for spec in NPM_NATIVE_SPECS},
             }
         ),
         encoding="utf-8",
     )
-    (root / "native-npm-linux-x64" / "package.json").write_text(
-        json.dumps({"name": "@franklinbaldo/okf-parser-native-linux-x64", "version": VERSION}),
-        encoding="utf-8",
-    )
+    for spec in NPM_NATIVE_SPECS:
+        (root / spec.directory).mkdir()
+        (root / spec.directory / "package.json").write_text(
+            json.dumps({"name": spec.package, "version": VERSION}),
+            encoding="utf-8",
+        )
     (root / "typescript-duckdb" / "package.json").write_text(
         json.dumps(
             {
@@ -121,7 +123,6 @@ def _tar_member(archive: tarfile.TarFile, name: str, data: bytes) -> None:
 
 WHEEL_MEMBERS = ("okf_parser/__init__.py", "okf_parser/rust_core.py", "okf_parser/parser.py")
 SDIST_MEMBERS = ("README.md", "pyproject.toml", "src/okf_parser/__init__.py")
-NPM_NATIVE_MEMBERS = ("README.md", "bin/okf-core", "bin/libduckdb.so")
 NPM_MEMBERS = (
     "README.md",
     "LICENSE",
@@ -169,18 +170,18 @@ def _write_artifacts(release: Path, extra: dict[str, tuple[str, ...]] | None = N
         )
         for member in SDIST_MEMBERS + additions.get("python-sdist", ()):
             _tar_member(archive, f"{root}/{member}", b"content\n")
-    with tarfile.open(
-        native_dir / f"franklinbaldo-okf-parser-native-linux-x64-{VERSION}.tgz", mode="w:gz"
-    ) as archive:
-        _tar_member(
-            archive,
-            "package/package.json",
-            json.dumps(
-                {"name": "@franklinbaldo/okf-parser-native-linux-x64", "version": VERSION}
-            ).encode(),
-        )
-        for member in NPM_NATIVE_MEMBERS + additions.get("npm-native", ()):
-            _tar_member(archive, f"package/{member}", b"content\n")
+    for spec in NPM_NATIVE_SPECS:
+        with tarfile.open(
+            native_dir / f"{spec.tarball_stem}-{VERSION}.tgz", mode="w:gz"
+        ) as archive:
+            _tar_member(
+                archive,
+                "package/package.json",
+                json.dumps({"name": spec.package, "version": VERSION}).encode(),
+            )
+            members = ("README.md", f"bin/{spec.executable}", f"bin/{spec.library}")
+            for member in members + additions.get(spec.kind, ()):
+                _tar_member(archive, f"package/{member}", b"content\n")
     # `npm pack` flattens a scope into the leading file-name segment, so the
     # published name and the tarball name differ for every scoped package.
     kinds = {
@@ -407,7 +408,8 @@ def test_verify_contents_rejects_missing_module(tmp_path: Path) -> None:
         ("python-sdist", "src/okf_parser/__pycache__/cli.pyc", "excluded directory"),
         ("npm-parser", "src/index.ts", "source-only or development path"),
         ("npm-duckdb", ".npmrc", "excluded file name"),
-        ("npm-native", ".npmrc", "excluded file name"),
+        ("npm-native-linux-x64", ".npmrc", "excluded file name"),
+        ("npm-native-win32-x64", ".npmrc", "excluded file name"),
         ("python-wheel-linux-x86_64", "okf_parser/signing.pem", "excluded file type"),
     ],
 )

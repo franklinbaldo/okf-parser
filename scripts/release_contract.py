@@ -63,7 +63,20 @@ WHEEL_PATTERNS: Final[dict[str, str]] = {
     "python-wheel-macos-x86_64": "okf_parser-{version}-py3-none-macosx_*_x86_64.whl",
     "python-wheel-macos-arm64": "okf_parser-{version}-py3-none-macosx_*_arm64.whl",
 }
-KINDS: Final = (*WHEEL_KINDS, "python-sdist", "npm-parser", "npm-duckdb", "npm-native")
+
+
+@dataclass(frozen=True)
+class NpmNativeSpec:
+    """Packaging metadata for one platform npm native companion."""
+
+    kind: Kind
+    package: str
+    directory: str
+    tarball_stem: str
+    executable: str
+    library: str
+
+
 Kind = Literal[
     "python-wheel-linux-x86_64",
     "python-wheel-linux-aarch64",
@@ -73,15 +86,63 @@ Kind = Literal[
     "python-sdist",
     "npm-parser",
     "npm-duckdb",
-    "npm-native",
+    "npm-native-linux-x64",
+    "npm-native-linux-arm64",
+    "npm-native-darwin-x64",
+    "npm-native-darwin-arm64",
+    "npm-native-win32-x64",
 ]
+NPM_NATIVE_SPECS: Final[tuple[NpmNativeSpec, ...]] = (
+    NpmNativeSpec(
+        "npm-native-linux-x64",
+        "@franklinbaldo/okf-parser-native-linux-x64",
+        "native-npm-linux-x64",
+        "franklinbaldo-okf-parser-native-linux-x64",
+        "okf-core",
+        "libduckdb.so",
+    ),
+    NpmNativeSpec(
+        "npm-native-linux-arm64",
+        "@franklinbaldo/okf-parser-native-linux-arm64",
+        "native-npm-linux-arm64",
+        "franklinbaldo-okf-parser-native-linux-arm64",
+        "okf-core",
+        "libduckdb.so",
+    ),
+    NpmNativeSpec(
+        "npm-native-darwin-x64",
+        "@franklinbaldo/okf-parser-native-darwin-x64",
+        "native-npm-darwin-x64",
+        "franklinbaldo-okf-parser-native-darwin-x64",
+        "okf-core",
+        "libduckdb.dylib",
+    ),
+    NpmNativeSpec(
+        "npm-native-darwin-arm64",
+        "@franklinbaldo/okf-parser-native-darwin-arm64",
+        "native-npm-darwin-arm64",
+        "franklinbaldo-okf-parser-native-darwin-arm64",
+        "okf-core",
+        "libduckdb.dylib",
+    ),
+    NpmNativeSpec(
+        "npm-native-win32-x64",
+        "@franklinbaldo/okf-parser-native-win32-x64",
+        "native-npm-win32-x64",
+        "franklinbaldo-okf-parser-native-win32-x64",
+        "okf-core.exe",
+        "duckdb.dll",
+    ),
+)
+NPM_NATIVE_KINDS: Final = tuple(spec.kind for spec in NPM_NATIVE_SPECS)
+KINDS: Final = (*WHEEL_KINDS, "python-sdist", "npm-parser", "npm-duckdb", *NPM_NATIVE_KINDS)
 Artifact = dict[str, object]
 ROOT_PREFIXES: Final[dict[str, str | None]] = {
     **dict.fromkeys(WHEEL_KINDS),
     "python-sdist": "okf_parser-{version}/",
     "npm-parser": "package/",
     "npm-duckdb": "package/",
-    "npm-native": "package/",
+    **dict.fromkeys(NPM_NATIVE_KINDS, "package/"),
 }
 FORBIDDEN_DIRECTORIES: Final = frozenset(
     {
@@ -192,10 +253,13 @@ CONTENT_POLICIES: Final[dict[str, ContentPolicy]] = {
         ),
         forbidden_prefixes=("src/", "test/", "scripts/", "tsconfig"),
     ),
-    "npm-native": ContentPolicy(
-        required=("package.json", "README.md", "bin/okf-core", "bin/libduckdb.so"),
-        forbidden_prefixes=("src/", "test/", "scripts/", "tsconfig"),
-    ),
+    **{
+        spec.kind: ContentPolicy(
+            required=("package.json", "README.md", f"bin/{spec.executable}", f"bin/{spec.library}"),
+            forbidden_prefixes=("src/", "test/", "scripts/", "tsconfig"),
+        )
+        for spec in NPM_NATIVE_SPECS
+    },
 }
 
 
@@ -276,13 +340,11 @@ def _verify_npm_contract(root: Path, version: str) -> None:
     parser_path = root / "typescript" / "package.json"
     parser = _verify_npm_manifest(parser_path, "@franklinbaldo/okf-parser", version)
     optional = _mapping(parser.get("optionalDependencies"), "optionalDependencies")
-    if (
-        _string(optional, "@franklinbaldo/okf-parser-native-linux-x64", "optionalDependencies")
-        != version
-    ):
-        _fail(f"native optional dependency must be {version}")
-    native_path = root / "native-npm-linux-x64" / "package.json"
-    _verify_npm_manifest(native_path, "@franklinbaldo/okf-parser-native-linux-x64", version)
+    for spec in NPM_NATIVE_SPECS:
+        if _string(optional, spec.package, "optionalDependencies") != version:
+            _fail(f"native optional dependency {spec.package} must be {version}")
+        native_path = root / spec.directory / "package.json"
+        _verify_npm_manifest(native_path, spec.package, version)
     adapter_path = root / "typescript-duckdb" / "package.json"
     adapter = _verify_npm_manifest(adapter_path, "@franklinbaldo/okf-parser-duckdb", version)
     peers = _mapping(adapter.get("peerDependencies"), "peerDependencies")
@@ -411,11 +473,14 @@ def _expected(version: str) -> tuple[ExpectedArtifact, ...]:
             "npm",
             filename=f"franklinbaldo-okf-parser-duckdb-{version}.tgz",
         ),
-        ExpectedArtifact(
-            "npm-native",
-            "@franklinbaldo/okf-parser-native-linux-x64",
-            "native-npm",
-            filename=f"franklinbaldo-okf-parser-native-linux-x64-{version}.tgz",
+        *(
+            ExpectedArtifact(
+                spec.kind,
+                spec.package,
+                "native-npm",
+                filename=f"{spec.tarball_stem}-{version}.tgz",
+            )
+            for spec in NPM_NATIVE_SPECS
         ),
     )
 

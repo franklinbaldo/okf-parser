@@ -107,6 +107,7 @@ export {
 export { PROTOCOL_VERSION } from "./version.js";
 export {
   RustCoreError,
+  nativePackageNameFor,
   packagedRustCore,
   resolveEngine,
   resolveRustCore,

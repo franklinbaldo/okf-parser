@@ -152,12 +152,12 @@ def _string(mapping: dict[str, object], key: str, label: str) -> str:
 # e.g. "python-wheel-linux-x86_64") so adding/removing a target platform
 # never requires touching this file. Any kind other than npm package kinds is
 # treated as a PyPI artifact for okf-parser.
-_NPM_KINDS: Final = {"npm-parser", "npm-duckdb", "npm-native"}
-# Keep compatibility with older manifests/tests that predate the native npm
-# artifact; release_contract.py is the authority that requires the complete
-# current release set. When npm-native is present here, it must be inspected.
-_REQUIRED_NPM_KINDS: Final = {"npm-parser", "npm-duckdb"}
+_NPM_BASE_KINDS: Final = {"npm-parser", "npm-duckdb"}
 _MIN_PYPI_ARTIFACTS: Final = 2  # at least one wheel + the sdist
+
+
+def _is_npm_native_kind(kind: str) -> bool:
+    return kind == "npm-native" or kind.startswith("npm-native-")
 
 
 @dataclass(frozen=True)
@@ -204,11 +204,11 @@ def _parse_pypi_specs(
     return tuple(pypi_specs)
 
 
-def _parse_npm_specs(indexed: dict[str, dict[str, object]]) -> dict[str, NpmArtifactSpec]:
+def _parse_npm_specs(
+    indexed: dict[str, dict[str, object]], npm_kinds: list[str]
+) -> dict[str, NpmArtifactSpec]:
     npm_specs: dict[str, NpmArtifactSpec] = {}
-    for kind in sorted(_NPM_KINDS):
-        if kind not in indexed:
-            continue
+    for kind in npm_kinds:
         item = indexed[kind]
         npm_specs[kind] = NpmArtifactSpec(
             kind=kind,
@@ -233,9 +233,12 @@ def _parse_manifest(manifest: dict[str, object]) -> ManifestSpec:
         if kind in indexed:
             _fail(f"duplicate manifest artifact kind {kind!r}")
         indexed[kind] = item
-    if not _REQUIRED_NPM_KINDS.issubset(indexed):
+    if not _NPM_BASE_KINDS.issubset(indexed):
         _fail("manifest artifact set is missing an npm package")
-    pypi_kinds = sorted(set(indexed) - _NPM_KINDS)
+    npm_kinds = sorted(
+        kind for kind in indexed if kind in _NPM_BASE_KINDS or _is_npm_native_kind(kind)
+    )
+    pypi_kinds = sorted(set(indexed) - set(npm_kinds))
     unknown_npm = sorted(kind for kind in pypi_kinds if kind.startswith("npm-"))
     if unknown_npm:
         _fail(f"unsupported npm artifact kind {unknown_npm[0]!r}")
@@ -246,7 +249,7 @@ def _parse_manifest(manifest: dict[str, object]) -> ManifestSpec:
     return ManifestSpec(
         version=version,
         pypi=_parse_pypi_specs(indexed, pypi_kinds),
-        npm=_parse_npm_specs(indexed),
+        npm=_parse_npm_specs(indexed, npm_kinds),
     )
 
 
@@ -510,10 +513,10 @@ def inspect_registry_state(
     duckdb_entry = _npm_state(spec.npm["npm-duckdb"], active_fetch, timeout)
     entries = [pypi_entry, parser_entry, duckdb_entry]
     plan_entries = [pypi_entry]
-    if "npm-native" in spec.npm:
-        native_entry = _npm_state(spec.npm["npm-native"], active_fetch, timeout)
+    for kind in sorted(k for k in spec.npm if _is_npm_native_kind(k)):
+        native_entry = _npm_state(spec.npm[kind], active_fetch, timeout)
         entries.append(native_entry)
-        # Publish npm-native before npm-parser (optionalDependencies) and npm-duckdb.
+        # Publish all native companions before npm-parser (optionalDependencies) and npm-duckdb.
         plan_entries.append(native_entry)
     plan_entries.extend((parser_entry, duckdb_entry))
 
