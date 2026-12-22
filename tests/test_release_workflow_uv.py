@@ -491,14 +491,32 @@ def test_wave6_workflow_state_machine_invariants() -> None:
 
 def test_publish_resume_downstream_jobs_guard_against_skipped_ancestors() -> None:
     publish = _workflow_text(WORKFLOWS[0])
-    assert "if: ${{ !cancelled() && needs.build.result == 'success' }}" in _job(publish, "publish")
-    assert "if: ${{ !cancelled() && needs.publish.result == 'success' }}" in _job(
-        publish, "publish-npm"
-    )
+    validate_ref = _job(publish, "validate-ref")
+    build = _job(publish, "build")
+    pub = _job(publish, "publish")
+    pub_npm = _job(publish, "publish-npm")
+    smoke = _job(publish, "smoke-test-public-index")
+    finalize = _job(publish, "finalize")
+
+    assert "publish_npm:" in publish
+    assert "VARS_PUBLISH_NPM: ${{ vars.PUBLISH_NPM || 'false' }}" in validate_ref
+    assert "publish_npm: ${{ steps.validate.outputs.publish_npm }}" in validate_ref
+    assert '--registry "$REGISTRY_SCOPE"' in build
+    assert "if: ${{ !cancelled() && needs.build.result == 'success' }}" in pub
+    assert '--registry "$REGISTRY_SCOPE"' in pub
     assert (
-        "if: ${{ !cancelled() && needs.publish.result == 'success' "
-        "&& needs.publish-npm.result == 'success' }}" in _job(publish, "smoke-test-public-index")
+        "if: ${{ !cancelled() && needs.validate-ref.outputs.publish_npm == 'true' "
+        "&& needs.publish.result == 'success' }}" in pub_npm
     )
-    assert "if: ${{ !cancelled() && needs.smoke-test-public-index.result == 'success' }}" in _job(
-        publish, "finalize"
+    assert "--registry npm" in pub_npm
+    assert (
+        "if: ${{ !cancelled() && needs.publish.result == 'success' && "
+        "((needs.validate-ref.outputs.publish_npm == 'true' "
+        "&& needs.publish-npm.result == 'success') || "
+        "(needs.validate-ref.outputs.publish_npm == 'false' "
+        "&& needs.publish-npm.result == 'skipped')) }}" in smoke
     )
+    assert "if: ${{ !cancelled() && needs.smoke-test-public-index.result == 'success' }}" in (
+        finalize
+    )
+    assert '--registry "$REGISTRY_SCOPE" --require-complete' in finalize
