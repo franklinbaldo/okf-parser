@@ -11,6 +11,15 @@ on:
         required: false
         default: ""
         type: string
+      publish_npm:
+        description: "Publish npm packages ('auto' follows repository variable PUBLISH_NPM == 'true')"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - "auto"
+          - "true"
+          - "false"
 
 permissions:
   contents: read
@@ -31,12 +40,15 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       mode: ${{ steps.validate.outputs.mode }}
+      publish_npm: ${{ steps.validate.outputs.publish_npm }}
     steps:
       - name: Require an exact vX.Y.Z tag ref
         id: validate
         shell: bash
         env:
           RESUME_RUN_ID: ${{ github.event_name == 'workflow_dispatch' && inputs.resume_run_id || '' }}
+          REQUESTED_PUBLISH_NPM: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_npm || 'auto' }}
+          VARS_PUBLISH_NPM: ${{ vars.PUBLISH_NPM || 'false' }}
         run: |
           set -euo pipefail
           if [ "${GITHUB_REF_TYPE:-}" != "tag" ] || [[ ! "${GITHUB_REF_NAME:-}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -51,6 +63,23 @@ jobs:
             echo "::error::resume_run_id must be numeric, got ${RESUME_RUN_ID}"
             exit 1
           fi
+          case "$REQUESTED_PUBLISH_NPM" in
+            auto)
+              if [ "$VARS_PUBLISH_NPM" = "true" ]; then
+                publish_npm="true"
+              else
+                publish_npm="false"
+              fi
+              ;;
+            true|false)
+              publish_npm="$REQUESTED_PUBLISH_NPM"
+              ;;
+            *)
+              echo "::error::publish_npm must be auto, true, or false, got ${REQUESTED_PUBLISH_NPM}"
+              exit 1
+              ;;
+          esac
+          echo "publish_npm=${publish_npm}" >> "$GITHUB_OUTPUT"
 
   conformance:
     name: OKF conformance corpus (cross-language)
@@ -553,7 +582,9 @@ jobs:
           uv run --script scripts/release_contract.py verify-contents --manifest release/manifest.json
 
       - name: Inspect public registry state
-        run: uv run --script scripts/registry_state.py --manifest release/manifest.json --output release/registry-state.json
+        env:
+          REGISTRY_SCOPE: ${{ needs.validate-ref.outputs.publish_npm == 'true' && 'all' || 'pypi' }}
+        run: uv run --script scripts/registry_state.py --manifest release/manifest.json --output release/registry-state.json --registry "$REGISTRY_SCOPE"
 
       - name: Re-smoke the host wheel with uv and no source fallback
         shell: bash
@@ -580,7 +611,8 @@ jobs:
 
   publish:
     name: Publish tested release set
-    needs: build
+    needs: [validate-ref, build]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -611,7 +643,9 @@ jobs:
           uv run --script scripts/release_contract.py verify-contents --manifest release/manifest.json
 
       - name: Inspect public registry state before publishing
-        run: uv run --script scripts/registry_state.py --manifest release/manifest.json --output release/registry-state.json
+        env:
+          REGISTRY_SCOPE: ${{ needs.validate-ref.outputs.publish_npm == 'true' && 'all' || 'pypi' }}
+        run: uv run --script scripts/registry_state.py --manifest release/manifest.json --output release/registry-state.json --registry "$REGISTRY_SCOPE"
 
       - name: Publish Python parser (all platform wheels + sdist)
         env:
@@ -649,7 +683,8 @@ jobs:
 
   publish-npm:
     name: Publish tested npm packages
-    needs: publish
+    needs: [validate-ref, publish]
+    if: ${{ !cancelled() && needs.validate-ref.outputs.publish_npm == 'true' && needs.publish.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -683,7 +718,7 @@ jobs:
           uv run --script scripts/release_contract.py verify-contents --manifest release/manifest.json
 
       - name: Inspect public registry state before npm publication
-        run: uv run --script scripts/registry_state.py --manifest release/manifest.json --output release/registry-state.json
+        run: uv run --script scripts/registry_state.py --manifest release/manifest.json --output release/registry-state.json --registry npm
 
       - name: Publish npm packages in plan order
         env:
@@ -719,7 +754,8 @@ jobs:
 
   smoke-test-public-index:
     name: Install from the public PyPI index in a clean environment
-    needs: [publish, publish-npm]
+    needs: [validate-ref, publish, publish-npm]
+    if: ${{ !cancelled() && needs.publish.result == 'success' && ((needs.validate-ref.outputs.publish_npm == 'true' && needs.publish-npm.result == 'success') || (needs.validate-ref.outputs.publish_npm == 'false' && needs.publish-npm.result == 'skipped')) }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -784,7 +820,8 @@ jobs:
 
   finalize:
     name: Finalize GitHub release
-    needs: smoke-test-public-index
+    needs: [validate-ref, smoke-test-public-index]
+    if: ${{ !cancelled() && needs.smoke-test-public-index.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -805,7 +842,9 @@ jobs:
           path: release/
 
       - name: Require complete public registry publication before finalizing
-        run: uv run --script scripts/registry_state.py --manifest release/manifest.json --output release/registry-state.json --require-complete --wait-complete-seconds 300 --poll-interval 10
+        env:
+          REGISTRY_SCOPE: ${{ needs.validate-ref.outputs.publish_npm == 'true' && 'all' || 'pypi' }}
+        run: uv run --script scripts/registry_state.py --manifest release/manifest.json --output release/registry-state.json --registry "$REGISTRY_SCOPE" --require-complete --wait-complete-seconds 300 --poll-interval 10
 
       - name: Create GitHub Release after registry publication
         env:

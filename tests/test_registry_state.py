@@ -445,6 +445,106 @@ def test_cli_require_complete_exits_nonzero_unless_complete(
     )
 
 
+def test_cli_registry_scope_filters_completeness_and_requests(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manifest_path = tmp_path / "manifest.json"
+    output_path = tmp_path / "state.json"
+    manifest_path.write_text(json.dumps(_manifest()), encoding="utf-8")
+
+    # PyPI complete, npm completely absent: --registry all fails, --registry pypi passes.
+    expected = _expected_routes()
+    pypi_only_routes = {
+        PYPI_VERSION_URL: expected[PYPI_VERSION_URL],
+    }
+
+    def fail_on_npm(url: str, timeout: float) -> HttpResult:
+        if "registry.npmjs.org" in url:
+            msg = f"npm should not be queried in pypi scope: {url}"
+            raise AssertionError(msg)
+        return _fetcher(pypi_only_routes)(url, timeout)
+
+    monkeypatch.setattr(registry_state, "fetch_https", fail_on_npm)
+    assert (
+        registry_state.main(
+            [
+                "--manifest",
+                str(manifest_path),
+                "--output",
+                str(output_path),
+                "--registry",
+                "pypi",
+                "--require-complete",
+            ]
+        )
+        == 0
+    )
+    report = json.loads(output_path.read_text(encoding="utf-8"))
+    assert report["registry_scope"] == "pypi"
+    assert report["complete"] is True
+    assert [entry["registry"] for entry in report["entries"]] == ["pypi"]
+
+    # PyPI absent still fails in pypi scope.
+    monkeypatch.setattr(
+        registry_state,
+        "fetch_https",
+        _fetcher(
+            {
+                PYPI_VERSION_URL: _result(PYPI_VERSION_URL, 404),
+                PYPI_PACKAGE_URL: _result(PYPI_PACKAGE_URL, 200),
+            }
+        ),
+    )
+    assert (
+        registry_state.main(
+            [
+                "--manifest",
+                str(manifest_path),
+                "--output",
+                str(output_path),
+                "--registry",
+                "pypi",
+                "--require-complete",
+            ]
+        )
+        == 4
+    )
+
+    # npm scope ignores PyPI and verifies only npm targets.
+    npm_routes = {
+        url: res for url, res in expected.items() if url not in {PYPI_VERSION_URL, PYPI_PACKAGE_URL}
+    }
+
+    def fail_on_pypi(url: str, timeout: float) -> HttpResult:
+        if "pypi.org" in url:
+            msg = f"pypi should not be queried in npm scope: {url}"
+            raise AssertionError(msg)
+        return _fetcher(npm_routes)(url, timeout)
+
+    monkeypatch.setattr(registry_state, "fetch_https", fail_on_pypi)
+    assert (
+        registry_state.main(
+            [
+                "--manifest",
+                str(manifest_path),
+                "--output",
+                str(output_path),
+                "--registry",
+                "npm",
+                "--require-complete",
+            ]
+        )
+        == 0
+    )
+    npm_report = json.loads(output_path.read_text(encoding="utf-8"))
+    assert npm_report["registry_scope"] == "npm"
+    assert all(entry["registry"] == "npm" for entry in npm_report["entries"])
+
+    with pytest.raises(RegistryStateError, match="unsupported registry scope"):
+        inspect_registry_state(_manifest(), registry="crates", fetch=fail_on_pypi)
+
+
 def test_corrupt_manifest_missing_digest_or_sri_rejected_before_network() -> None:
     def fail_if_called(url: str, timeout: float) -> HttpResult:  # noqa: ARG001
         msg = f"network should not be called for corrupt manifest: {url}"

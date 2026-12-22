@@ -61,6 +61,14 @@ class ReleaseState(StrEnum):
     BLOCKED = "blocked"
 
 
+class RegistryScope(StrEnum):
+    """Which registries participate in inspection and completeness checks."""
+
+    ALL = "all"
+    PYPI = "pypi"
+    NPM = "npm"
+
+
 class RegistryStateError(ValueError):
     """Report an invalid manifest or unreadable registry response."""
 
@@ -506,34 +514,51 @@ def _release_state(states: list[TargetState]) -> ReleaseState:
     return ReleaseState.PARTIAL
 
 
+def _parse_registry_scope(registry: RegistryScope | str) -> RegistryScope:
+    if isinstance(registry, RegistryScope):
+        return registry
+    try:
+        return RegistryScope(registry)
+    except ValueError as exc:
+        msg = f"unsupported registry scope {registry!r}; expected all, pypi, or npm"
+        raise RegistryStateError(msg) from exc
+
+
 def inspect_registry_state(
     manifest: dict[str, object],
     *,
     fetch: Fetch | None = None,
     timeout: float = 15.0,
+    registry: RegistryScope | str = RegistryScope.ALL,
 ) -> RegistryReport:
-    """Classify PyPI and npm state for every artifact in a verified manifest."""
+    """Classify registry state for targets matching the requested scope."""
     if timeout <= 0:
         _fail("registry timeout must be positive")
+    scope = _parse_registry_scope(registry)
     active_fetch = fetch_https if fetch is None else fetch
     spec = _parse_manifest(manifest)
 
-    pypi_entry = _pypi_state(spec.version, spec.pypi, active_fetch, timeout)
-    parser_entry = _npm_state(spec.npm["npm-parser"], active_fetch, timeout)
-    entries = [pypi_entry, parser_entry]
-    duckdb_entry: RegistryEntry | None = None
-    if "npm-duckdb" in spec.npm:
-        duckdb_entry = _npm_state(spec.npm["npm-duckdb"], active_fetch, timeout)
-        entries.append(duckdb_entry)
-    plan_entries = [pypi_entry]
-    for kind in sorted(k for k in spec.npm if _is_npm_native_kind(k)):
-        native_entry = _npm_state(spec.npm[kind], active_fetch, timeout)
-        entries.append(native_entry)
-        # Publish native companions before npm-parser (and legacy npm-duckdb).
-        plan_entries.append(native_entry)
-    plan_entries.append(parser_entry)
-    if duckdb_entry is not None:
-        plan_entries.append(duckdb_entry)
+    entries: list[RegistryEntry] = []
+    plan_entries: list[RegistryEntry] = []
+    if scope in {RegistryScope.ALL, RegistryScope.PYPI}:
+        pypi_entry = _pypi_state(spec.version, spec.pypi, active_fetch, timeout)
+        entries.append(pypi_entry)
+        plan_entries.append(pypi_entry)
+    if scope in {RegistryScope.ALL, RegistryScope.NPM}:
+        parser_entry = _npm_state(spec.npm["npm-parser"], active_fetch, timeout)
+        entries.append(parser_entry)
+        duckdb_entry: RegistryEntry | None = None
+        if "npm-duckdb" in spec.npm:
+            duckdb_entry = _npm_state(spec.npm["npm-duckdb"], active_fetch, timeout)
+            entries.append(duckdb_entry)
+        for kind in sorted(k for k in spec.npm if _is_npm_native_kind(k)):
+            native_entry = _npm_state(spec.npm[kind], active_fetch, timeout)
+            entries.append(native_entry)
+            # Publish native companions before npm-parser (and legacy npm-duckdb).
+            plan_entries.append(native_entry)
+        plan_entries.append(parser_entry)
+        if duckdb_entry is not None:
+            plan_entries.append(duckdb_entry)
 
     states = [TargetState(str(entry["state"])) for entry in entries]
     release_state = _release_state(states)
@@ -549,6 +574,7 @@ def inspect_registry_state(
         plan.append(item)
     return {
         "schema_version": 1,
+        "registry_scope": scope.value,
         "version": spec.version,
         "release_state": release_state.value,
         "safe_to_publish": release_state != ReleaseState.BLOCKED,
@@ -563,6 +589,7 @@ def wait_for_complete_registry_state(  # noqa: PLR0913 - injectable clock/sleep 
     *,
     fetch: Fetch | None = None,
     timeout: float = 15.0,
+    registry: RegistryScope | str = RegistryScope.ALL,
     wait_seconds: float = 0.0,
     poll_interval: float = 10.0,
     sleep: Callable[[float], None] = time.sleep,
@@ -575,7 +602,7 @@ def wait_for_complete_registry_state(  # noqa: PLR0913 - injectable clock/sleep 
         _fail("poll-interval must be positive")
     deadline = monotonic() + wait_seconds
     while True:
-        report = inspect_registry_state(manifest, fetch=fetch, timeout=timeout)
+        report = inspect_registry_state(manifest, fetch=fetch, timeout=timeout, registry=registry)
         entries = cast("list[RegistryEntry]", report["entries"])
         has_conflict = any(
             entry["state"] == TargetState.PRESENT_CONFLICT.value for entry in entries
@@ -610,9 +637,15 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--output", type=Path, default=Path("release/registry-state.json"))
     parser.add_argument("--timeout", type=float, default=15.0)
     parser.add_argument(
+        "--registry",
+        choices=tuple(scope.value for scope in RegistryScope),
+        default=RegistryScope.ALL.value,
+        help="Limit inspection and completeness checks to all registries, pypi, or npm.",
+    )
+    parser.add_argument(
         "--require-complete",
         action="store_true",
-        help="Exit non-zero unless every target in the manifest is already present and matching.",
+        help="Exit non-zero unless every target in the selected scope is present and matching.",
     )
     parser.add_argument(
         "--wait-complete-seconds",
@@ -644,11 +677,16 @@ def main(argv: list[str] | None = None) -> int:
             report = wait_for_complete_registry_state(
                 manifest,
                 timeout=arguments.timeout,
+                registry=arguments.registry,
                 wait_seconds=arguments.wait_complete_seconds,
                 poll_interval=arguments.poll_interval,
             )
         else:
-            report = inspect_registry_state(manifest, timeout=arguments.timeout)
+            report = inspect_registry_state(
+                manifest,
+                timeout=arguments.timeout,
+                registry=arguments.registry,
+            )
         write_registry_report(arguments.output.resolve(), report)
     except RegistryStateError as exc:
         sys.stderr.write(f"registry preflight error: {exc}\n")
@@ -658,7 +696,8 @@ def main(argv: list[str] | None = None) -> int:
         if report["complete"] is True:
             return 0
         sys.stderr.write(
-            "registry preflight error: release is not complete across all registries\n"
+            f"registry preflight error: release is not complete for registry scope "
+            f"{arguments.registry}\n"
         )
         return 3 if report["safe_to_publish"] is not True else 4
     return 0 if report["safe_to_publish"] is True else 3
