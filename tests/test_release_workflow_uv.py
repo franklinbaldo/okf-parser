@@ -487,3 +487,18 @@ def test_wave6_workflow_state_machine_invariants() -> None:
 
     for wf in ("build-profiles.yml", "engine-fast.yml", "rust-engine.yml"):
         assert "if-no-files-found: warn" in _workflow_text(ROOT / ".github/workflows" / wf)
+
+
+def test_publish_resume_downstream_jobs_guard_against_skipped_ancestors() -> None:
+    publish = _workflow_text(WORKFLOWS[0])
+    assert "if: ${{ !cancelled() && needs.build.result == 'success' }}" in _job(publish, "publish")
+    assert "if: ${{ !cancelled() && needs.publish.result == 'success' }}" in _job(
+        publish, "publish-npm"
+    )
+    assert (
+        "if: ${{ !cancelled() && needs.publish.result == 'success' "
+        "&& needs.publish-npm.result == 'success' }}" in _job(publish, "smoke-test-public-index")
+    )
+    assert "if: ${{ !cancelled() && needs.smoke-test-public-index.result == 'success' }}" in _job(
+        publish, "finalize"
+    )

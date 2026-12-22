@@ -1,6 +1,6 @@
 {
   "name": "@franklinbaldo/okf-parser",
-  "version": "0.49.0",
+  "version": "0.49.1",
   "description": "Rust-powered TypeScript parser, validator, formatter, DuckDB SQL/export, schema exporter, and MCP launcher for Open Knowledge Format bundles",
   "type": "module",
   "license": "MIT",
@@ -15,11 +15,11 @@
   "bin": {"okf-parser-ts": "./dist/cli.js", "okf-parser-ts-mcp": "./dist/mcp-cli.js"},
   "scripts": {"build": "tsc -p tsconfig.build.json", "check": "tsc -p tsconfig.json --noEmit", "test": "vitest run", "test:watch": "vitest", "prepack": "npm run build"},
   "optionalDependencies": {
-    "@franklinbaldo/okf-parser-native-darwin-arm64": "0.49.0",
-    "@franklinbaldo/okf-parser-native-darwin-x64": "0.49.0",
-    "@franklinbaldo/okf-parser-native-linux-arm64": "0.49.0",
-    "@franklinbaldo/okf-parser-native-linux-x64": "0.49.0",
-    "@franklinbaldo/okf-parser-native-win32-x64": "0.49.0"
+    "@franklinbaldo/okf-parser-native-darwin-arm64": "0.49.1",
+    "@franklinbaldo/okf-parser-native-darwin-x64": "0.49.1",
+    "@franklinbaldo/okf-parser-native-linux-arm64": "0.49.1",
+    "@franklinbaldo/okf-parser-native-linux-x64": "0.49.1",
+    "@franklinbaldo/okf-parser-native-win32-x64": "0.49.1"
   },
   "devDependencies": {"@types/node": "^24.0.0", "typescript": "^5.9.0", "vitest": "^3.2.4"},
   "keywords": ["okf", "open-knowledge-format", "markdown", "formatter", "knowledge-graph", "json-schema", "zod", "duckdb", "mcp", "model-context-protocol", "typescript"],

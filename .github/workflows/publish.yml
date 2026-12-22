@@ -581,6 +581,7 @@ jobs:
   publish:
     name: Publish tested release set
     needs: build
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -650,6 +651,7 @@ jobs:
   publish-npm:
     name: Publish tested npm packages
     needs: publish
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -720,6 +722,7 @@ jobs:
   smoke-test-public-index:
     name: Install from the public PyPI index in a clean environment
     needs: [publish, publish-npm]
+    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.publish-npm.result == 'success' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -785,6 +788,7 @@ jobs:
   finalize:
     name: Finalize GitHub release
     needs: smoke-test-public-index
+    if: ${{ !cancelled() && needs.smoke-test-public-index.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
